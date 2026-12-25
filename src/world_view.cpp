@@ -1,0 +1,3108 @@
+﻿#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
+#include <windows.h>
+#include <d3d11.h>
+#include <d3dcompiler.h>
+#include <algorithm>
+#include <cfloat>
+#include <cmath>
+#include <cstring>
+#include <fstream>
+
+#include <xmmintrin.h>
+#include "imgui.h"
+#include "atlas.h"
+#include "world_view.h"
+#include "perf.h"
+#include "parallel.h"
+#include "rt_shadow.h"
+
+template <class T> static void SafeRelease(void*& p) { if (p) { ((T*)p)->Release(); p = nullptr; } }
+#define REL(T, p) SafeRelease<T>(*(void**)&(p))
+
+namespace {
+struct M4 { float m[4][4]; };
+M4 Mul(const M4& a, const M4& b) {
+    M4 r{};
+    for (int i = 0; i < 4; i++) for (int j = 0; j < 4; j++) { float s = 0; for (int k = 0; k < 4; k++) s += a.m[i][k] * b.m[k][j]; r.m[i][j] = s; }
+    return r;
+}
+void Cross(const float* a, const float* b, float* o) { o[0] = a[1] * b[2] - a[2] * b[1]; o[1] = a[2] * b[0] - a[0] * b[2]; o[2] = a[0] * b[1] - a[1] * b[0]; }
+void Norm(float* v) { float l = sqrtf(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]); if (l > 1e-20f) { v[0] /= l; v[1] /= l; v[2] /= l; } }
+float Dot(const float* a, const float* b) { return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]; }
+M4 LookAtRH(const float* eye, const float* at, const float* up) {
+    float z[3] = {eye[0] - at[0], eye[1] - at[1], eye[2] - at[2]}; Norm(z);
+    float x[3]; Cross(up, z, x); Norm(x);
+    float y[3]; Cross(z, x, y);
+    return {{{x[0], y[0], z[0], 0}, {x[1], y[1], z[1], 0}, {x[2], y[2], z[2], 0}, {-Dot(x, eye), -Dot(y, eye), -Dot(z, eye), 1}}};
+}
+// reversed Z: near -> 1, far -> 0 (much better precision over kilometres with a 32-bit float depth buffer)
+M4 PerspectiveRevRH(float fovY, float aspect, float zn, float zf) {
+    float ys = 1.0f / tanf(fovY / 2), xs = ys / aspect;
+    return {{{xs, 0, 0, 0}, {0, ys, 0, 0}, {0, 0, zn / (zf - zn), -1}, {0, 0, zf * zn / (zf - zn), 0}}};
+}
+// inverse of a 4x4 matrix (Gauss-Jordan, in double: the reversed-Z projection spans 0.4 m .. 40 km)
+M4 Inverse(const M4& a) {
+    double m[4][8];
+    for (int i = 0; i < 4; i++) for (int j = 0; j < 4; j++) { m[i][j] = a.m[i][j]; m[i][j + 4] = i == j; }
+    for (int c = 0; c < 4; c++) {
+        int pv = c;
+        for (int r = c + 1; r < 4; r++) if (fabs(m[r][c]) > fabs(m[pv][c])) pv = r;
+        if (pv != c) for (int j = 0; j < 8; j++) std::swap(m[c][j], m[pv][j]);
+        double d = m[c][c]; if (fabs(d) < 1e-300) return M4{};
+        for (int j = 0; j < 8; j++) m[c][j] /= d;
+        for (int r = 0; r < 4; r++) if (r != c) { double f = m[r][c]; for (int j = 0; j < 8; j++) m[r][j] -= f * m[c][j]; }
+    }
+    M4 r{};
+    for (int i = 0; i < 4; i++) for (int j = 0; j < 4; j++) r.m[i][j] = (float)m[i][j + 4];
+    return r;
+}
+const float kFov = 1.0f, kNear = 0.4f, kFar = 40000.0f;
+const size_t kModelBudget = (size_t)1536 << 20;
+
+struct CB {
+    M4 viewProj;
+    float cam[4];       // xyz camera, w fog density
+    float sun[4];
+    float params[4];    // x textured, y alpha (1 cut-out, 2 blend, 3 blend x vertex alpha), z wire pass, w water
+    float sky[4];
+    float mat[4];       // x how far the mask's alpha holds the palette colour back (-1: no palette rule), y its sharpening
+    float one[16];      // the material's constants: one0..one3 of the shader
+};
+struct LineVert { float p[3]; uint32_t c; };
+struct Inst { float r[12]; float fade; uint32_t tint; };   // fade: 0 drawn, (0,1] fading in, [-1,0) fading out;
+                                                         // tint: RGBA8 colour x albedo by its a (grass), 0 none
+
+const char* kHlsl = R"(
+cbuffer C : register(b0) { row_major float4x4 viewProj; float4 cam; float4 sun; float4 params; float4 sky; float4 mat;
+    float3 colour2; float nrmScale;                 // one-texture material: second colour (linear), normal strength
+    float tdLow; float tdHigh; float tdPower; float tdOn;           // terrain decal: height blend (2: x texture alpha)
+    float tdAmount; float tdGain; float tdKeep; float tdByAlpha;    // ... and its palette paint
+    float opacity; float cutout; float relief; float onePad;       // relief: how far a decal's normal map replaces the ground's
+};
+// The commonest kinds of part have a version of the shader of their own (WorldView::Kind), with what is fixed for them written in:
+// the same sums, without the other kinds' branches. SOLID: nothing is cut out or fading, so hidden pixels need not be shaded
+#ifndef KIND
+#define KIND 0
+#define SOLID 0
+#endif
+#if KIND == 0
+#define LAYW sky.w
+#define TERRAIN (sky.w > 0.5 && sky.w < 1.5)
+#define TWOLAYER (params.x > 0.5 && sky.w > 2.03 && sky.w < 2.5)
+#define PAINT (params.x > 0.5 && sky.w > 1.5 && sky.w < 2.5)
+#else
+#define TERRAIN (KIND == 3)
+#define TWOLAYER (KIND == 2)
+#define PAINT (KIND == 2)
+#if KIND == 1 || KIND == 4
+#define LAYW 0.0
+#else
+#define LAYW sky.w
+#endif
+#if KIND == 4
+#define params float4(1, -1, 0, 0)
+#else
+#define params float4(1, 1, 0, 0)
+#endif
+#endif
+#if SOLID
+#define cutout 0.0
+#define tdOn 0.0
+#endif
+cbuffer T : register(b1) {                          // terrain material, one component per layer
+    float4 vtAmount; float4 vtGain; float4 vtKeep;  // colour painted on the vertices
+    float4 uvSet;                                   // 1: uv0 x uv0Scale, 2: uv1, 3: uv2
+    float4 ttAmount; float4 ttGain;                 // tint texture
+    float4 power;                                   // sharpness of the blend
+    float2 uv0Scale; float lookupSet; float tintSet;
+    float4 ttKeep; float4 hOffset; float4 hScale; float4 nStrength;
+    float2 uv0Offset; float2 uv1Scale;
+    float2 uv1Offset; float paintFirst; float paintByAlpha;
+    float tintByAlpha; float lookupClamp; float tintInset; float pad0; float4 pad1;
+};
+cbuffer D : register(b2) { float4 dtShape[4]; float4 dtHow[4]; uint4 dtTable[4]; };   // close-up detail per colour layer: relief, tiles u, v,
+                                                                  // brightness / mask, layer (-1: from the map), two samples, turn
+Texture2D tex : register(t0);
+Texture2D tex1 : register(t1);
+Texture2D tex2 : register(t2);
+Texture2D tex3 : register(t3);
+Texture2D nrm0 : register(t4);
+Texture2D nrm1 : register(t5);
+Texture2D nrm2 : register(t6);
+Texture2D nrm3 : register(t7);
+Texture2D bnoise : register(t8);                    // terrain: lookup texture; signs: glyph atlas
+Texture2D ttex : register(t9);                      // terrain: tint texture
+Texture2D mat0 : register(t10);                     // terrain: material maps (blue: height, alpha: how far paints take)
+Texture2D mat1 : register(t11);
+Texture2D mat2 : register(t12);
+Texture2D mat3 : register(t13);
+Texture2DArray fine : register(t14);                // the game's 32 detail layers: relief in rg, brightness in b
+Texture2D fineNoise : register(t15);
+Texture2D matmap2 : register(t22);                  // material maps of a third and fourth layer
+Texture2D matmap3 : register(t23);
+Texture2DArray ramps : register(t26);               // the vehicles' colour ramps: a row each, eight layers
+cbuffer V : register(b3) { float4 vk[2560]; };      // vehicle props: 10 rows a material (openvi_vehicles.py lays them out)
+Texture2D gloss : register(t27);                     // r metalness, g roughness (there where onePad is 1)
+Texture2D gloss1 : register(t33);                    // ... of a two-layer material's layer 1
+Texture2D noiseA : register(t24);                    // the game's noise images: three independent channels ...
+Texture2D noiseB : register(t25);                    // ... and "perlinnoise"
+cbuffer G : register(b5) { float4 gCol; float4 gPow; float4 gHow; };      // a surface that shines (WorldPart::glow)
+Texture2D glowTex : register(t32);
+SamplerState smp : register(s0);
+// Sun, sky and haze (sky.h). Light is exposed; a room and the model viewer keep a plain studio light.
+cbuffer A : register(b4) { float4 aSun; float4 aAmb[4]; float4 aFog; float4 aRay; float4 aFwd; float4 aRight; float4 aUp;
+    float4 aSunDir; float4 aMoonDir; float4 aSunDisc; float4 aMoonDisc; float4 aLampGrid; float4 aMore; };
+Texture2D skyTex : register(t28);
+Buffer<float4> lampT : register(t29);                // lamps.cpp: 4 texels a lamp, then the planes that stop their light
+Buffer<uint> lampAt : register(t30);                 // per cell of the view: first << 8 | how many of ...
+Buffer<uint> lampList : register(t31);
+static bool room = false;
+bool Studio() { return aSun.w > 0.5 || (room && aLampGrid.w < 0.5); }      // (a room without its lamps)
+float3 SunDir() { return Studio() ? float3(0.45025, 0.30017, 0.84047) : sun.xyz; }
+float3 SunL() { return Studio() ? 0.62 : room ? 0 : aSun.rgb; }
+float Hemi(float3 n) { return lerp(0.22, 0.42, n.z * 0.5 + 0.5); }
+// daylight in a room: a stand-in, the same share of the light outside everywhere, from above rather than from below
+float3 Amb(float3 n) { return Studio() ? pow(Hemi(n), 2.2) : room ? dot(aAmb[0].rgb + 0.3 * aSun.rgb, float3(0.2125, 0.7154, 0.0721)) * aMore.y * pow(Hemi(n), 2.2) * float3(12.8, 12.5, 12.1) : max(aAmb[0].rgb + aAmb[1].rgb * n.x + aAmb[2].rgb * n.y + aAmb[3].rgb * n.z, 0); }
+// the game's tone curve (PS_SimpleTonemap; visualsettings.dat Tonemapping.*) and back
+float3 Tone(float3 x) {
+    if (Studio()) return pow(max(x, 0), 1 / 2.2);
+    const float A = 0.22, B = 0.3, C = 0.1, D = 0.2, E = 0.01, F = 0.3, W = 11.2;
+    x = max(x, 0); const float w = (W * (A * W + C * B) + D * E) / (W * (A * W + B) + D * F) - E / F;
+    return pow(saturate(((x * (A * x + C * B) + D * E) / (x * (A * x + B) + D * F) - E / F) / w), 1 / 2.2);
+}
+float3 UnTone(float3 y) {
+    y = pow(saturate(y), 2.2); if (Studio()) return y;
+    const float A = 0.22, B = 0.3, C = 0.1, D = 0.2, E = 0.01, F = 0.3, W = 11.2;
+    const float w = (W * (A * W + C * B) + D * E) / (W * (A * W + B) + D * F) - E / F;
+    float3 k = y * w + E / F, a = A * (1 - k), b = B * (C - k), c = D * (E - k * F);
+    return (-b + sqrt(max(b * b - 4 * a * c, 0))) / (2 * a);
+}
+float3 SkyAt(float3 d) {
+    float v = 1 - sqrt(asin(saturate(d.z)) / 1.5707963);
+    return skyTex.SampleLevel(smp, float2(atan2(d.y, d.x) / 6.2831853, clamp(v, 0.5 / 108, 1 - 0.5 / 108)), 0).rgb * aMore.x;
+}
+float Forward(float g, float c) { return (1 - g * g) / pow(max(1 + g * g - 2 * g * c, 1e-4), 1.5) * 0.0795775; }
+// ground haze (thins with the height) and the blue of the air between the camera and a point
+float HazeSum(float z) { return z < aFog.y ? z - aFog.y : aFog.z * (1 - exp((aFog.y - z) / aFog.z)); }
+float3 HazeOver(float3 col, float3 d, float3 ray, float mist) {
+    float c = dot(d, sun.xyz); float3 e = ray + mist, E = 3.14159265 * aSun.rgb;
+    float3 s = ray * (E * 0.0596831 * (1 + c * c) + aAmb[0].rgb) + mist * (E * Forward(aFog.w, c) + aAmb[0].rgb);
+    return col * exp(-e) + s / max(e, 1e-6) * (1 - exp(-e));
+}
+float3 Haze(float3 col, float3 w) {
+    if (Studio() || room || aRay.w < 0.5) return col;
+    float3 d = w - cam.xyz; float l = max(length(d), 1e-3), dz = d.z;
+    float mist = abs(dz) > 0.5 ? (HazeSum(w.z) - HazeSum(cam.z)) / dz : cam.z < aFog.y ? 1 : exp((aFog.y - cam.z) / aFog.z);
+    return HazeOver(col, d / l, aRay.rgb * l, aFog.x * mist * l);
+}
+float3 SkyHazed(float3 d) {
+    float3 c = SkyAt(d); if (Studio() || aRay.w < 0.5) return c;
+    float up = max(d.z, 0.002);
+    return HazeOver(c, d, 0, aFog.x * min((aFog.z - HazeSum(cam.z)) / up, 40000));
+}
+struct VI { float3 p : POSITION; float3 n : NORMAL; float2 uv : TEXCOORD0; float4 wt : COLOR0; float4 vt : COLOR1; float vx : COLOR2; float2 uv2 : TEXCOORD7; float4 tg : TANGENT; float2 uv1 : TEXCOORD4; float4 r0 : TEXCOORD1; float4 r1 : TEXCOORD2; float4 r2 : TEXCOORD3; float fd : TEXCOORD5; float4 tn : TEXCOORD6; };
+struct VO { float4 p : SV_POSITION; float3 n : NORMAL; float2 uv : TEXCOORD0; float3 w : TEXCOORD1; float4 wt : COLOR0; float4 vt : COLOR1; float vx : COLOR2; float2 uv2 : TEXCOORD7; float4 tg : TANGENT; float2 uv1 : TEXCOORD4; float fd : TEXCOORD5; float4 tn : TEXCOORD6; float sc : TEXCOORD8; };
+VO vs(VI i) {
+    VO o;
+    float4 p = float4(i.p, 1);
+    float3 w = float3(dot(i.r0, p), dot(i.r1, p), dot(i.r2, p));
+    o.w = w;
+    o.p = mul(float4(w, 1), viewProj);
+    o.n = float3(dot(i.r0.xyz, i.n), dot(i.r1.xyz, i.n), dot(i.r2.xyz, i.n));
+    o.uv = i.uv;
+    o.wt = i.wt;
+    o.vt = i.vt;
+    o.vx = i.vx;
+    o.uv2 = i.uv2;
+    o.uv1 = i.uv1;
+    o.fd = i.fd;
+    o.sc = length(float3(i.r0.x, i.r1.x, i.r2.x));   // the instance's scale: detail keeps its size on scaled objects
+    o.tn = i.tn;
+    o.tg = float4(dot(i.r0.xyz, i.tg.xyz), dot(i.r1.xyz, i.tg.xyz), dot(i.r2.xyz, i.tg.xyz), i.tg.w);
+    return o;
+}
+)" R"(
+struct PO { float4 c : SV_Target0; float4 d : SV_Target1; };
+static bool leaf = false;
+// (Target1: direct sunlight, which ray traced shadows remove)
+// terrain: a layer's colour d (linear) as the game makes it: painted by the vertex colour v, then by the tint texture t,
+// by amounts held by the material map's alpha a; back to the vertex paint by colour0.a (keepV)
+float3 LayerPaint(float3 d, float3 v, float3 t, float a, float keepV, float va, float vk, float ta, float tk) {
+    const float3 L = float3(0.2125, 0.7154, 0.0721);
+    float am = paintByAlpha != 0 ? saturate((ta > 0 && tk == 0 ? 1 - a : a) * va) : va;
+    float3 p = lerp(d, vk == 1 ? saturate(v * d) : v * dot(d, L), am);
+    float3 b = paintFirst != 0 ? p : d;
+    float tm = tintByAlpha != 0 ? saturate(a * ta) : ta;
+    return lerp(lerp(b, tk == 1 ? saturate(t * b) : t * dot(b, L), tm), p, keepV);
+}
+// two-layer materials (the game's standard_2lyr family) lay their constants over the same cbuffer
+#define tlSet0 vtAmount.x
+// ... and a third and fourth layer (standard_3lyr, _4lyr): UV set, UV set of the mask, scale; channels; invert, softness, palette, colour
+#define mlSet2 ttKeep
+#define mlChannels2 hOffset
+#define mlHow2 hScale
+#define mlSet3 nStrength
+#define mlChannels3 float4(uv0Offset, uv1Scale)
+#define mlHow3 float4(uv1Offset, paintFirst, paintByAlpha)
+#define mlFirst float2(tintByAlpha, lookupClamp)
+#define mlCount tintInset
+#define tlSet1 vtAmount.y
+#define tlSetMask vtAmount.z
+#define tlHasDirt vtAmount.w
+#define tlScale1 vtGain.xy
+#define tlDirtScale vtGain.zw
+#define tlChannels vtKeep
+#define tlInvert uvSet.x
+#define tlSoft uvSet.y
+#define tlGain uvSet.z
+#define tlBias uvSet.w
+#define tlPalette ttAmount.xy
+#define tlHeld ttAmount.z
+#define tlCut ttAmount.w
+#define tlDirtOffset ttGain.xy
+#define tlDirt ttGain.z
+#define tlDirtMix ttGain.w
+#define tlDirtMode power.x
+#define tlDirtGain power.y
+#define tlDirtOverlay power.z
+// close-up detail of colour layer l: relief (xy) and brightness around 0 (z), times its mask (m: the material map)
+float3 Detail(int l, float2 uv, float4 m, float sc, float2 dx, float2 dy) {
+    float4 s = dtShape[l], h = dtHow[l];
+    if (s.x == 0 && s.w == 0) return 0;
+    float layer = h.y;
+    if (layer < 0) {                               // the map's green in 16 steps, through the material's table
+        uint q = 2 * ((uint)(m.g * 16) & 15); uint3 b = dtTable[l].xyz >> q & 3;
+        layer = b.x | b.y << 2 | b.z << 4;
+    }
+    if (h.w != 0) {
+        float a, c; sincos(h.w, a, c);
+        uv = float2(c * uv.x - a * uv.y, a * uv.x + c * uv.y);
+        dx = float2(c * dx.x - a * dx.y, a * dx.x + c * dx.y); dy = float2(c * dy.x - a * dy.y, a * dy.x + c * dy.y);
+    }
+    float2 k = s.yz * sc;
+    uv *= k; dx *= k; dy *= k;
+    float3 d;
+    if (h.z != 0) {                                // two samples, shifted by a step of smooth noise, hide the tiling
+        float n = fineNoise.SampleLevel(smp, uv * 0.02, 0).r * 8, f = floor(n);
+        float3 a = fine.SampleGrad(smp, float3(uv + sin(3 * f), layer), dx, dy).rgb;
+        float3 b = fine.SampleGrad(smp, float3(uv + sin(3 * (f + 1)), layer), dx, dy).rgb;
+        d = lerp(a, b, saturate(n - f - 0.1 * dot(a - b, 1)));
+    } else d = fine.SampleGrad(smp, float3(uv, layer), dx, dy).rgb;
+    return float3((d.xy * 2 - 1) * s.x, d.z - 0.5) * (h.x < 0 ? m.r : h.x);
+}
+float DetailLight(int l, float3 d) { return max(1 + dtShape[l].w * 2 * clamp(d.z, -0.5, 0.5), 0); }      // colour factor (linear)
+// a stored normal t with detail d on it, scaled by the material's strength
+float3 Fine(float3 t, float3 d, float s) {
+    float2 n = t.xy * 2 - 1;
+    n = (n * (1 - dot(n, d.xy) * 0.5) + d.xy) * s;
+    return float3(n, sqrt(max(1 - dot(n, n), 1e-4)));
+}
+float2 ScaledUV(float2 uv, float2 s) { return float2(uv.x * s.x, 1 - s.y * (1 - uv.y)); }
+float3 Lin(float3 c) { return pow(max(c, 0), 2.2); }
+float2 MapUV(VO i, float set) { return set < 1.5 ? i.uv : set < 2.5 ? i.uv1 : i.uv2; }              // lookup and tint maps
+float2 SetUV(VO i, float set) { return set < 1.5 ? i.uv * uv0Scale + uv0Offset : i.uv1 * uv1Scale + uv1Offset; }               // the layers
+float3 Bump(float3 t, float s) { float2 m = (t.xy * 2 - 1) * s; return float3(m, sqrt(max(1 - dot(m, m), 1e-4))); }   // z is not stored
+)" R"(
+)" R"(
+// Vehicle props, by the game's rule (standard_vehicle_2lyr_prop): the maps pick a place between the material's limits, the
+// vertex colours and two tiling masks say where the top layer has worn off.
+float3 Ramp(float at, float row, float layer) { return Lin(ramps.SampleLevel(smp, float3(clamp(at, 0.004, 0.996), row, layer), 0).rgb); }
+struct Shine { float3 colour; float metal, rough, coat, coatRough, shade; };
+Shine Vehicle(VO i) {
+    Shine s;
+    int k = 10 * (int)(i.vt.a * 255 + 0.5);
+    float at = tex.Sample(smp, i.uv).g;
+    float3 m = tex1.Sample(smp, i.uv).rgb;
+    float4 a = vk[k], b = vk[k + 1], c = vk[k + 2], d = vk[k + 3];
+    s.colour = a.r < 0 ? Ramp(at, c.x, c.y) : a.rgb;
+    s.metal = lerp(b.x, b.y, m.r); s.rough = lerp(b.z, b.w, m.g); s.shade = m.b;
+    s.coat = a.w; s.coatRough = d.x;
+    float2 u = i.uv * d.z;
+    float3 q = d.y > 0.5 ? tex2.Sample(smp, u).rgb : tex3.Sample(smp, u).rgb;
+    if (d.w > 0) {
+        float4 gain = vk[k + 4], low = vk[k + 5], sharp = vk[k + 6], much = vk[k + 7], from = vk[k + 8], to = vk[k + 9];
+        float age = lerp(much.w, from.w, mat.w);
+        float3 f = saturate((age - from.rgb) / max(to.rgb - from.rgb, 1e-4)) * age * much.rgb;
+        float3 v = i.wt.gba;
+        v.r -= (v.g + v.b) * sharp.w;
+        v = pow(saturate((low.rgb + gain.rgb * q) * f * saturate(v)) + 1e-6, 1 / max(sharp.rgb * sharp.rgb, 1e-3));
+        float worn = saturate(v.r + v.g + v.b), w = saturate((worn - gain.w) / low.w);
+        s.colour = lerp(s.colour, Ramp((worn - to.w) / d.w, c.z, c.w), w);       // its ramp runs from hardly to badly worn
+        s.coat *= 1 - w;
+    }
+    return s;
+}
+// what a mirrored ray meets. A stand-in: the game looks into its reflection probes, here there is sky over grey ground
+static float3 roomLight = 1;                        // a room's light / that of the studio
+float3 Around(float3 r, float rough, float inside) {
+    float w = 0.04 + rough;
+    if (inside > 0.5) {                             // a room: light ceiling, walls, darker floor
+        float3 c = lerp(float3(0.20, 0.195, 0.185), float3(0.52, 0.51, 0.49), smoothstep(0.35 - w, 0.35 + w, r.z));
+        return roomLight * lerp(float3(0.09, 0.085, 0.08), c, smoothstep(-0.25 - w, -0.25 + w, r.z));
+    }
+    if (Studio()) {
+        float3 up = lerp(float3(0.27, 0.39, 0.57), float3(0.22, 0.33, 0.50), smoothstep(-0.1, 1, r.z));
+        return lerp(float3(0.10, 0.095, 0.085), up, smoothstep(-w, w, r.z));
+    }
+    float3 up = lerp(SkyAt(normalize(float3(r.xy, max(r.z, 0.02)))), Amb(float3(0, 0, 1)), saturate(rough * rough * 1.5));
+    return lerp(max(aAmb[0].rgb - aAmb[3].rgb, 0), up, smoothstep(-w, w, r.z));
+}
+float3 Fresnel(float3 f0, float rough, float nv) {              // the light a surface sends on in all (Karis' fit)
+    float4 r = rough * float4(-1, -0.0275, -0.572, 0.022) + float4(1, 0.0425, 1.04, -0.04);
+    float a = min(r.x * r.x, exp2(-9.28 * nv)) * r.x + r.y;
+    return f0 * (-1.04 * a + r.z) + 1.04 * a + r.w;
+}
+float Glint(float rough, float nh, float nl, float nv, float vh) {      // GGX lobe x visibility, times pi
+    float a = max(rough * rough, 0.006), a2 = a * a, d = nh * nh * (a2 - 1) + 1;
+    float g = nl * sqrt(nv * nv * (1 - a2) + a2) + nv * sqrt(nl * nl * (1 - a2) + a2);
+    return a2 / (d * d) * 0.5 / max(g, 1e-4);
+}
+// how far a layer has taken over from the one below: x by the vertices, m by the mask (y: softness squared)
+float LayerWeight(float x, float4 mask, float4 channels, float invert, float soft, float a) {
+    float m = dot(mask, channels);
+    x = saturate(x * (1 + (invert != 0 ? 1 - m : m)));
+    x = saturate(x / max(0.01, 1 / soft + (1 - 1 / soft) * x));
+    return a == 0 ? 0 : tlCut != 0 ? x * a : x;
+}
+)" R"(
+// The lamps that reach a point, after the game's lighting of local lights (CS_lightAtlas_Sprite): inverse square, eased to
+// nothing at the falloff, a spot's edge by its own curve, a tube as the nearest point of its line. Lamps of a building light
+// only what is inside it, and planes keep their light in their room. bounce: a stand-in for the light off a room's walls, which
+// the game has from its probes
+struct Lit { float3 diffuse, mirror, bounce; };
+Lit LampLight(float3 w, float2 px, float3 n, float3 v, float3 f0, float rough, float shiny) {
+    Lit o; o.diffuse = o.mirror = o.bounce = 0;
+    if (aLampGrid.w < 0.5) return o;
+    uint3 c = uint3(px * aLampGrid.xy, min(log2(max(dot(w - cam.xyz, aFwd.xyz), 1)) * aLampGrid.z, 23));
+    uint h = lampAt[(c.z * 18 + c.y) * 32 + c.x], first = h >> 8, many = h & 255;
+    [loop] for (uint k = 0; k < many; k++) {
+        uint at = lampList[first + k] * 4;
+        float4 a = lampT[at], d = lampT[at + 1], e = lampT[at + 2], f = lampT[at + 3];
+        if ((f.y > 0.5) != room) continue;
+        float3 q = w - a.xyz, l = d.xyz * clamp(dot(q, d.xyz), -f.x, f.x) - q;
+        float d2 = dot(l, l), x = d2 * a.w; x = saturate(1 - x * x);
+        if (x <= 0) continue;
+        float3 light = e.rgb * (x * x);
+        uint cut = (uint)f.z, cuts = cut & 15; cut >>= 4;
+        for (uint j = 0; j < cuts; j++) { float4 p = lampT[cut + j]; light *= saturate(dot(p.xyz, q) + p.w); }
+        o.bounce += light * (f.w / (d2 + 1));
+        l *= rsqrt(max(d2, 1e-6));
+        float t = saturate(dot(d.xyz, -l) * d.w + e.w), t2 = t * t;
+        light *= t * (t - t2 + t2 * t2 * (3 - 2 * t2)) / max(d2, 0.01);
+        float nl = dot(n, l);
+        o.diffuse += light * (leaf ? saturate(nl * 0.6 + 0.4) : saturate(nl));
+        if (shiny > 0 && nl > 0) {
+            float3 hv = normalize(v + l); float vh = saturate(dot(v, hv));
+            o.mirror += light * nl * (f0 + (1 - f0) * pow(1 - vh, 5)) * Glint(rough, saturate(dot(n, hv)), nl, max(dot(n, v), 1e-3), vh);
+        }
+    }
+    if (room) o.bounce *= 0.6; else o.bounce = 0;
+    return o;
+}
+// what a shining surface sends out (standard_emissive*, signs_emissive); a bulb takes its lamp's colour
+float3 Glow(VO i, float nv) {
+    const bool bulb = i.tn.a > 0 && i.tn.a < 0.012;
+    float2 g = gHow.x > 0.5 ? i.uv1 : i.uv;
+    float3 e = Lin(glowTex.Sample(smp, float2(g.x * gHow.y - g.y * gHow.z, g.y * gHow.y + g.x * gHow.z)).rgb) * gCol.rgb * (bulb ? Lin(i.tn.rgb) : 1);
+    e = pow(max(e, 1e-6), gPow.rgb) * (gHow.w < 0 ? gCol.w : lerp(gCol.w, gHow.w, aMore.w));
+    if (gPow.w > 0) e *= pow(max(nv, 1e-3), gPow.w);
+    return e * aMore.z;
+}
+PO ps(VO i) {
+    PO o; o.d = 0;
+    if (!SOLID && i.fd != 0) {          // LOD cross-fade: a 4x4 ordered dither; the incoming and outgoing models use
+        uint2 q = uint2(i.p.xy) & 3;                              // complementary pixels, so nothing shows through
+        const float bayer[16] = {0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5};
+        float d = (bayer[q.y * 4 + q.x] + 0.5) / 16;
+        clip(i.fd > 0 ? (1 - i.fd) - d : d + i.fd);
+    }
+    if (params.z > 0.5) { o.c = float4(0.9, 0.75, 0.3, 1); return o; }
+    if (params.w > 0.5) {                          // sea: flat colour, brighter towards the horizon
+        float3 v = normalize(cam.xyz - i.w);
+        float fr = pow(1 - saturate(v.z), 4);
+        float3 c = lerp(float3(0.10, 0.30, 0.36), float3(0.42, 0.56, 0.64), fr);
+        o.c = float4(Tone(Haze(Lin(c) * Amb(float3(0, 0, 1)) * 2, i.w)), 1); return o;
+    }
+    float3 base = float3(0.62, 0.63, 0.62);
+    float alpha = 1;
+    const bool vehicle = params.x > 0.5 && params.y < -1.5;
+    Shine shine = (Shine)0;
+    const float op = params.w < -0.5 ? 1 : opacity;       // params.w: -1 only what a decal's relief does to the light below it (-2: it has no colour map)
+    float4 tw = 0;                                // terrain: weights of the four layers
+    float4 ma = 1;                                // ... and the alpha of their material maps
+    int tf = 0;                                   // sky.w: 1 + 1/16 with material maps, + 1/8 tint, + 1/4 lookup texture
+    if (TERRAIN) {
+        tf = (int)(frac(sky.w) * 16 + 0.5);
+        tw = float4(i.wt.rgb, saturate(1 - i.wt.r - i.wt.g - i.wt.b));
+        if (tf & 4) {
+            float2 lu = MapUV(i, lookupSet);
+            float3 l = bnoise.Sample(smp, lookupClamp == 1 ? saturate(lu) : lu).rgb;
+            tw = saturate(lerp(float4(l, saturate(1 - l.r - l.g - l.b)), tw, i.vt.a));
+        }
+        float4 h = 1;
+        if (tf & 1) {
+            float2 a = mat0.Sample(smp, SetUV(i, uvSet.x)).ba, b = mat1.Sample(smp, SetUV(i, uvSet.y)).ba;
+            float2 c = mat2.Sample(smp, SetUV(i, uvSet.z)).ba, e = mat3.Sample(smp, SetUV(i, uvSet.w)).ba;
+            h = float4(a.x, b.x, c.x, e.x); ma = float4(a.y, b.y, c.y, e.y);
+        }
+        tw = saturate(max((h - hOffset) * hScale, 0.01) * tw);     // the higher layer wins
+        tw = pow(tw / max(max(max(tw.x, tw.y), max(tw.z, tw.w)), 1e-5), power) - 0.001;
+        tw = saturate(tw / dot(tw, 1));
+    }
+    float3 d0 = 0, d1 = 0, d2 = 0, d3 = 0;         // close-up detail of each colour layer
+    float tdn = saturate(1 - 0.2 * (length(i.w - cam.xyz) - 10));     // terrain: only near the camera
+    float2 tl2 = i.uv, tl3 = i.uv; bool more = false;    // ... of a third and fourth layer
+    float dirty = 0;
+    float2 tl0 = i.uv, tl1 = i.uv; float tlw = -1;      // two-layer material: UVs of its layers, weight of layer 1
+    if (TWOLAYER) {  // sky.w: 2 + 1/16, + 1/8 and + 1/4 with a material map of layer 1 / 0
+        int f16 = (int)(frac(sky.w) * 16 + 0.5);
+        tl0 = tlSet0 < 1.5 ? i.uv : i.uv1;
+        tl1 = ScaledUV(tlSet1 < 1.5 ? i.uv : i.uv1, tlScale1);
+        float4 p0 = tex.Sample(smp, tl0), p1 = tex1.Sample(smp, tl1);
+        float m = dot(tex2.Sample(smp, tlSetMask < 1.5 ? i.uv : i.uv1), tlChannels);
+        if (tlInvert != 0) m = 1 - m;
+        float x = saturate(i.wt.r * (1 + m));
+        tlw = saturate(saturate(x / max(0.01, 1 / tlSoft + (1 - 1 / tlSoft) * x)) * tlGain + tlBias);
+        if (tlCut != 0) tlw *= p1.a;
+        if (p1.a == 0) tlw = 0;                    // layer 1 is only there where its texture is
+        more = mlCount > 2.5;
+        float4 p2 = 0, p3 = 0;
+        if (more) {                                // colour1.r runs through the layers; tlw: 1.4 = 40 % of layer 2 over layer 1
+            float4 k2 = tex2.Sample(smp, tlSetMask < 1.5 ? i.uv : i.uv1), k3 = mat1.Sample(smp, mlSet2.y < 1.5 ? i.uv : i.uv1);
+            tl2 = ScaledUV(mlSet2.x < 1.5 ? i.uv : i.uv1, mlSet2.zw);
+            p2 = mat0.Sample(smp, tl2);
+            if (mlCount < 3.5) {
+                if (i.wt.r < 0.5) tlw = LayerWeight(saturate(i.wt.r * 2), k2, tlChannels, tlInvert, tlSoft, p1.a);
+                else tlw = 1 + LayerWeight(saturate((i.wt.r - 0.51) * 2.0408), k3, mlChannels2, mlHow2.x, mlHow2.y, p2.a);
+            } else {
+                float4 k4 = mat3.Sample(smp, mlSet3.y < 1.5 ? i.uv : i.uv1);
+                tl3 = ScaledUV(mlSet3.x < 1.5 ? i.uv : i.uv1, mlSet3.zw);
+                p3 = mat2.Sample(smp, tl3);
+                float z = i.wt.r * 3;
+                if (z < 1) tlw = LayerWeight(saturate(z), k2, tlChannels, tlInvert, tlSoft, p1.a);
+                else if (z < 2) tlw = 1 + LayerWeight(saturate((i.wt.r - 0.34) * 3), k3, mlChannels2, mlHow2.x, mlHow2.y, p2.a);
+                else tlw = 2 + LayerWeight(saturate((i.wt.r - 0.67333) * 3.0612), k4, mlChannels3, mlHow3.x, mlHow3.y, p3.a);
+            }
+        }
+        if (mat.z > 0) {
+            d0 = Detail(0, tl0, (f16 & 4) ? bnoise.Sample(smp, tl0) : 0, i.sc, ddx(tl0), ddy(tl0));
+            d1 = Detail(1, tl1, (f16 & 2) ? ttex.Sample(smp, tl1) : 0, i.sc, ddx(tl1), ddy(tl1));
+            if (more) {
+                d2 = Detail(2, tl2, matmap2.Sample(smp, tl2), i.sc, ddx(tl2), ddy(tl2));
+                if (mlCount > 3.5) d3 = Detail(3, tl3, matmap3.Sample(smp, tl3), i.sc, ddx(tl3), ddy(tl3));
+            }
+        }
+        float h0 = (f16 & 4) ? 1 - tlHeld * (1 - bnoise.Sample(smp, tl0).a) : 1;     // the palette, held back by the
+        float h1 = (f16 & 2) ? 1 - tlHeld * (1 - ttex.Sample(smp, tl1).a) : 1;       // material maps' alpha
+        float3 t0 = Lin(i.wt.gba), t1 = Lin(i.vt.rgb);
+        float3 c0 = Lin(p0.rgb) * max(1 + tlPalette.x * h0 * ((more && mlFirst.x == 0 ? t1 : t0) - 1), 0);
+        float3 c1 = Lin(p1.rgb) * max(1 + tlPalette.y * h1 * ((more && mlFirst.y != 0 ? t0 : t1) - 1), 0);
+        if (mat.z > 0) { c0 *= DetailLight(0, d0); c1 *= DetailLight(1, d1); }
+        float3 c = lerp(c0, c1, saturate(tlw));
+        if (more) {
+            float h2 = 1 - tlHeld * (1 - matmap2.Sample(smp, tl2).a);
+            float3 c2 = Lin(p2.rgb) * max(1 + mlHow2.z * h2 * ((mlHow2.w != 0 ? t0 : t1) - 1), 0);
+            if (mat.z > 0) c2 *= DetailLight(2, d2);
+            c = lerp(c, c2, saturate(tlw - 1));
+            if (mlCount > 3.5) {
+                float h3 = 1 - tlHeld * (1 - matmap3.Sample(smp, tl3).a);
+                float3 c3 = Lin(p3.rgb) * max(1 + mlHow3.z * h3 * ((mlHow3.w != 0 ? t0 : t1) - 1), 0);
+                if (mat.z > 0) c3 *= DetailLight(3, d3);
+                c = lerp(c, c3, saturate(tlw - 2));
+            }
+        }
+        if (tlHasDirt > 0.5) {
+            float4 g = tex3.Sample(smp, ScaledUV(i.uv1, tlDirtScale) + tlDirtOffset);
+            float a = g.a * i.vt.a;
+            a = tlDirtMode != 0 ? saturate((a - 1 + tlDirt) * tlDirtGain) : a * tlDirt;
+            float k = tlDirtMix * a; dirty = saturate(k);
+            float3 d = Lin(g.rgb);
+            if (tlDirtOverlay != 0) {              // "overlay" blend over the base, desaturated by the weight
+                float3 s = lerp(c, dot(c, float3(0.2125, 0.7154, 0.0721)), k);
+                d = d < 0.5 ? 2 * d * s : 1 - 2 * (1 - d) * (1 - s);
+            }
+            c = lerp(c, d, k);
+        }
+        base = pow(max(c, 0), 1 / 2.2);
+        if (params.y > 3.5) { alpha = lerp(p0.a, p1.a, tlw) * op; clip(alpha - 0.01); }        // layered decal
+        else if (params.y > 2.5) { alpha = i.vt.a * op; clip(alpha - 0.01); }                  // transition strip
+)" R"(
+    } else if (PAINT) {   // paint: clean -> weathered by the weathering mask
+        float m = tex2.Sample(smp, i.uv1).r;                       // (uv1: the part's tiling layout, texcoord1
+        float4 p0 = tex.Sample(smp, i.uv1), p1 = tex1.Sample(smp, i.uv1);                   //  or texcoord0)
+        base = lerp(p0.rgb, p1.rgb, saturate(m));
+        if (params.y > 3.5) { alpha = lerp(p0.a, p1.a, saturate(m)); clip(alpha - 0.01); }  // layered decal
+        base *= i.wt.gba;                  // paint colour: the drawable's palette entry
+        if (params.y > 3.5) { }                                      // layered decal: alpha from its layers
+        else if (params.y > 2.5) { alpha = i.wt.r; clip(alpha - 0.01); }  // transition strip: r = its opacity
+        else {                                                       // grime / base material, by colour1.r and
+            float4 g = tex3.Sample(smp, i.uv1);                      // its alpha (the "no grime" stand-in is
+            base = lerp(base, g.rgb, i.wt.r * g.a);                  // white with alpha 0)
+        }
+    } else if (params.x > 0.5 && TERRAIN) {   // terrain blend: layer 0, then layers 1..3 by weight
+        float2 tu = MapUV(i, tintSet);
+        if (tintInset > 0) tu = saturate(tintInset > 1 ? tu * 0.992188 + 0.00390625 : tu);
+        float3 tt = (tf & 2) ? Lin(ttex.Sample(smp, tu).rgb) : 0, vc = Lin(i.vt.rgb);
+        float4 ta = (tf & 2) ? ttAmount : 0;
+        float3 l0 = tex.Sample(smp, SetUV(i, uvSet.x)).rgb, l1 = tex1.Sample(smp, SetUV(i, uvSet.y)).rgb;
+        float3 l2 = tex2.Sample(smp, SetUV(i, uvSet.z)).rgb, l3 = tex3.Sample(smp, SetUV(i, uvSet.w)).rgb;
+        l0 = LayerPaint(Lin(l0), vc * vtGain.x, tt * ttGain.x, ma.x, i.vx, vtAmount.x, vtKeep.x, ta.x, ttKeep.x);
+        l1 = LayerPaint(Lin(l1), vc * vtGain.y, tt * ttGain.y, ma.y, i.vx, vtAmount.y, vtKeep.y, ta.y, ttKeep.y);
+        l2 = LayerPaint(Lin(l2), vc * vtGain.z, tt * ttGain.z, ma.z, i.vx, vtAmount.z, vtKeep.z, ta.z, ttKeep.z);
+        l3 = LayerPaint(Lin(l3), vc * vtGain.w, tt * ttGain.w, ma.w, i.vx, vtAmount.w, vtKeep.w, ta.w, ttKeep.w);
+        if (mat.z > 0) {
+            float2 u0 = SetUV(i, uvSet.x), u1 = SetUV(i, uvSet.y), u2 = SetUV(i, uvSet.z), u3 = SetUV(i, uvSet.w);
+            float4 gx01 = float4(ddx(u0), ddx(u1)), gy01 = float4(ddy(u0), ddy(u1)), gx23 = float4(ddx(u2), ddx(u3)), gy23 = float4(ddy(u2), ddy(u3));
+            [branch] if (tdn > 0) {
+                float e = saturate(tdn * 5);       // its brightness goes over the last metre instead of at once
+                d0 = Detail(0, u0, 1, i.sc, gx01.xy, gy01.xy) * tw.x; d1 = Detail(1, u1, 1, i.sc, gx01.zw, gy01.zw) * tw.y;
+                d2 = Detail(2, u2, 1, i.sc, gx23.xy, gy23.xy) * tw.z; d3 = Detail(3, u3, 1, i.sc, gx23.zw, gy23.zw) * tw.w;
+                l0 *= lerp(1, DetailLight(0, d0), e); l1 *= lerp(1, DetailLight(1, d1), e);
+                l2 *= lerp(1, DetailLight(2, d2), e); l3 *= lerp(1, DetailLight(3, d3), e);
+                // the relief's strength is capped at 1 after the distance fade
+                float4 q = float4(dtShape[0].x, dtShape[1].x, dtShape[2].x, dtShape[3].x), r = saturate(q * tdn) / max(q, 1e-4);
+                d0.xy *= r.x; d1.xy *= r.y; d2.xy *= r.z; d3.xy *= r.w;
+            }
+        }
+        base = pow(max(l0 * tw.x + l1 * tw.y + l2 * tw.z + l3 * tw.w, 0), 1 / 2.2);
+        if (params.y > 2.5) { alpha = i.wt.a; clip(alpha - 0.01); }  // patch over the ground: a = its opacity
+    } else if (vehicle) {
+        shine = Vehicle(i);
+        base = pow(max(shine.colour * (1 - shine.metal), 0), 1 / 2.2);
+    } else if (params.x > 0.5) {
+        float4 t = tex.Sample(smp, i.uv), m1 = 0;
+        if (params.y > 5.5 || params.y < -0.5 || params.w < -1.5) t = 1;   // a text placed by the map, a vehicle prop: plain colour
+        if (params.y > 4.5) {                      // sign lettering: the glyph's distance field cuts it out
+            float g = bnoise.Sample(smp, i.uv).r, w = max(fwidth(g), 1e-3);
+            clip(dot(i.n, cam.xyz - i.w));         // seen from behind it would show through the thin sheet
+            float cut = 0.5;
+            if (params.y > 5.5) {                  // the game's "signs" shader: the cut-out threshold falls with the
+                float far = length(i.w - cam.xyz), k = smoothstep(1, 15, far);      // distance, so far text gets fatter
+                cut = max(0.02, 0.5 - min(0.95, far * k / 100));
+            }
+            alpha = saturate((g - cut) / w + 0.5);
+            clip(alpha - 0.05);
+        } else {
+            if (tdOn > 0) {                        // terrain decal: vertex alpha against the material map's height
+                m1 = mat.x > 0 ? tex1.Sample(smp, i.uv) : float4(0.5, 0.5, 0.5, 1);
+                float h = clamp((m1.b - tdLow) / (abs(tdHigh - tdLow) < 1e-4 ? 1e-4 : tdHigh - tdLow), 1e-4, 0.9999);
+                float2 ab = float2(i.wt.r * h, (1 - i.wt.r) * (1 - h));
+                ab = pow(ab / max(max(ab.x, ab.y), 1e-6), tdPower);
+                alpha = saturate(ab.x / (ab.x + ab.y)) * (tdOn > 1.5 ? t.a : 1) * op;
+                clip(alpha - 0.01);
+            } else if (params.y > 1.5) { clip(t.a - 0.02); alpha = t.a * op; }
+            else if (cutout > 1.5 && params.y > 0.5) { // trees, grass: the alpha is the coverage (the game dithers by it); cards
+                alpha = t.a;                           // seen edge on go. (tdLow, tdHigh, tdPower: see FOLIAGE_EDGE)
+                if (tdLow != 0 || tdHigh != 0) {
+                    float c = abs(dot(normalize(cross(ddx(i.w), ddy(i.w)) + 1e-12), normalize(cam.xyz - i.w)));
+                    clip(alpha - min(tdLow + 1 - pow(max(c, 1e-4), tdHigh), tdPower));
+                }
+                clip(alpha - 0.05);
+            } else if (cutout > 0 && params.y > 0.5) {   // the game dithers by the alpha, sharper up close: the same
+                float up = saturate(1 - tex.CalculateLevelOfDetail(smp, i.uv)), w = max(1 - up, 1e-4);   // coverage
+                float lo = saturate(0.5 - w), hi = saturate(0.5 + w);
+                alpha = lerp(t.a, saturate((t.a - lo) / (hi - lo)), up);
+                clip(alpha - 0.05);
+            } else if (!SOLID && params.y > 0.5) clip(t.a - 0.3);
+        }
+        if (params.y > 2.5 && params.y < 3.5 && tdOn == 0) { alpha *= i.wt.r; clip(alpha - 0.01); }   // overlay faded by vertex alpha
+        if (mat.z > 0) {
+            d0 = Detail(0, i.uv, mat.z > 1.5 ? tex1.Sample(smp, i.uv) : 0, i.sc, ddx(i.uv), ddy(i.uv));
+            t.rgb *= pow(DetailLight(0, d0), 1 / 2.2);
+        }
+        float3 pal = Lin(i.wt.gba);                // the drawable's palette colour (white if none), in linear colour
+        if (tdOn > 0) {
+            float3 c = Lin(t.rgb), v = pal * tdGain;
+            v = tdKeep == 1 ? saturate(c * v) : v * dot(c, float3(0.2125, 0.7154, 0.0721));
+            base = pow(max(lerp(c, v, tdAmount * (tdByAlpha != 0 ? m1.a : 1)), 0), 1 / 2.2);
+        } else {                                   // held back by the mask; sharpened: white - palette - second colour
+            float q = 1;
+            if (mat.x > 0) q = 1 - (1 - tex1.Sample(smp, i.uv).a) * mat.x;
+            float3 c = lerp(1, pal, q + mat.y * (smoothstep(0, 1, 2 * q) - q));
+            c = lerp(c, colour2, mat.y * smoothstep(0, 1, 2 * q - 1));
+            base = t.rgb * pow(max(c, 0), 1 / 2.2);
+        }
+        if (LAYW > 2.5) {                         // overlay layer on uv1 (grime, adverts): its alpha x colour0.a
+            float4 g = tex3.Sample(smp, i.uv1);
+            float a = saturate(i.wt.r * g.a);      // blended in linear colour, as the game does
+            float3 b = pow(max(base, 0), 2.2), o1 = pow(max(g.rgb, 0), 2.2);
+            if (LAYW > 3.5) {                     // "overlay" blend over the base, desaturated by the weight
+                float3 s = lerp(b, dot(b, float3(0.2125, 0.7154, 0.0721)), a);
+                o1 = o1 < 0.5 ? 2 * o1 * s : 1 - 2 * (1 - o1) * (1 - s);
+            }
+            base = pow(max(lerp(b, o1, a), 0), 1 / 2.2);
+        }
+    }
+    const bool bulb = gCol.w > 0 && i.tn.a > 0 && i.tn.a < 0.012;
+    if (i.tn.a > 0) base *= lerp(1, saturate(i.tn.rgb * 2), i.tn.a);   // grass: the batch record's colour
+    float mirrors = vehicle ? 1 : 0;
+    const float inside = (i.tn.a == 0 && i.tn.r > 0) || (bulb && i.tn.a > 0.006) ? 1 : 0;       // in a building's interior
+    if (onePad > 0.5 && params.x > 0.5) {          // metal has no colour of its own, it tints what it mirrors; the rest mirrors 4 %
+        float3 g = gloss.Sample(smp, tlw >= 0 ? tl0 : i.uv).rgb;
+        if (tlw >= 0) {
+            g = lerp(g, gloss1.Sample(smp, tl1).rgb, saturate(tlw));
+            if (more) g = lerp(g, matmap2.Sample(smp, tl2).rgb, saturate(tlw - 1));
+            if (more && mlCount > 3.5) g = lerp(g, matmap3.Sample(smp, tl3).rgb, saturate(tlw - 2));
+            g.r *= 1 - dirty;
+        }
+        shine.colour = Lin(base); shine.metal = g.r; shine.rough = g.g; shine.shade = 1; shine.coatRough = 0.5;
+        base = pow(max(shine.colour * (1 - g.r), 0), 1 / 2.2);
+        mirrors = 1;
+    }
+    room = inside > 0.5;
+    float3 n = normalize(i.n);
+    if (params.x > 0.5 && sun.w > 0.5 && dot(i.tg.xyz, i.tg.xyz) > 1e-4) {   // normal map (tangent space)
+        float3 m;
+        if (tlw >= 0) {                            // two-layer material: blended like its colours, less colour1.g
+            float k = max(0, tlw - i.vx);
+            m = nrm0.Sample(smp, tl0).rgb;
+            float3 dk = lerp(d0, d1, saturate(k));
+            if (sun.w > 1.5) m = lerp(m, nrm1.Sample(smp, tl1).rgb, saturate(k));
+            if (more && sun.w > 1.5) {
+                m = lerp(m, nrm2.Sample(smp, tl2).rgb, saturate(k - 1)); dk = lerp(dk, d2, saturate(k - 1));
+                if (mlCount > 3.5) { m = lerp(m, nrm3.Sample(smp, tl3).rgb, saturate(k - 2)); dk = lerp(dk, d3, saturate(k - 2)); }
+            }
+            m = Fine(m, dk, 1);
+        } else if (sun.w > 1.5) {                  // terrain: one normal map per layer, same weights as the colours
+            m = Bump(nrm0.Sample(smp, SetUV(i, uvSet.x)).rgb, nStrength.x) * tw.x + Bump(nrm1.Sample(smp, SetUV(i, uvSet.y)).rgb, nStrength.y) * tw.y +
+                Bump(nrm2.Sample(smp, SetUV(i, uvSet.z)).rgb, nStrength.z) * tw.z + Bump(nrm3.Sample(smp, SetUV(i, uvSet.w)).rgb, nStrength.w) * tw.w;
+            m.xy += d0.xy * tw.x + d1.xy * tw.y + d2.xy * tw.z + d3.xy * tw.w;
+        } else m = Fine(nrm0.Sample(smp, LAYW > 1.5 && LAYW < 2.5 ? i.uv1 : i.uv).rgb, d0, nrmScale);   // paint: same layout as its colours
+        float3 t = normalize(i.tg.xyz - n * dot(i.tg.xyz, n));
+        float3 b = cross(n, t) * (i.tg.w < 0 ? -1 : 1);
+        if (params.y > 1.5 && params.y < 4.5) {    // decal: laid over the ground's normal (taken as its own surface's)
+            float k = saturate(alpha / max(op, 1e-3)) * relief;
+            m = lerp(float3(0, 0, 1), m, k);
+        }
+        float3 n0 = n;
+        n = normalize(t * m.x + b * m.y + n * m.z);
+        if (params.w < -0.5) {                     // the light with and without it, halved: multiplied in as 2 x source x picture
+            float3 S = SunDir(); if (!Studio() && dot(n0, cam.xyz - i.w) < 0) { n = -n; n0 = -n0; }
+            float a = Studio() ? abs(dot(n, S)) : saturate(dot(n, S)), b0 = Studio() ? abs(dot(n0, S)) : saturate(dot(n0, S)), h = Hemi(n), h0 = Hemi(n0);
+            float q = (h + 0.8 * a) / (h0 + 0.8 * b0);
+            if (!Studio()) {
+                const float3 lw = float3(0.2125, 0.7154, 0.0721);
+                q = pow(dot(Amb(n) + SunL() * a, lw) / max(dot(Amb(n0) + SunL() * b0, lw), 1e-6), 1 / 2.2);
+                if (room) q = 1;
+            }
+            float fg = Studio() ? 1 : exp(-length(i.w - cam.xyz) * aFog.x);
+            o.c = float4(saturate(lerp(1, q, fg) * 0.5).xxx, 1);
+            o.d = float4(saturate(a / max(b0, 0.05) * 0.5).xxx, 1);
+            return o;
+        }
+    }
+    if (params.w < -0.5) { o.c = o.d = 0.5; return o; }
+    const float3 S = SunDir(), v = normalize(cam.xyz - i.w);
+    float d, hemi = Hemi(n); float3 amb, dir;      // light of the sky and of the sun
+    if (Studio()) { d = abs(dot(n, S)); amb = pow(hemi, 2.2); dir = pow(hemi + 0.8 * d, 2.2) - amb; }
+    else {
+        if (!leaf && dot(i.n, v) < 0) n = -n;      // seen from behind
+        d = leaf ? saturate(dot(n, S) * 0.6 + 0.4) : saturate(dot(n, S));       // leaves let light through
+        amb = Amb(n); dir = SunL() * d;
+    }
+    float3 lin = Lin(base);
+    const bool own = mirrors > 0;
+    if (own && dot(n, v) < 0) n = -n;
+    if (own && !vehicle) shine.rough *= 1 - 0.3 * pow(1 - saturate(dot(n, v)), 5);      // smoother at a glance (8f296ec1: -0.3 nearly everywhere)
+    Lit lamp = LampLight(i.w, i.p.xy, n, v, own ? lerp(0.04, shine.colour, shine.metal) : 0.04, own ? shine.rough : 1, mirrors);
+    if (!Studio()) { if (room) { amb += lamp.bounce * pow(Hemi(n), 2.2) * 12.5; roomLight = amb * 10; } amb += lamp.diffuse; }
+    if (mirrors > 0) {                             // light in linear colour: the base like everything else, then what it mirrors
+        float3 h = normalize(v + S), r = reflect(-v, n);
+        float nv = max(dot(n, v), 1e-3), nl = saturate(dot(n, S)), nh = saturate(dot(n, h)), vh = saturate(dot(v, h));
+        float3 f0 = lerp(0.04, shine.colour, shine.metal), fr = f0 + (1 - f0) * pow(1 - vh, 5);
+        float cf = 0.04 + 0.96 * pow(1 - vh, 5);
+        float3 lit = fr * Glint(shine.rough, nh, nl, nv, vh) * nl, all = Around(r, shine.rough, inside) * Fresnel(f0, shine.rough, nv) * shine.shade;
+        lit *= mirrors; all *= mirrors;
+        float ce = Fresnel(0.04, shine.coatRough, nv).x * shine.coat;
+        lit = lit * (1 - cf * shine.coat) + cf * shine.coat * Glint(shine.coatRough, nh, nl, nv, vh) * nl;
+        all = all * (1 - ce) + ce * Around(r, shine.coatRough, inside) * shine.shade;
+        amb = lin * amb * lerp(1, shine.shade, 0.6) * (1 - ce) + all + lamp.mirror * mirrors;
+        dir = lin * dir * (1 - ce) + SunL() * lit;
+    } else { amb *= lin; dir *= lin; }
+    if (gCol.w > 0 && aMore.z > 0) amb += Glow(i, abs(dot(n, v)));
+    o.c = float4(Tone(Haze(amb + dir, i.w)), alpha);
+    o.d = float4(room ? 0 : max(o.c.rgb - Tone(Haze(amb, i.w)), 0), alpha);
+    return o;
+}
+)";
+const char* kFoliageHlsl = R"(
+// A lamp's bulb seen through its glass. The game lays the glass over it before the picture is brought into the screen's range,
+// so a bright bulb stays bright; here glass is laid over the finished picture, so what the bulb sends through is put back
+PO psg(VO i) {
+    PO o;
+    o.c = float4(Tone(Haze(0.15 * Glow(i, abs(dot(normalize(i.n), normalize(cam.xyz - i.w)))), i.w)), 0);
+    o.d = 0;
+    return o;
+}
+// The game drops a leaf's pixel where its noise is above the alpha and lets the frames average out. The noise is shifted by
+// the texture position, so leaves behind each other fill each other's gaps. Here: the same noise, spread over the samples
+struct PF { float4 c : SV_Target0; float4 d : SV_Target1; uint m : SV_Coverage; };
+PF psf(VO i) {
+    leaf = true;
+    PO o = ps(i);
+    float2 p = i.p.xy + 5.588238 * (float)((((int)(i.uv.y * 10) << 4) | 9) & 63);
+    float n = frac(52.9829189 * frac(dot(p, float2(0.0671106, 0.00583715))));
+    PF f; f.c = float4(o.c.rgb, 1); f.d = o.d; f.m = 0;
+    for (uint k = 0; k < 4; k++) if (frac(n + k * 0.25) < o.c.a) f.m |= 1u << k;
+    return f;
+}
+)";
+// Power lines, after the game's MSNC_VS_Cable / PS_Cable: the line sags and sways by texcoord0.y (its slack in metres), and is
+// widened across the view. Thinner than a pixel it keeps a pixel's width and turns transparent instead. one0: colour, radius;
+// one1: second colour, wind; one2: least opacity near by, tiling, light of its own; one3.x: size of a pixel at 1 m.
+// Stand-ins for values the game sets each frame: the strength and speed of the wind, how far the least opacity reaches.
+const char* kCableHlsl = R"(
+VO cvs(VI i) {
+    float side = sign(i.uv.x), radius = nrmScale, slack = i.uv.y;
+    VO o = vs(i);
+    float2 q = sin(tdHigh * 0.04 * sin(6.2831853 * frac(mat.w * float2(0.23, 0.17) + i.vt.rg)));
+    o.w += float3(q, dot(q, q)) * slack;
+    float px = max(mul(float4(o.w, 1), viewProj).w, 0.01) * opacity, dist = length(o.w - cam.xyz);
+    float wide = max(radius, 0.6 * px);
+    float3 along = normalize(o.n), across = cross(cam.xyz - o.w, along);
+    across *= rsqrt(max(dot(across, across), 1e-8));
+    o.w += across * (side * wide);
+    o.p = mul(float4(o.w, 1), viewProj);
+    o.n = across; o.tg = float4(along, 1);
+    o.uv = float2(side, i.uv1.y * tdKeep);
+    o.vt = float4(lerp(colour2, float3(tdLow, tdPower, tdOn), i.vt.a), 1);
+    o.fd = max(saturate(radius / wide), tdAmount * (1 - smoothstep(0.1, 260, dist)));
+    return o;
+}
+PO cps(VO i) {
+    PO o;
+    float3 v = normalize(cam.xyz - i.w), side = normalize(i.n), up = normalize(cross(i.tg.xyz, side));
+    if (dot(up, v) < 0) up = -up;
+    float x = clamp(i.uv.x, -0.98, 0.98);
+    float3 n = side * x + up * sqrt(1 - x * x);                      // round
+    float3 base = i.vt.rgb * (params.x > 0.5 ? Lin(tex.Sample(smp, float2(i.uv.x * 0.5 + 0.5, i.uv.y)).rgb) : 1);
+    float3 amb = base * (Amb(n) + tdGain), dir = base * SunL() * saturate(dot(n, SunDir()));
+    o.c = float4(Tone(Haze(amb + dir, i.w)), i.fd);
+    o.d = float4(max(o.c.rgb - Tone(Haze(amb, i.w)), 0), i.fd);
+    return o;
+}
+)";
+// Plants far away, after the game's VS_Octa / PS_Octa. A plant is photographed from 8 x 8 sides, spread over the upper half of
+// the directions (a hemisphere unfolded to a square). The card faces the camera; the three pictures nearest to its direction are
+// mixed by their closeness (the corners of the triangle it falls in), each laid on the card as seen from its own side and
+// shifted by the stored depth, so they agree on where a branch is. colour2: centre, nrmScale: radius, tdLow: up axis.
+// Its numbers: visualsettings.dat, imposter.trees (weightScale*, gbuffDiffuseScale*, gbuffScale*). Left out: the plant's tint, the
+// offset and gain of the coverage (set while running, not found), wind.
+const char* kImposterHlsl = R"(
+struct IO { float4 p : SV_POSITION; float3 w : TEXCOORD0; nointerpolation float3 c : TEXCOORD1; nointerpolation float4 eye : TEXCOORD2;
+    nointerpolation float4 a0 : TEXCOORD3; nointerpolation float4 b0 : TEXCOORD4; nointerpolation float4 a1 : TEXCOORD5; nointerpolation float4 b1 : TEXCOORD6;
+    nointerpolation float4 a2 : TEXCOORD7; nointerpolation float4 b2 : TEXCOORD8; nointerpolation float3 wt : TEXCOORD9;
+    nointerpolation float3 X : TEXCOORD10; nointerpolation float3 Y : TEXCOORD11; nointerpolation float3 Z : TEXCOORD12; nointerpolation float fd : TEXCOORD13; };
+void Side(float2 c, float3 X, float3 Y, float3 Z, float3 U, float2 size, out float4 a, out float4 b) {      // picture c: its axes on the card
+    float2 d = float2(c.x - c.y, c.x + c.y) / 7 - float2(0, 1);
+    float3 l = normalize(float3(d, (1 - abs(d.x) - abs(d.y)) * 8 / 7 - 1.0 / 7));
+    float3 F = X * l.x + Y * l.y + Z * l.z, R = normalize(cross(U, F));
+    a = float4(R / size.x, c.x); b = float4(cross(R, F) / size.y, c.y);
+}
+IO ivs(VI i) {
+    IO o;
+    float3 X = float3(i.r0.x, i.r1.x, i.r2.x), Y = float3(i.r0.y, i.r1.y, i.r2.y), Z = float3(i.r0.z, i.r1.z, i.r2.z);
+    float2 grow = float2(length(X), length(Z));
+    X = normalize(X); Y = normalize(Y); Z = normalize(Z);
+    float3 U = tdLow < 0.5 ? X : tdLow < 1.5 ? Y : Z;
+    float4 m = float4(colour2, 1);
+    o.c = float3(dot(i.r0, m), dot(i.r1, m), dot(i.r2, m));
+    float3 eye = cam.xyz;                              // there are no pictures from below: at most 1 : 7 up
+    if (o.c.z > eye.z) eye.z = max(eye.z, o.c.z - length(o.c - eye) / 7);
+    float3 V = normalize(eye - o.c), l = float3(dot(V, X), dot(V, Y), saturate((dot(V, Z) + 1.0 / 14) * 14 / 15));
+    l = normalize(l); l.xy /= abs(l.x) + abs(l.y) + l.z;
+    float2 g = saturate(float2(1 + l.x + l.y, 1 - l.x + l.y) / 2) * 7, c = min(floor(g), 6), f = g - c;
+    bool low = f.x + f.y <= 1;
+    float2 q = low ? f : 1 - f.yx;
+    o.wt = float3(q, 1 - q.x - q.y);
+    // the nearest picture gains weight towards the rim of the square, where neighbours differ most, and far away
+    float dist = length(eye - o.c), top = max(o.wt.x, max(o.wt.y, o.wt.z)), least = min(o.wt.x, min(o.wt.y, o.wt.z)), mid = 1 - top - least;
+    float gain = lerp(1, 10, saturate((dist - 300) / 1700)) * 2 / 7 * (top - 1.0 / 3) * max(abs(g.x - 3.5), abs(g.y - 3.5));
+    float w1 = saturate(top + gain), w2 = saturate(mid - gain / 2), w3 = saturate(1 - w1 - w2);
+    float3 was = o.wt;
+    o.wt = was == top ? w1 : was == least ? w3 : w2;
+    if (was.x == top && was.y == top) o.wt.y = w2;            // (a tie: one of them)
+    uint tw, th; tex.GetDimensions(tw, th);
+    float2 size = 2 * nrmScale * grow * float2((float)tw / th, 1);
+    Side(c + float2(1, 0), X, Y, Z, U, size, o.a0, o.b0);
+    Side(c + float2(0, 1), X, Y, Z, U, size, o.a1, o.b1);
+    Side(low ? c : c + 1, X, Y, Z, U, size, o.a2, o.b2);
+    float3 R = normalize(cross(U, V)), T = cross(V, R);
+    o.w = o.c + R * (i.uv.x * size.x / 2) + T * (i.uv.y * size.y / 2);
+    o.p = mul(float4(o.w, 1), viewProj);
+    o.eye = float4(eye, nrmScale * grow.x);
+    o.X = X; o.Y = Y; o.Z = Z; o.fd = i.fd;
+    return o;
+}
+struct PI { float4 c : SV_Target0; float4 d : SV_Target1; uint m : SV_Coverage; float z : SV_Depth; };
+float2 On(float3 p, float4 a, float4 b) { return float2(dot(p, a.xyz), dot(p, b.xyz)) + 0.5; }
+float2 Cell(float2 uv, float4 a, float4 b) { return (saturate(uv) + float2(a.w, b.w)) / 8; }
+// one picture in full: colour (linear light) and coverage, normal. Each is made into a colour before they are mixed: the weights may add
+// up to more than 1, which would shift the zero of the two colour differences.
+void Picture(float2 uv, float w, float3 up, inout float4 col, inout float3 nrm) {
+    float3 a = tex.Sample(smp, uv).rgb, n = nrm0.Sample(smp, uv).rgb * 2 - 1;
+    float2 b = tex1.Sample(smp, uv).rg - 0.501961;
+    col += w * float4(saturate(float3(a.b + 1.4 * b.g, a.b - 0.343 * b.r - 0.711 * b.g, a.b + 1.765 * b.r)), a.g);
+    nrm += w * (dot(abs(n), 1) < 1e-4 ? up : normalize(n));
+}
+PI ips(IO i) {
+    if (i.fd != 0) {
+        uint2 q = uint2(i.p.xy) & 3;
+        const float bayer[16] = {0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5};
+        float d = (bayer[q.y * 4 + q.x] + 0.5) / 16;
+        clip(i.fd > 0 ? (1 - i.fd) - d : d + i.fd);
+    }
+    leaf = true;
+    float3 p = i.w - i.c, ray = normalize(i.w - i.eye.xyz) * i.eye.w;
+    float2 u0 = On(p, i.a0, i.b0), u1 = On(p, i.a1, i.b1), u2 = On(p, i.a2, i.b2);
+    float2 e0 = On(p - ray, i.a0, i.b0) - u0, e1 = On(p - ray, i.a1, i.b1) - u1, e2 = On(p - ray, i.a2, i.b2) - u2;
+    // where along the ray the plant is: mean of the pictures' depths (0: a radius nearer, 1: farther than the card)
+    float2 s0 = tex.SampleBias(smp, Cell(u0, i.a0, i.b0), 1 + 3 * (1 - i.wt.x)).rg;
+    float2 s1 = tex.SampleBias(smp, Cell(u1, i.a1, i.b1), 1 + 3 * (1 - i.wt.y)).rg;
+    float2 s2 = tex.SampleBias(smp, Cell(u2, i.a2, i.b2), 1 + 3 * (1 - i.wt.z)).rg;
+    float3 cover = float3(s0.g, s1.g, s2.g) * i.wt;
+    float all = cover.x + cover.y + cover.z;
+    clip(all - 1e-4);
+    float t = clamp(2 * dot(cover, 0.5 - float3(s0.r, s1.r, s2.r)) / (all + 1e-4), -1, 1);
+    u0 = Cell(u0 + e0 * t, i.a0, i.b0); u1 = Cell(u1 + e1 * t, i.a1, i.b1); u2 = Cell(u2 + e2 * t, i.a2, i.b2);
+    float4 a = 0; float3 n = 0;
+    Picture(u0, i.wt.x, float3(0, 0, 1), a, n); Picture(u1, i.wt.y, float3(0, 0, 1), a, n); Picture(u2, i.wt.z, float3(0, 0, 1), a, n);
+    float3 lin = lerp(1, float3(0.6, 0.8, 0.8), saturate((length(i.eye.xyz - i.c) - 100) / 1000)) * a.rgb;
+    n = dot(abs(n), 1) < 1e-4 ? i.Z : normalize(i.X * n.x + i.Y * n.y + i.Z * n.z);
+    PI o;
+    float3 at = i.w - ray * t;
+    float4 h = mul(float4(at, 1), viewProj);
+    o.z = saturate(h.z / h.w);
+    float3 S = SunDir(), amb = lin * Amb(n), dir = lin * SunL() * saturate(dot(n, S) * 0.6 + 0.4);
+    o.c = float4(Tone(Haze(amb + dir, at)), 1);
+    o.d = float4(max(o.c.rgb - Tone(Haze(amb, at)), 0), 1);
+    float r = frac(52.9829189 * frac(dot(i.p.xy, float2(0.0671106, 0.00583715))));
+    o.m = 0;
+    for (uint k = 0; k < 4; k++) if (frac(r + k * 0.25) < a.a) o.m |= 1u << k;
+    return o;
+}
+)";
+const char* kWaterHlsl = R"(
+Texture2DMS<float> depth : register(t16);
+Texture2D scene : register(t17);                    // what is drawn so far
+Texture2D fogA : register(t18);                     // the world's water map: scattering, extinction per metre; 4 m texels ...
+Texture2D fogB : register(t19);
+Texture2D fogC : register(t20);                     // ... and 32 m
+Texture2D fogD : register(t21);
+float3 Lin3(float3 c) { return pow(max(c, 0), 2.2); }
+float ViewW(float d) { const float a = 0.4 / 39999.6; return 0.4 * 40000.0 / 39999.6 / max(d + a, 1e-9); }    // reversed depth -> metres ahead
+float Hg(float g, float c) { return (1 - g * g) / pow(max(1 + g * g - 2 * g * c, 1e-4), 1.5) * 0.0795775; }
+float3 Hg3(float3 g, float c) { return float3(Hg(g.x, c), Hg(g.y, c), Hg(g.z, c)); }
+// ripples: two layers of the smooth noise; far away its smaller mips flatten them
+float2 Slope(float2 p, float2 dx, float2 dy) {
+    const float e = 1.0 / 256;
+    float a = fineNoise.SampleGrad(smp, p, dx, dy).r;
+    return float2(fineNoise.SampleGrad(smp, p + float2(e, 0), dx, dy).r - a, fineNoise.SampleGrad(smp, p + float2(0, e), dx, dy).r - a);
+}
+// what a mirrored ray meets: the picture on screen, else the sky
+float3 Mirror(float3 w, float3 n, float3 toCam, float dist) {
+    float3 r = reflect(-toCam, n); r.z = max(r.z, 0.01); r = normalize(r);
+    float3 mir = Studio() ? 0.3 : SkyHazed(r);
+    uint W, H, S; depth.GetDimensions(W, H, S);
+    float t = 0.15 + dist * 0.01, step = t;
+    for (int k = 0; k < 28; k++) {
+        float4 q = mul(float4(w + r * t, 1), viewProj);
+        float2 u = q.xy / q.w * float2(0.5, -0.5) + 0.5;
+        if (q.w < 0.4 || any(u < 0) || any(u > 1)) break;
+        float zb = ViewW(depth.Load(int2(u * float2(W, H)), 0));
+        if (zb < q.w) {
+            if (q.w - zb < step * 1.5 + 0.3) {
+                float2 ed = saturate(min(u, 1 - u) * 12);
+                mir = lerp(mir, UnTone(scene.Load(int3(u * float2(W, H), 0)).rgb), ed.x * ed.y);
+                break;
+            }
+        }
+        step *= 1.22; t += step;
+    }
+    return mir;
+}
+PO wps(VO i) {
+    PO o; o.d = 0;
+    float3 toCam = cam.xyz - i.w; float dist = length(toCam); toCam /= dist;
+    // the medium: the material's own, else the world's map (as the game: fine tiles near, one coarse map beyond)
+    float3 ss = colour2, st = float3(nrmScale, tdLow, tdHigh);
+    if (max(st.x, max(st.y, st.z)) <= 0) {
+        float2 uc = float2((i.w.x + 13312) / 16384, (24576 - i.w.y) / 33792), uf = float2(uc.x, (11776 - i.w.y) / 20992);
+        float2 uk = clamp(uc, 0.001, 0.999);
+        float3 a = fogC.SampleLevel(smp, uk, 0).rgb, b = fogD.SampleLevel(smp, uk, 0).rgb;
+        if (all(uf > 0.0002) && all(uf < 0.9998)) {
+            float3 fa = fogA.SampleLevel(smp, uf, 0).rgb, fb = fogB.SampleLevel(smp, uf, 0).rgb;
+            float k = saturate(3 - dist / 1000) * (max(fb.x, max(fb.y, fb.z)) > 1e-6);
+            a = lerp(a, fa, k); b = lerp(b, fb, k);
+        }
+        ss = a; st = b;
+    }
+    st = max(max(st, ss), 1e-6);
+    // what lies behind the surface, and how far the ray runs through the water
+    int2 px = int2(i.p.xy);
+    float wS = mul(float4(i.w, 1), viewProj).w, wB = ViewW(depth.Load(px, 0));
+    float path = max(dist * (wB / wS - 1), 0), down = max(toCam.z, 0.02), h = path * down;
+    float3 bed = UnTone(scene.Load(int3(px, 0)).rgb);
+    // light through the surface, down to the bed and back up
+    float sz = max(sun.z, 1e-4), ts = 0.98 * (1 - pow(1 - sz, 5));
+    float3 T = exp(-st * path) * exp(-st * h / sz) * ts;
+    // light the water itself sends up: the game's three octave phase, evened out in cloudy water, along the ray
+    float c = -dot(sun.xyz, toCam);
+    const float3 g = float3(0.72, 0.82, 0.92);
+    float3 ph = Hg3(g, c) + 0.5 * Hg3(g * 0.5, c) + 0.25 * Hg3(g * 0.25, c);
+    float cloudy = saturate(max(ss.x, max(ss.y, ss.z)) * 10);
+    ph = lerp(ph, 0.0795775 * 1.75, cloudy * cloudy);
+    float3 ks = st * (1 + down / sz), ka = st * (1 + 1.2 * down);
+    float3 up = ss * (3.14159 * SunL() * ts * ph * (1 - exp(-ks * path)) / ks + Amb(float3(0, 0, 1)) * (1 - exp(-ka * path)) / ka);
+    float3 col = bed * T + up;
+    // mirror: sky, or what the ray meets on screen
+    float2 dx = ddx(i.w.xy), dy = ddy(i.w.xy);
+    float2 sl = (Slope(i.w.xy / 23, dx / 23, dy / 23) + Slope(i.w.yx / 9.1 + 0.37, dx.yx / 9.1, dy.yx / 9.1)) * (params.w > 0.5 ? 2.2 : 0.5);
+    float3 n = normalize(float3(-sl, 1));
+    float nv = saturate(dot(n, toCam)), F = 0.02 + 0.98 * pow(1 - nv, 5);
+    float3 mir = Mirror(i.w, n, toCam, dist);
+    col = lerp(col, mir, F);
+    float3 hv = normalize(toCam + SunDir());         // the sun's glitter
+    float nh = saturate(dot(n, hv)), nl = saturate(dot(n, SunDir()));
+    col += SunL() * Glint(0.16 + 0.1 * saturate(dist / 1500), nh, nl, max(nv, 0.02), 0) * nl * (0.02 + 0.98 * pow(1 - saturate(dot(toCam, hv)), 5));
+    if (params.y > 6.5) {                            // plants floating on it, in the tile's baked colour
+        float3 p = Lin3(tex.Sample(smp, i.uv).rgb);
+        col = lerp(col, p * (Amb(float3(0, 0, 1)) + SunL() * saturate(sun.z)), saturate(tex2.Sample(smp, i.uv).r));
+    }
+    o.c = float4(Tone(Haze(col, i.w)), 1);
+    return o;
+}
+)";
+const char* kFlowHlsl = R"(
+// Flowing water, after the game's standard_alpha_water / standard_alpha_waterfall
+cbuffer F : register(b1) { float4 fk[16]; };
+// noise without visible repeats, as the game samples it: every cell of a triangle grid shows its own turned and shifted piece
+float3 Cells(float2 p) {
+    float2 g = float2(3.4641016 * p.x - 2 * p.y, 4 * p.y), f = frac(g); int2 c = (int2)floor(g);
+    float w = 1 - f.x - f.y; int s = w <= 0 ? 1 : 0; float k = 1 - 2 * s;
+    float3 b = float3(w * k, s + k * f.y, s + k * f.x);
+    c += b.x >= max(b.y, b.z) ? int2(s, s) : b.y >= b.z ? int2(s, 1 - s) : int2(1 - s, s);
+    const uint M = 0xC083C5, A = 0x3C6EF35F;
+    uint x = (asuint(c.x) & 0xFFFFFF) * M + A, y = (asuint(c.y) & 0xFFFFFF) * M + A;
+    x += (y & 0xFFFFFF) * M; y += (x & 0xFFFFFF) * M; x ^= x >> 12; y ^= y >> 12; x += (y & 0xFFFFFF) * M;
+    float r = ((x & 0xFFFFFF) ^ (x >> 12)) / 16777216.0;
+    float2 o = float2(0.288675 * c.x + 0.144338 * c.y, 0.25 * c.y), d = p - o;
+    float an = abs(c.x * c.y) + abs(c.x + c.y) + 3.14159265, sn = sin(an), cs = cos(an);
+    return noiseA.SampleGrad(smp, o + float2(cs * d.x - sn * d.y, sn * d.x + cs * d.y) + r, ddx(p), ddy(p)).rgb;
+}
+float3 MapN(Texture2D t, float2 p) { return float3(t.Sample(smp, p).rg * 2 - 1, 0); }
+// raises the contrast of a mask by k; its core (m >= 0.8) stays as it is
+float Contrast(float v, float k, float m) { float c = saturate(v * (1 + 2 * k) - k); return lerp(c, v, saturate((m - 0.8) * 5)); }
+// the sheet sways: noise runs along the flow and moves its points along the normal and the tangent
+VO fvs(VI i) {
+    float2 n = noiseB.SampleLevel(smp, float2(i.uv.x * fk[14].w, (i.uv.y - mat.w * fk[15].y) * fk[15].x), 0).rg * 2 - 1;
+    i.p += i.n * (fk[15].z * i.vt.g * n.r) + i.tg.xyz * (fk[13].w * i.vt.b * n.g);
+    return vs(i);
+}
+PO fps(VO i) {
+    PO o;
+    float3 toCam = cam.xyz - i.w; float dist = length(toCam); toCam /= dist;
+    float T = mat.w; float2 uv = i.uv, raw = i.uv1;
+    float3 n0 = normalize(i.n), tg = i.tg.xyz; if (dot(tg, tg) < 1e-6) tg = float3(1, 0, 0);
+    tg = normalize(tg - n0 * dot(n0, tg)); float3 bt = cross(n0, tg) * (i.tg.w < 0 ? -1 : 1);
+    float a, foam, thick = 0, ior = 1.2, f0 = 0.04; float2 nm; float3 col, sg = 0, ab = 0;
+    if (params.w < 2.5) {
+        // speeds: a negative one falls back to the first pair
+        float2 v0 = fk[4].xy, v1 = fk[4].zw, v2 = fk[5].xy, v3 = fk[5].zw;
+        v1 = v1 >= 0 ? v1 : v0; v2 = v2 >= 0 ? v2 : v0; v3 = v3 >= 0 ? v3 : v0;
+        float ts = T;
+        float2 main = uv - v0 * ts;
+        // two scrolling layers of waves
+        nm = (MapN(nrm0, (uv - v1 * ts) * fk[6].xy).xy + MapN(nrm0, (uv - v2 * ts) * fk[6].zw).xy) * 0.5 * fk[10].w * sun.w;
+        // it starts and ends raggedly along the flow
+        a = 1 - saturate((fk[1].x - uv.y + fk[1].z * (2 * Cells(main * fk[0].xy).g - 1)) / max(fk[1].y, 1e-4));
+        a *= 1 - saturate((uv.y - fk[1].w + fk[2].y * (2 * Cells(main * fk[0].zw).r - 1)) / max(fk[2].x, 1e-4));
+        if (fk[9].x > 0) {                                      // streaks, stronger towards the sides
+            float s = saturate((raw.x - fk[9].z) / max(fk[9].w, 1e-4)) * saturate((1 - raw.x - fk[9].z) / max(fk[9].w, 1e-4));
+            float2 p = main * fk[10].xy;
+            float g = noiseA.Sample(smp, p).r * noiseA.Sample(smp, p - float2(0, T * fk[9].y)).r * fk[9].x + 1 - s;
+            a = saturate(a - g + g * s);
+        }
+        a *= 1 - saturate((raw.y - fk[2].z + fk[3].x * (2 * noiseA.Sample(smp, main * fk[0].zw).b - 1)) / max(fk[2].w, 1e-4));
+        float near = fk[10].z > 0 ? saturate((dist - fk[10].z) / fk[10].z) : 1;
+        if (min(a, near) <= 0) discard;
+        // a rim: thicker and more opaque where the opacity passes the threshold
+        float t = max(fk[3].z, 1e-4), hi = saturate((a - t) / t), k = a < t ? a / t : 1 - hi;
+        thick = min(fk[13].x * lerp(1, fk[3].y, k), 2);
+        a = saturate(a + fk[3].w * k) * i.wt.r;
+        a = fk[13].z > 0 ? saturate(a / fk[13].z) : 1;
+        float2 uf = uv - v3 * ts;
+        float2 fn = noiseA.Sample(smp, uf * fk[8].zw).rg;
+        float ff = noiseB.Sample(smp, uf * fk[8].xy).r * (fk[7].w - 2 + 2 * (fn.x + fn.y));
+        foam = saturate(pow(max(ff, 1e-4), 15)) * i.vt.r;
+        col = Lin3(fk[7].xyz); ior = max(fk[13].y, 1.001);
+        float3 al = fk[14].xyz * i.wt.gba;
+        sg = al * fk[11].xyz; ab = (1 - al * fk[12].w) * fk[12].xyz;
+    } else {
+        // two layers of streaks: the first near the lip, the second takes over down the fall
+        float2 pa = uv * fk[0].xy + fk[0].zw - float2(0, T * fk[2].y), pb = uv * fk[1].xy + fk[1].zw - float2(0, T * fk[3].z);
+        float4 A = tex.Sample(smp, pa), B = tex1.Sample(smp, pb);
+        float a1 = (A.a + tex.Sample(smp, pa - float2(0, T * fk[2].z)).a) * 0.5;
+        float a2 = (B.a + tex1.Sample(smp, pb - float2(0, T * fk[3].w)).a) * 0.5;
+        a1 = saturate((a1 - fk[2].w) / max(1 - fk[2].w, 1e-4)); a1 = fk[2].x * saturate(a1 * (1 + 2 * fk[3].x) - fk[3].x);
+        a2 = saturate((a2 - fk[4].x) / max(1 - fk[4].x, 1e-4)); a2 = fk[3].y * saturate(a2 * (1 + 2 * fk[4].y) - fk[4].y);
+        float w = uv.y - fk[4].w * (2 * Cells(uv * fk[9].xy).g - 1) - fk[4].z;
+        w = fk[5].x > 0 ? saturate(w / fk[5].x) : w > 0;
+        a = saturate(lerp(a1, a2, w));
+        float s = saturate((raw.x - fk[5].y) / max(fk[5].z, 1e-4)) * saturate((1 - raw.x - fk[5].y) / max(fk[5].z, 1e-4));
+        a = Contrast(a * s, fk[5].w, s);
+        s = saturate((raw.y - fk[6].x) / max(fk[6].y, 1e-4)); a = Contrast(a * s, fk[6].z, s);
+        s = saturate((fk[6].w - raw.y) / max(fk[7].x, 1e-4)); a = Contrast(a * s, fk[7].y, s);
+        a *= i.wt.r * (fk[7].z > 0 ? saturate((dist - fk[7].z) / fk[7].z) : 1);
+        if (a <= 0.002) discard;
+        nm = lerp(MapN(nrm0, pa).xy, MapN(nrm1, pb).xy, w) * sun.w;
+        col = Lin3(lerp(A.rgb, B.rgb, w)) * fk[8].xyz * Lin3(i.wt.gba);
+        foam = 1; a = saturate((a - fk[7].w) / max(1 - fk[7].w, 1e-4)); f0 = 0.02;
+    }
+    float3 n = normalize(n0 * sqrt(max(1 - dot(nm, nm), 0.0001)) + tg * nm.x + bt * nm.y);
+    if (dot(n0, toCam) < 0) n = -n;
+    float nv = saturate(dot(n, toCam)), F = f0 + (1 - f0) * pow(1 - nv, 5);
+    float3 lit = Amb(n) + SunL() * abs(dot(n, SunDir()));
+    // light through the sheet: its medium, and what lies behind it, seen bent
+    float3 ext = max(sg + ab, 1e-6), Tr = exp(-ext * thick / max(nv, 0.2));
+    float3 body = lerp(sg / ext * (1 - Tr) * lit, col * lit, foam);
+    float3 mir = foam < 1 ? Mirror(i.w, n, toCam, dist) : Amb(n);
+    float3 gl = SunL() * pow(saturate(dot(n, normalize(toCam + SunDir()))), 220) * 9 * (1 - foam);
+    float3 S = body * (1 - F) + (mir + gl) * F, th = Tr * (1 - foam) * (1 - F);
+    float3 r = refract(-toCam, n, 1 / ior);
+    float4 q = mul(float4(i.w + r * (thick + 0.05), 1), viewProj);
+    uint W, H, N; depth.GetDimensions(W, H, N);
+    int2 px = int2(i.p.xy), p2 = int2(clamp((q.xy / q.w * float2(0.5, -0.5) + 0.5) * float2(W, H), 0, float2(W, H) - 1));
+    if (ViewW(depth.Load(p2, 0)) < mul(float4(i.w, 1), viewProj).w) p2 = px;      // something in front of the sheet
+    float3 behind = UnTone(scene.Load(int3(p2, 0)).rgb);
+    // sheets lie over each other: only part of what is behind comes from the picture, the rest shows through the blend
+    float cover = max(1 - min(th.x, min(th.y, th.z)), 0.6);
+    o.c = float4(Tone(Haze((S + max(cover - 1 + th, 0) * behind) / cover, i.w)), a * cover);
+    o.d = float4(0, 0, 0, a * cover);
+    return o;
+}
+)";
+const char* kSkyHlsl = R"(
+// The dome, before everything else: the sky's picture, sun, moon, and stars. The game draws its stars from textures
+// (textures.rpf skydome); here they are points strewn over a cube
+struct SO { float4 p : SV_POSITION; float2 q : TEXCOORD0; };
+SO skyvs(uint id : SV_VertexID) { SO o; o.q = float2(id == 1 ? 3 : -1, id == 2 ? 3 : -1); o.p = float4(o.q, 0, 1); return o; }
+float3 Stars(float3 d) {
+    float3 a = abs(d); float m = max(a.x, max(a.y, a.z)); float2 u = a.x == m ? d.yz / d.x : a.y == m ? d.xz / d.y : d.xy / d.z;
+    float2 g = u * 90, c = floor(g); float s = a.x == m ? 1 : a.y == m ? 2 : 3;
+    float3 r = frac(sin(float3(dot(float3(c, s), float3(127.1, 311.7, 74.7)), dot(float3(c, s), float3(269.5, 183.3, 246.1)), dot(float3(c, s), float3(113.5, 271.9, 124.6)))) * 43758.5453);
+    float2 o = frac(g) - 0.2 - 0.6 * r.xy;
+    float b = pow(r.z, 14) * exp(-dot(o, o) * 220);
+    return b * lerp(float3(0.55, 0.63, 1), float3(1, 0.85, 0.7), r.x);
+}
+PO skyps(SO i) {
+    PO o; o.d = 0;
+    float3 d = normalize(aFwd.xyz + aRight.xyz * i.q.x + aUp.xyz * i.q.y), c = SkyAt(d);
+    float over = smoothstep(-0.004, 0.004, d.z);
+    float s = dot(d, aSunDir.xyz), mo = dot(d, aMoonDir.xyz);
+    float es = 0.12 * (1 - aSunDir.w), em = 0.05 * (1 - aMoonDir.w);
+    float inMoon = smoothstep(aMoonDir.w - em, aMoonDir.w + em, mo);
+    if (aSunDisc.w > 0) c += Stars(d) * aSunDisc.w * 0.6 * over * saturate(d.z * 4) * (1 - inMoon);
+    c += aSunDisc.rgb * smoothstep(aSunDir.w - es, aSunDir.w + es, s) * over + aMoonDisc.rgb * inMoon * over;
+    if (aRay.w > 0.5) c = HazeOver(c, d, 0, aFog.x * min((aFog.z - HazeSum(cam.z)) / max(d.z, 0.002), 40000));
+    float n = frac(52.9829189 * frac(dot(i.p.xy, float2(0.0671106, 0.00583715)))) - 0.5;
+    o.c = float4(Tone(c) + n / 255, 1);
+    return o;
+}
+// the finished picture's luminance, the tone curve undone (lamps.cpp reads it back)
+float mps(SO i) : SV_Target0 {
+    float s = 0;
+    for (uint k = 0; k < 16; k++) {
+        float2 uv = (floor(i.p.xy) + (float2(k & 3, k >> 2) + 0.5) * 0.25) / float2(64, 36);
+        s += dot(UnTone(tex.SampleLevel(smp, uv, 0).rgb), float3(0.2125, 0.7154, 0.0721));
+    }
+    return s / 16;
+}
+)";
+const char* kLineHlsl = R"(
+cbuffer C : register(b0) { row_major float4x4 viewProj; float4 cam; float4 sun; float4 params; float4 sky; };
+struct VI { float3 p : POSITION; float4 c : COLOR; };
+struct VO { float4 p : SV_POSITION; float4 c : COLOR; };
+VO vs(VI i) { VO o; o.p = mul(float4(i.p, 1), viewProj); o.c = i.c; return o; }
+float4 ps(VO i) : SV_TARGET { return i.c; }
+)";
+bool Compile(const char* src, const char* entry, const char* target, ID3DBlob** out) {
+    ID3DBlob* err = nullptr;
+    // compiled once (seconds in all) and kept next to the program, under a hash of the source
+    uint64_t h = 1469598103934665603ull;
+    for (const char* s : {src, entry, target}) { for (; *s; s++) h = (h ^ (uint8_t)*s) * 1099511628211ull; h = (h ^ 1) * 1099511628211ull; }
+    wchar_t dir[MAX_PATH]; GetModuleFileNameW(nullptr, dir, MAX_PATH);
+    if (wchar_t* e = wcsrchr(dir, L'\\')) *e = 0;
+    wcscat_s(dir, L"\\shader_cache");
+    wchar_t file[MAX_PATH]; swprintf_s(file, L"%s\\%016llx.cso", dir, (unsigned long long)h);
+    if (GetFileAttributesW(file) != INVALID_FILE_ATTRIBUTES && SUCCEEDED(D3DReadFileToBlob(file, out))) return true;
+    HRESULT hr = D3DCompile(src, strlen(src), nullptr, nullptr, nullptr, entry, target, D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, out, &err);
+    if (SUCCEEDED(hr)) { CreateDirectoryW(dir, nullptr); D3DWriteBlobToFile(*out, file, TRUE); }
+    if (FAILED(hr) && err) {                 // a shader that does not compile must not go unnoticed: %TEMP%\\ttpf_shader_errors.txt
+        char p[MAX_PATH]; GetTempPathA(MAX_PATH, p); strcat_s(p, "ttpf_shader_errors.txt");
+        if (FILE* f = nullptr; !fopen_s(&f, p, "a")) { fprintf(f, "%s (%s):\n%s\n", entry, target, (const char*)err->GetBufferPointer()); fclose(f); }
+    }
+    if (err) { OutputDebugStringA((const char*)err->GetBufferPointer()); err->Release(); }
+    return SUCCEEDED(hr);
+}
+const int kLineCap = 65536;
+const UINT kStride = 64;     // model vertex: position, normal, uv, RGBA8 blend weights, SNORM8 tangent, uv1, RGBA8 tint, uv2, tint off
+const size_t kVF = kStride / 4;
+} // namespace
+
+void WorldView::Init(ID3D11Device* dev, ID3D11DeviceContext* ctx) {
+    dev_ = dev; ctx_ = ctx;
+    UINT q = 0;
+    if (FAILED(dev_->CheckMultisampleQualityLevels(DXGI_FORMAT_R8G8B8A8_UNORM, 4, &q)) || q == 0) samples_ = 1;
+    CreatePipeline();
+}
+
+bool WorldView::CreatePipeline() {
+    ID3DBlob *vsb = nullptr, *psb = nullptr;
+    if (!Compile(kHlsl, "vs", "vs_4_0", &vsb) || !Compile(kHlsl, "ps", "ps_4_1", &psb)) return false;
+    dev_->CreateVertexShader(vsb->GetBufferPointer(), vsb->GetBufferSize(), nullptr, (ID3D11VertexShader**)&vs_);
+    dev_->CreatePixelShader(psb->GetBufferPointer(), psb->GetBufferSize(), nullptr, (ID3D11PixelShader**)&ps_);
+    D3D11_INPUT_ELEMENT_DESC il[] = {
+        {"POSITION", 0, DXGI_FORMAT_R32G32B32_FLOAT, 0, 0, D3D11_INPUT_PER_VERTEX_DATA, 0},
+        {"NORMAL", 0, DXGI_FORMAT_R32G32B32_FLOAT, 0, 12, D3D11_INPUT_PER_VERTEX_DATA, 0},
+        {"TEXCOORD", 0, DXGI_FORMAT_R32G32_FLOAT, 0, 24, D3D11_INPUT_PER_VERTEX_DATA, 0},
+        {"COLOR", 0, DXGI_FORMAT_R8G8B8A8_UNORM, 0, 32, D3D11_INPUT_PER_VERTEX_DATA, 0},
+        {"TANGENT", 0, DXGI_FORMAT_R8G8B8A8_SNORM, 0, 36, D3D11_INPUT_PER_VERTEX_DATA, 0},
+        {"TEXCOORD", 4, DXGI_FORMAT_R32G32_FLOAT, 0, 40, D3D11_INPUT_PER_VERTEX_DATA, 0},
+        {"COLOR", 1, DXGI_FORMAT_R8G8B8A8_UNORM, 0, 48, D3D11_INPUT_PER_VERTEX_DATA, 0},
+        {"TEXCOORD", 7, DXGI_FORMAT_R32G32_FLOAT, 0, 52, D3D11_INPUT_PER_VERTEX_DATA, 0},
+        {"COLOR", 2, DXGI_FORMAT_R32_FLOAT, 0, 60, D3D11_INPUT_PER_VERTEX_DATA, 0},
+        {"TEXCOORD", 1, DXGI_FORMAT_R32G32B32A32_FLOAT, 1, 0, D3D11_INPUT_PER_INSTANCE_DATA, 1},
+        {"TEXCOORD", 2, DXGI_FORMAT_R32G32B32A32_FLOAT, 1, 16, D3D11_INPUT_PER_INSTANCE_DATA, 1},
+        {"TEXCOORD", 3, DXGI_FORMAT_R32G32B32A32_FLOAT, 1, 32, D3D11_INPUT_PER_INSTANCE_DATA, 1},
+        {"TEXCOORD", 5, DXGI_FORMAT_R32_FLOAT, 1, 48, D3D11_INPUT_PER_INSTANCE_DATA, 1},
+        {"TEXCOORD", 6, DXGI_FORMAT_R8G8B8A8_UNORM, 1, 52, D3D11_INPUT_PER_INSTANCE_DATA, 1}};
+    dev_->CreateInputLayout(il, (UINT)(sizeof il / sizeof il[0]), vsb->GetBufferPointer(), vsb->GetBufferSize(), (ID3D11InputLayout**)&layout_);
+    vsb->Release(); psb->Release();
+    {   // a version for each common kind of part: on threads, as the first start compiles them
+        static const bool one = getenv("TTPF_ONE_SHADER") != nullptr;      // testing aid
+        ID3DBlob* made[10] = {}; std::vector<std::thread> t;
+        for (int k = 1; k <= 4 && !one; k++) for (int solid = 0; solid < 2; solid++) t.emplace_back([&, k, solid] {
+            Compile((std::string("#define KIND ") + char('0' + k) + "\n#define SOLID " + char('0' + solid) + "\n" + kHlsl).c_str(), "ps", "ps_4_1", &made[k * 2 + solid]); });
+        if (!one) t.emplace_back([&] { Compile((std::string("#define KIND 1\n#define SOLID 0\n") + kHlsl + kFoliageHlsl).c_str(), "psf", "ps_4_1", &made[0]); });
+        for (auto& x : t) x.join();
+        for (int k = 0; k < 10; k++) if (made[k]) {
+            dev_->CreatePixelShader(made[k]->GetBufferPointer(), made[k]->GetBufferSize(), nullptr, (ID3D11PixelShader**)&kindPs_[k]);
+            made[k]->Release();
+        }
+    }
+    if (Compile((std::string(kHlsl) + kFoliageHlsl).c_str(), "psf", "ps_4_1", &psb)) {
+        dev_->CreatePixelShader(psb->GetBufferPointer(), psb->GetBufferSize(), nullptr, (ID3D11PixelShader**)&foliagePs_);
+        psb->Release();
+    }
+    if (Compile((std::string(kHlsl) + kSkyHlsl).c_str(), "skyvs", "vs_4_0", &vsb)) {
+        dev_->CreateVertexShader(vsb->GetBufferPointer(), vsb->GetBufferSize(), nullptr, (ID3D11VertexShader**)&skyVs_);
+        vsb->Release();
+    }
+    if (Compile((std::string(kHlsl) + kSkyHlsl).c_str(), "skyps", "ps_4_1", &psb)) {
+        dev_->CreatePixelShader(psb->GetBufferPointer(), psb->GetBufferSize(), nullptr, (ID3D11PixelShader**)&skyPs_);
+        psb->Release();
+    }
+    if (Compile((std::string(kHlsl) + kFoliageHlsl).c_str(), "psg", "ps_4_1", &psb)) {
+        dev_->CreatePixelShader(psb->GetBufferPointer(), psb->GetBufferSize(), nullptr, (ID3D11PixelShader**)&bulbPs_);
+        psb->Release();
+    }
+    if (Compile("Texture2DMS<float> depth : register(t16); float main(float4 p : SV_Position) : SV_Target { return depth.Load(int2(p.xy), 0); }", "main", "ps_4_1", &psb)) {
+        dev_->CreatePixelShader(psb->GetBufferPointer(), psb->GetBufferSize(), nullptr, (ID3D11PixelShader**)&rtDepthPs_);
+        psb->Release();
+    }
+    if (Compile((std::string(kHlsl) + kSkyHlsl).c_str(), "mps", "ps_4_1", &psb)) {
+        dev_->CreatePixelShader(psb->GetBufferPointer(), psb->GetBufferSize(), nullptr, (ID3D11PixelShader**)&meterPs_);
+        psb->Release();
+    }
+    if (Compile((std::string(kHlsl) + kCableHlsl).c_str(), "cvs", "vs_4_0", &vsb)) {
+        dev_->CreateVertexShader(vsb->GetBufferPointer(), vsb->GetBufferSize(), nullptr, (ID3D11VertexShader**)&cableVs_);
+        vsb->Release();
+    }
+    if (Compile((std::string(kHlsl) + kCableHlsl).c_str(), "cps", "ps_4_1", &psb)) {
+        dev_->CreatePixelShader(psb->GetBufferPointer(), psb->GetBufferSize(), nullptr, (ID3D11PixelShader**)&cablePs_);
+        psb->Release();
+    }
+    if (Compile((std::string(kHlsl) + kImposterHlsl).c_str(), "ivs", "vs_4_1", &vsb)) {
+        dev_->CreateVertexShader(vsb->GetBufferPointer(), vsb->GetBufferSize(), nullptr, (ID3D11VertexShader**)&imposterVs_);
+        vsb->Release();
+    }
+    if (Compile((std::string(kHlsl) + kImposterHlsl).c_str(), "ips", "ps_4_1", &psb)) {
+        dev_->CreatePixelShader(psb->GetBufferPointer(), psb->GetBufferSize(), nullptr, (ID3D11PixelShader**)&imposterPs_);
+        psb->Release();
+    }
+    if (samples_ > 1) {
+        std::string ws = std::string(kHlsl) + kWaterHlsl;
+        if (Compile(ws.c_str(), "wps", "ps_4_1", &psb)) {
+            dev_->CreatePixelShader(psb->GetBufferPointer(), psb->GetBufferSize(), nullptr, (ID3D11PixelShader**)&waterPs_);
+            psb->Release();
+        }
+        if (Compile((ws + kFlowHlsl).c_str(), "fps", "ps_4_1", &psb)) {
+            dev_->CreatePixelShader(psb->GetBufferPointer(), psb->GetBufferSize(), nullptr, (ID3D11PixelShader**)&flowPs_);
+            psb->Release();
+        }
+        if (Compile((ws + kFlowHlsl).c_str(), "fvs", "vs_4_0", &psb)) {
+            dev_->CreateVertexShader(psb->GetBufferPointer(), psb->GetBufferSize(), nullptr, (ID3D11VertexShader**)&flowVs_);
+            psb->Release();
+        }
+    }
+    if (!Compile(kLineHlsl, "vs", "vs_4_0", &vsb) || !Compile(kLineHlsl, "ps", "ps_4_0", &psb)) return false;
+    dev_->CreateVertexShader(vsb->GetBufferPointer(), vsb->GetBufferSize(), nullptr, (ID3D11VertexShader**)&lineVs_);
+    dev_->CreatePixelShader(psb->GetBufferPointer(), psb->GetBufferSize(), nullptr, (ID3D11PixelShader**)&linePs_);
+    D3D11_INPUT_ELEMENT_DESC ll[] = {
+        {"POSITION", 0, DXGI_FORMAT_R32G32B32_FLOAT, 0, 0, D3D11_INPUT_PER_VERTEX_DATA, 0},
+        {"COLOR", 0, DXGI_FORMAT_R8G8B8A8_UNORM, 0, 12, D3D11_INPUT_PER_VERTEX_DATA, 0}};
+    dev_->CreateInputLayout(ll, 2, vsb->GetBufferPointer(), vsb->GetBufferSize(), (ID3D11InputLayout**)&lineLayout_);
+    vsb->Release(); psb->Release();
+    {   // sea quad: 60 km square around the origin, moved under the camera by its instance row
+        const float R = 30000.0f;
+        float v[4][kVF] = {{-R, -R, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0}, {R, -R, 0, 0, 0, 1, 1, 0, 0, 0, 1, 0}, {R, R, 0, 0, 0, 1, 1, 1, 0, 0, 1, 1}, {-R, R, 0, 0, 0, 1, 0, 1, 0, 0, 0, 1}};
+        uint32_t ix[6] = {0, 1, 2, 0, 2, 3};
+        D3D11_BUFFER_DESC bd = {}; D3D11_SUBRESOURCE_DATA sd = {};
+        bd.ByteWidth = sizeof(v); bd.Usage = D3D11_USAGE_IMMUTABLE; bd.BindFlags = D3D11_BIND_VERTEX_BUFFER; sd.pSysMem = v;
+        dev_->CreateBuffer(&bd, &sd, (ID3D11Buffer**)&waterVb_);
+        bd.ByteWidth = sizeof(ix); bd.BindFlags = D3D11_BIND_INDEX_BUFFER; sd.pSysMem = ix;
+        dev_->CreateBuffer(&bd, &sd, (ID3D11Buffer**)&waterIb_);
+        bd = {}; bd.ByteWidth = sizeof(Inst); bd.Usage = D3D11_USAGE_DYNAMIC; bd.BindFlags = D3D11_BIND_VERTEX_BUFFER; bd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+        dev_->CreateBuffer(&bd, nullptr, (ID3D11Buffer**)&waterInst_);
+    }
+
+    D3D11_BUFFER_DESC bd = {}; bd.ByteWidth = sizeof(CB); bd.Usage = D3D11_USAGE_DYNAMIC; bd.BindFlags = D3D11_BIND_CONSTANT_BUFFER; bd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+    dev_->CreateBuffer(&bd, nullptr, (ID3D11Buffer**)&cb_);
+    bd.ByteWidth = sizeof(Sky::Consts);
+    dev_->CreateBuffer(&bd, nullptr, (ID3D11Buffer**)&skyCb_);
+    bd.ByteWidth = sizeof(LineVert) * kLineCap; bd.BindFlags = D3D11_BIND_VERTEX_BUFFER;
+    dev_->CreateBuffer(&bd, nullptr, (ID3D11Buffer**)&lineVb_);
+
+    D3D11_RASTERIZER_DESC rd = {}; rd.FillMode = D3D11_FILL_SOLID; rd.CullMode = D3D11_CULL_NONE; rd.DepthClipEnable = TRUE; rd.MultisampleEnable = TRUE;
+    dev_->CreateRasterizerState(&rd, (ID3D11RasterizerState**)&rsSolid_);
+    rd.FillMode = D3D11_FILL_WIREFRAME; rd.AntialiasedLineEnable = TRUE;
+    dev_->CreateRasterizerState(&rd, (ID3D11RasterizerState**)&rsWire_);
+    D3D11_DEPTH_STENCIL_DESC dd = {}; dd.DepthEnable = TRUE; dd.DepthWriteMask = D3D11_DEPTH_WRITE_MASK_ALL; dd.DepthFunc = D3D11_COMPARISON_GREATER_EQUAL;
+    dev_->CreateDepthStencilState(&dd, (ID3D11DepthStencilState**)&dsState_);
+    dd.DepthWriteMask = D3D11_DEPTH_WRITE_MASK_ZERO;
+    dev_->CreateDepthStencilState(&dd, (ID3D11DepthStencilState**)&dsLine_);
+    rd.FillMode = D3D11_FILL_SOLID; rd.AntialiasedLineEnable = FALSE;
+    rd.DepthBias = 64; rd.SlopeScaledDepthBias = 2.0f; rd.DepthBiasClamp = 0;      // reversed Z: + pulls toward the camera
+    dev_->CreateRasterizerState(&rd, (ID3D11RasterizerState**)&rsDecal_);
+    D3D11_BLEND_DESC bl = {};
+    bl.RenderTarget[0].BlendEnable = TRUE;
+    bl.RenderTarget[0].SrcBlend = D3D11_BLEND_SRC_ALPHA; bl.RenderTarget[0].DestBlend = D3D11_BLEND_INV_SRC_ALPHA; bl.RenderTarget[0].BlendOp = D3D11_BLEND_OP_ADD;
+    bl.RenderTarget[0].SrcBlendAlpha = D3D11_BLEND_ZERO; bl.RenderTarget[0].DestBlendAlpha = D3D11_BLEND_ONE; bl.RenderTarget[0].BlendOpAlpha = D3D11_BLEND_OP_ADD;
+    bl.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL;
+    dev_->CreateBlendState(&bl, (ID3D11BlendState**)&blendAlpha_);
+    bl.RenderTarget[0].SrcBlend = D3D11_BLEND_DEST_COLOR; bl.RenderTarget[0].DestBlend = D3D11_BLEND_SRC_COLOR;       // 2 x source x picture
+    bl.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_RED | D3D11_COLOR_WRITE_ENABLE_GREEN | D3D11_COLOR_WRITE_ENABLE_BLUE;
+    dev_->CreateBlendState(&bl, (ID3D11BlendState**)&blendRelief_);
+    bl.RenderTarget[0].SrcBlend = bl.RenderTarget[0].DestBlend = D3D11_BLEND_ONE; bl.RenderTarget[0].BlendOp = D3D11_BLEND_OP_MAX;   // the brighter of the two
+    dev_->CreateBlendState(&bl, (ID3D11BlendState**)&blendMax_);
+    bl = {}; bl.AlphaToCoverageEnable = TRUE;             // sign lettering: smooth edges without sorting
+    bl.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_RED | D3D11_COLOR_WRITE_ENABLE_GREEN | D3D11_COLOR_WRITE_ENABLE_BLUE;
+    dev_->CreateBlendState(&bl, (ID3D11BlendState**)&blendCover_);
+    D3D11_SAMPLER_DESC sd = {}; sd.Filter = D3D11_FILTER_ANISOTROPIC; sd.MaxAnisotropy = 8;
+    sd.AddressU = sd.AddressV = sd.AddressW = D3D11_TEXTURE_ADDRESS_WRAP; sd.MaxLOD = D3D11_FLOAT32_MAX;
+    dev_->CreateSamplerState(&sd, (ID3D11SamplerState**)&sampler_);
+    return true;
+}
+
+// 256 x 256 smooth noise that repeats: four octaves of value noise (the game makes its own at run time)
+void WorldView::MakeDetailNoise() {
+    const int N = 256;
+    std::vector<uint8_t> px(N * N);
+    auto h = [](int x, int y, int o) { uint32_t v = (uint32_t)(x * 374761393 + y * 668265263 + o * 974711); v = (v ^ (v >> 13)) * 1274126177u; return ((v ^ (v >> 16)) & 0xFFFF) / 65535.0f; };
+    for (int y = 0; y < N; y++) for (int x = 0; x < N; x++) {
+        float sum = 0, amp = 0.5f;
+        for (int o = 0; o < 4; o++, amp *= 0.5f) {
+            int c = 16 << o; float fx = x * c / (float)N, fy = y * c / (float)N;
+            int ix = (int)fx, iy = (int)fy; fx -= ix; fy -= iy; fx = fx * fx * (3 - 2 * fx); fy = fy * fy * (3 - 2 * fy);
+            float a = h(ix, iy, o), b = h((ix + 1) % c, iy, o), d = h(ix, (iy + 1) % c, o), e = h((ix + 1) % c, (iy + 1) % c, o);
+            sum += amp * ((a + (b - a) * fx) * (1 - fy) + (d + (e - d) * fx) * fy);
+        }
+        px[y * N + x] = (uint8_t)std::clamp(sum / 0.9375f * 255, 0.0f, 255.0f);
+    }
+    std::vector<std::vector<uint8_t>> mips{px};             // smaller ones, so that it fades out instead of sparkling
+    for (int n = N / 2; n; n /= 2) {
+        auto& a = mips.back(); std::vector<uint8_t> b(n * n);
+        for (int y = 0; y < n; y++) for (int x = 0; x < n; x++)
+            b[y * n + x] = (uint8_t)((a[y * 2 * n * 2 + x * 2] + a[y * 2 * n * 2 + x * 2 + 1] + a[(y * 2 + 1) * n * 2 + x * 2] + a[(y * 2 + 1) * n * 2 + x * 2 + 1] + 2) / 4);
+        mips.push_back(std::move(b));
+    }
+    D3D11_TEXTURE2D_DESC td = {}; td.Width = td.Height = N; td.MipLevels = (UINT)mips.size(); td.ArraySize = 1; td.Format = DXGI_FORMAT_R8_UNORM;
+    td.SampleDesc.Count = 1; td.Usage = D3D11_USAGE_IMMUTABLE; td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+    std::vector<D3D11_SUBRESOURCE_DATA> sd;
+    for (size_t k = 0; k < mips.size(); k++) sd.push_back({mips[k].data(), (UINT)(N >> k), 0});
+    ID3D11Texture2D* t = nullptr;
+    if (FAILED(dev_->CreateTexture2D(&td, sd.data(), &t))) return;
+    dev_->CreateShaderResourceView(t, nullptr, (ID3D11ShaderResourceView**)&detailNoise_);
+    t->Release();
+}
+
+static struct { std::vector<uint8_t> data; std::vector<uint32_t> levels; int w = 0, h = 0, dxgi = 0; } gNoise[2];
+
+void WorldView::SetNoise(int which, const uint8_t* data, const std::vector<uint32_t>& levels, int width, int height, int dxgi) {
+    if (which < 0 || which > 1 || gNoise[which].w) return;
+    size_t len = 0; for (uint32_t l : levels) len += l;
+    auto& n = gNoise[which]; n.data.assign(data, data + len); n.levels = levels; n.w = width; n.h = height; n.dxgi = dxgi;
+}
+
+// seconds the flowing water has run; TTPF_TIME holds it still (testing aid)
+static float FlowTime() {
+    static const char* fixed = getenv("TTPF_TIME");
+    return fixed ? (float)atof(fixed) : (float)fmod(ImGui::GetTime(), 3600);
+}
+
+void WorldView::MakeNoise() {
+    for (int k = 0; k < 2; k++) {
+        auto& n = gNoise[k];
+        if (noise_[k] || !n.w || n.levels.empty()) continue;
+        D3D11_TEXTURE2D_DESC td = {}; td.Width = n.w; td.Height = n.h; td.MipLevels = (UINT)n.levels.size(); td.ArraySize = 1; td.Format = (DXGI_FORMAT)n.dxgi;
+        td.SampleDesc.Count = 1; td.Usage = D3D11_USAGE_IMMUTABLE; td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+        const UINT block = n.dxgi == 71 || n.dxgi == 80 ? 8 : 16;       // BC1, BC4: 8 bytes per 4 x 4 pixels
+        std::vector<D3D11_SUBRESOURCE_DATA> sd; const uint8_t* p = n.data.data();
+        for (size_t l = 0; l < n.levels.size(); l++) { sd.push_back({p, (std::max(n.w >> l, 1) + 3) / 4 * block, 0}); p += n.levels[l]; }
+        ID3D11Texture2D* t = nullptr;
+        if (FAILED(dev_->CreateTexture2D(&td, sd.data(), &t))) continue;
+        dev_->CreateShaderResourceView(t, nullptr, (ID3D11ShaderResourceView**)&noise_[k]);
+        t->Release();
+    }
+}
+
+void WorldView::SetWaterMap(const uint8_t* data, size_t size, int width, int height) {
+    if (!dev_ || width <= 0 || height <= 0 || size < (size_t)width * height * 2 + 2 * 512 * 1056) return;
+    for (int k = 0; k < 4; k++) {
+        REL(ID3D11ShaderResourceView, waterMap_[k]);
+        D3D11_TEXTURE2D_DESC d = {}; d.Width = k < 2 ? width : 512; d.Height = k < 2 ? height : 1056; d.MipLevels = d.ArraySize = 1;
+        d.Format = DXGI_FORMAT_BC6H_UF16; d.SampleDesc.Count = 1; d.Usage = D3D11_USAGE_IMMUTABLE; d.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+        D3D11_SUBRESOURCE_DATA sd = {data, d.Width * 4, 0};
+        data += (size_t)d.Width * d.Height;
+        ID3D11Texture2D* t = nullptr;
+        if (FAILED(dev_->CreateTexture2D(&d, &sd, &t))) return;
+        dev_->CreateShaderResourceView(t, nullptr, (ID3D11ShaderResourceView**)&waterMap_[k]);
+        t->Release();
+    }
+}
+
+void WorldView::Release() {
+    REL(ID3D11Texture2D, depthCopy_); REL(ID3D11ShaderResourceView, depthSrv_);
+    REL(ID3D11Texture2D, sceneTex_); REL(ID3D11ShaderResourceView, sceneSrv_);
+    REL(ID3D11Texture2D, msaaTex_); REL(ID3D11RenderTargetView, msaaRtv_); REL(ID3D11DepthStencilView, dsv_);
+    REL(ID3D11Texture2D, directMsaa_); REL(ID3D11RenderTargetView, directRtv_);
+    if (srv_) { srv_->Release(); srv_ = nullptr; }
+    REL(ID3D11RenderTargetView, rtDepthRtv_); REL(ID3D11ShaderResourceView, rtDepthSrv_);
+    if (rtTargets_) { resolveTex_ = directRes_ = nullptr; rt::ReleaseTargets(); rtTargets_ = false; }   // owned by rt_shadow
+    REL(ID3D11Texture2D, depthTex_); REL(ID3D11Texture2D, resolveTex_);
+    if (srv_) { srv_->Release(); srv_ = nullptr; }
+    tw_ = th_ = 0;
+}
+
+void WorldView::Shutdown() {
+    Clear(); Release();
+    lamps.Release(); REL(ID3D11PixelShader, meterPs_); REL(ID3D11PixelShader, rtDepthPs_);
+    REL(ID3D11PixelShader, imposterPs_); REL(ID3D11VertexShader, imposterVs_);
+    REL(ID3D11PixelShader, waterPs_); REL(ID3D11PixelShader, flowPs_); REL(ID3D11VertexShader, flowVs_); REL(ID3D11PixelShader, cablePs_); REL(ID3D11VertexShader, cableVs_); REL(ID3D11VertexShader, skyVs_); REL(ID3D11PixelShader, skyPs_); REL(ID3D11Buffer, skyCb_); REL(ID3D11ShaderResourceView, skySrv_); REL(ID3D11Texture2D, skyTex_); for (auto& n : noise_) REL(ID3D11ShaderResourceView, n); REL(ID3D11PixelShader, foliagePs_); for (auto& k : kindPs_) REL(ID3D11PixelShader, k); for (auto& w : waterMap_) REL(ID3D11ShaderResourceView, w);
+    REL(ID3D11VertexShader, vs_); REL(ID3D11PixelShader, ps_); REL(ID3D11InputLayout, layout_); REL(ID3D11Buffer, cb_); REL(ID3D11Buffer, instVb_);
+    REL(ID3D11Buffer, waterVb_); REL(ID3D11Buffer, waterIb_); REL(ID3D11Buffer, waterInst_);
+    REL(ID3D11VertexShader, lineVs_); REL(ID3D11PixelShader, linePs_); REL(ID3D11InputLayout, lineLayout_); REL(ID3D11Buffer, lineVb_);
+    REL(ID3D11SamplerState, sampler_); REL(ID3D11RasterizerState, rsSolid_); REL(ID3D11RasterizerState, rsWire_);
+    REL(ID3D11DepthStencilState, dsState_); REL(ID3D11DepthStencilState, dsLine_);
+    REL(ID3D11BlendState, blendAlpha_); REL(ID3D11BlendState, blendCover_); REL(ID3D11BlendState, blendRelief_); REL(ID3D11BlendState, blendMax_); REL(ID3D11PixelShader, bulbPs_); REL(ID3D11RasterizerState, rsDecal_);
+    for (auto& c : cbs_) REL(ID3D11Buffer, c.buf);
+    cbs_.clear(); cbAt_.clear();
+    for (auto& t : detailCbs_) REL(ID3D11Buffer, t.second);
+    detailCbs_.clear(); REL(ID3D11Buffer, noDetailCb_); REL(ID3D11ShaderResourceView, detailNoise_);
+    for (auto& t : terrainCbs_) REL(ID3D11Buffer, t.second);
+    terrainCbs_.clear();
+    for (auto& t : vehicleCbs_) REL(ID3D11Buffer, t.second);
+    vehicleCbs_.clear(); REL(ID3D11ShaderResourceView, neutral_);
+}
+
+void WorldView::Clear() {
+    hits.clear(); hitSel = -1; pickNew = false;
+    for (auto& m : models_) { REL(ID3D11Buffer, m.vb); REL(ID3D11Buffer, m.ib); if (m.rt) rt::RemoveModel(m.rt); }
+    rtPending_.clear();
+    models_.clear(); want_.clear();
+    // swapped out, not cleared: a whole-map world holds a few GB here, and clear() keeps the capacity
+    bulbs.clear(); std::vector<WorldEntity>().swap(ents_); std::vector<WorldEntitySrc>().swap(src_);
+    std::vector<int>().swap(kids_); std::vector<int>().swap(kidStart_); std::vector<int>().swap(roots_);
+    cellStart_.clear(); cellRoots_.clear(); cellMaxLod_.clear(); gridW_ = gridH_ = 0;
+    gpuBytes = 0; instCap_ = 0; REL(ID3D11Buffer, instVb_);
+    decltype(fades_)().swap(fades_); fadeList_.clear();
+    CloseGrass();
+}
+
+void WorldView::CloseGrass() {
+    if (grassView_) UnmapViewOfFile(grassView_);
+    if (grassMap_) CloseHandle((HANDLE)grassMap_);
+    if (grassFile_) CloseHandle((HANDLE)grassFile_);
+    grassView_ = grassMap_ = grassFile_ = nullptr; grassRec_ = nullptr;
+    decltype(grass_)().swap(grass_); decltype(grassCache_)().swap(grassCache_); grassCached_ = 0;
+}
+
+// <index>.grass: head (magic 'GRS1', version, batches, 0, records u64, table offset u64, pad to 64), the 16-byte
+// records, then the batch table (GrassBatch, 64 bytes each). The file stays mapped: records are read when a batch
+// first comes near the camera.
+bool WorldView::SetGrassFile(const std::wstring& path) {
+    CloseGrass();
+    HANDLE fh = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_FLAG_RANDOM_ACCESS, nullptr);
+    if (fh == INVALID_HANDLE_VALUE) return false;
+    grassFile_ = fh;
+    LARGE_INTEGER sz{};
+    if (!GetFileSizeEx(fh, &sz) || sz.QuadPart < 64) { CloseGrass(); return false; }
+    grassMap_ = CreateFileMappingW(fh, nullptr, PAGE_READONLY, 0, 0, nullptr);
+    if (grassMap_) grassView_ = MapViewOfFile((HANDLE)grassMap_, FILE_MAP_READ, 0, 0, 0);
+    if (!grassView_) { CloseGrass(); return false; }
+    const uint8_t* b = (const uint8_t*)grassView_;
+    uint32_t h[4]; uint64_t recs, at;
+    memcpy(h, b, 16); memcpy(&recs, b + 16, 8); memcpy(&at, b + 24, 8);
+    static_assert(sizeof(GrassBatch) == 64, "grass batch record");
+    if (h[0] != 0x31535247u || h[1] != 1 || at + (uint64_t)h[2] * 64 > (uint64_t)sz.QuadPart || 64 + recs * 16 > at) { CloseGrass(); return false; }
+    grass_.resize(h[2]);
+    memcpy(grass_.data(), b + at, (size_t)h[2] * 64);
+    grassRec_ = b + 64;
+    for (auto& g : grass_)
+        if (g.first + g.count > recs || g.model >= (int)models_.size()) g.model = -1;
+        else if (g.model >= 0) models_[g.model].foliage = true;
+    grassCache_.resize(grass_.size());
+    return true;
+}
+
+void WorldView::SetWorld(std::vector<WorldEntity>&& ents, std::vector<WorldEntitySrc>&& src, std::vector<WorldModel>&& models,
+                         const float* mn, const float* mx) {
+    Clear();
+    ents_ = std::move(ents); src_ = std::move(src); models_ = std::move(models);
+    memcpy(min_, mn, 12); memcpy(max_, mx, 12);
+    Derive();
+    // children lists from the parent links
+    int n = (int)ents_.size();
+    std::vector<int> count(n + 1, 0);
+    roots_.clear();
+    for (int i = 0; i < n; i++) {
+        int p = ents_[i].parent;
+        if (p >= 0 && p < n && p != i) count[p + 1]++; else { ents_[i].parent = -1; roots_.push_back(i); }
+    }
+    kidStart_.assign(n + 1, 0);
+    for (int i = 0; i < n; i++) kidStart_[i + 1] = kidStart_[i] + count[i + 1];
+    kids_.assign(kidStart_[n], 0);
+    std::vector<int> fill(kidStart_.begin(), kidStart_.end() - 1);
+    for (int i = 0; i < n; i++) if (ents_[i].parent >= 0) kids_[fill[ents_[i].parent]++] = i;
+    BoundParents();
+    BuildGrid();
+    Home();
+}
+
+void WorldView::Adopt(WorldView& b) {
+    Clear();
+    ents_ = std::move(b.ents_); src_ = std::move(b.src_); models_ = std::move(b.models_);
+    kidStart_ = std::move(b.kidStart_); kids_ = std::move(b.kids_); roots_ = std::move(b.roots_);
+    cellStart_ = std::move(b.cellStart_); cellRoots_ = std::move(b.cellRoots_); cellMaxLod_ = std::move(b.cellMaxLod_);
+    memcpy(bandMax_, b.bandMax_, sizeof bandMax_); memcpy(gridMin_, b.gridMin_, sizeof gridMin_);
+    cellSize_ = b.cellSize_; gridW_ = b.gridW_; gridH_ = b.gridH_;
+    memcpy(min_, b.min_, 12); memcpy(max_, b.max_, 12);
+    bulbFirst = b.bulbFirst; bulbs = std::move(b.bulbs);
+    Home();
+}
+
+// Merged LODs (whole blocks, terrain, beaches) carry a stand-in box, -1..1 on every axis, whatever their size: with it
+// one just off screen counted as out of view, was never loaded and left a hole. Their children do have boxes: the sphere
+// around all of them is the parent's.
+void WorldView::BoundParents() {
+    std::vector<int> todo;
+    for (int i = 0; i < (int)ents_.size() && i < (int)src_.size(); i++) {
+        const WorldEntitySrc& q = src_[i];
+        bool standIn = !ents_[i].hasM && kidStart_[i + 1] > kidStart_[i];
+        for (int a = 0; a < 3 && standIn; a++) standIn = fabsf(q.bmin[a] + 1) < 1e-3f && fabsf(q.bmax[a] - 1) < 1e-3f;
+        if (standIn) todo.push_back(i);
+    }
+    std::stable_sort(todo.begin(), todo.end(), [&](int a, int b) { return ents_[a].lodLevel < ents_[b].lodLevel; });   // finest first
+    for (int i : todo) {
+        WorldEntity& e = ents_[i];
+        float p[3] = {e.px(), e.py(), e.pz()}, r = e.radius;
+        for (int k = kidStart_[i]; k < kidStart_[i + 1]; k++) {
+            const WorldEntity& c = ents_[kids_[k]];
+            float x = c.center[0] - p[0], y = c.center[1] - p[1], z = c.center[2] - p[2];
+            r = std::max(r, sqrtf(x * x + y * y + z * z) + c.radius);
+        }
+        memcpy(e.center, p, 12); e.radius = r;
+    }
+}
+
+void WorldView::BuildGrid() {
+    cellStart_.clear(); cellRoots_.clear(); cellMaxLod_.clear(); gridW_ = gridH_ = 0;
+    for (float& b : bandMax_) b = 0;
+    if (roots_.empty()) return;
+    float lo[2] = {1e30f, 1e30f}, hi[2] = {-1e30f, -1e30f};
+    for (int r : roots_) for (int a = 0; a < 2; a++) { lo[a] = std::min(lo[a], ents_[r].m[a * 4 + 3]); hi[a] = std::max(hi[a], ents_[r].m[a * 4 + 3]); }
+    cellSize_ = std::max(128.0f, std::max(hi[0] - lo[0], hi[1] - lo[1]) / 512.0f);
+    gridMin_[0] = lo[0]; gridMin_[1] = lo[1];
+    gridW_ = (int)((hi[0] - lo[0]) / cellSize_) + 1; gridH_ = (int)((hi[1] - lo[1]) / cellSize_) + 1;
+    int cells = gridW_ * gridH_, total = cells * kBands;
+    auto slotOf = [&](const WorldEntity& e) {
+        int cx = std::clamp((int)((e.px() - gridMin_[0]) / cellSize_), 0, gridW_ - 1);
+        int cy = std::clamp((int)((e.py() - gridMin_[1]) / cellSize_), 0, gridH_ - 1);
+        float l = e.lodDist;
+        int b = l < 300 ? 0 : l < 1000 ? 1 : l < 3000 ? 2 : 3;
+        return b * cells + cy * gridW_ + cx;
+    };
+    std::vector<int> count(total + 1, 0);
+    cellMaxLod_.assign(total, 0.0f);
+    for (int r : roots_) {
+        int c = slotOf(ents_[r]);
+        count[c + 1]++;
+        cellMaxLod_[c] = std::max(cellMaxLod_[c], ents_[r].lodDist);
+        bandMax_[c / cells] = std::max(bandMax_[c / cells], ents_[r].lodDist);
+    }
+    cellStart_.assign(total + 1, 0);
+    for (int c = 0; c < total; c++) cellStart_[c + 1] = cellStart_[c] + count[c + 1];
+    cellRoots_.assign(roots_.size(), 0);
+    std::vector<int> fill(cellStart_.begin(), cellStart_.end() - 1);
+    for (int r : roots_) cellRoots_[fill[slotOf(ents_[r])]++] = r;
+}
+
+void WorldInstanceBounds(WorldEntity& e, const float* bmin, const float* bmax) {
+    float bc[3], ext = 0, sc = 0;
+    for (int a = 0; a < 3; a++) { bc[a] = (bmin[a] + bmax[a]) * 0.5f; float d = bmax[a] - bmin[a]; ext += d * d; }
+    for (int c = 0; c < 3; c++) sc = std::max(sc, sqrtf(e.m[c] * e.m[c] + e.m[4 + c] * e.m[4 + c] + e.m[8 + c] * e.m[8 + c]));
+    for (int r = 0; r < 3; r++) e.center[r] = e.m[r * 4] * bc[0] + e.m[r * 4 + 1] * bc[1] + e.m[r * 4 + 2] * bc[2] + e.m[r * 4 + 3];
+    e.radius = std::max(0.5f, 0.5f * sqrtf(ext) * std::max(sc, 0.01f));
+}
+
+void WorldView::Derive() {
+    ParallelRanges(std::min(src_.size(), ents_.size()), [&](size_t from, size_t to) { for (size_t i = from; i < to; i++) {
+        WorldEntity& e = ents_[i]; const WorldEntitySrc& q = src_[i];
+        if (e.hasM) continue;
+        float x = q.rot[0], y = q.rot[1], z = q.rot[2], w = q.rot[3];
+        float l = sqrtf(x * x + y * y + z * z + w * w); if (l < 1e-6f) { x = y = z = 0; w = 1; l = 1; }
+        x /= l; y /= l; z /= l; w /= l;
+        if (invertRot) { x = -x; y = -y; z = -z; }
+        float R[3][3] = {{1 - 2 * (y * y + z * z), 2 * (x * y - z * w), 2 * (x * z + y * w)},
+                         {2 * (x * y + z * w), 1 - 2 * (x * x + z * z), 2 * (y * z - x * w)},
+                         {2 * (x * z - y * w), 2 * (y * z + x * w), 1 - 2 * (x * x + y * y)}};
+        float s[3] = {q.sxy > 0 ? q.sxy : 1, q.sxy > 0 ? q.sxy : 1, q.sz > 0 ? q.sz : 1};
+        for (int r = 0; r < 3; r++) {
+            for (int c = 0; c < 3; c++) e.m[r * 4 + c] = R[r][c] * s[c];
+            e.m[r * 4 + 3] = q.pos[r];
+        }
+        float bc[3], ext = 0;
+        for (int a = 0; a < 3; a++) { bc[a] = (q.bmin[a] + q.bmax[a]) * 0.5f; float d = q.bmax[a] - q.bmin[a]; ext += d * d; }
+        for (int r = 0; r < 3; r++) e.center[r] = e.m[r * 4] * bc[0] + e.m[r * 4 + 1] * bc[1] + e.m[r * 4 + 2] * bc[2] + e.m[r * 4 + 3];
+        e.radius = std::max(0.5f, 0.5f * sqrtf(ext) * std::max(s[0], s[2]));
+    } });
+    if (kidStart_.size() == ents_.size() + 1) BoundParents();      // (not yet linked while a world loads)
+}
+
+void WorldView::SetCamera(float x, float y, float z, float yawDeg, float pitchDeg) {
+    cam[0] = x; cam[1] = y; cam[2] = z; yaw = yawDeg * 3.14159265f / 180; pitch = pitchDeg * 3.14159265f / 180;
+}
+
+void WorldView::Home() {
+    float c[3] = {(min_[0] + max_[0]) / 2, (min_[1] + max_[1]) / 2, std::max(0.0f, min_[2])};
+    float ext = std::max(max_[0] - min_[0], max_[1] - min_[1]);
+    yaw = 0.8f; pitch = -0.55f;
+    float f[3] = {cosf(pitch) * cosf(yaw), cosf(pitch) * sinf(yaw), sinf(pitch)};
+    float d = std::max(50.0f, ext * 0.45f);
+    for (int a = 0; a < 3; a++) cam[a] = c[a] - f[a] * d;
+    speed = std::clamp(ext * 0.05f, 20.0f, 400.0f);
+}
+
+void WorldView::Frame(const float* mn, const float* mx, float yawDeg, float pitchDeg) {
+    float r = 0;
+    for (int a = 0; a < 3; a++) { target[a] = (mn[a] + mx[a]) / 2; r += (mx[a] - mn[a]) * (mx[a] - mn[a]); }
+    orbitDist = std::max(0.05f, sqrtf(r) / 2 / sinf(kFov / 2) * 0.85f);
+    yaw = yawDeg * 3.14159265f / 180; pitch = pitchDeg * 3.14159265f / 180;
+}
+
+void WorldView::EnsureTarget(int w, int h) {
+    if (w == tw_ && h == th_ && srv_) return;
+    Release();
+    D3D11_TEXTURE2D_DESC d = {}; d.Width = w; d.Height = h; d.MipLevels = 1; d.ArraySize = 1; d.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    d.SampleDesc.Count = samples_; d.Usage = D3D11_USAGE_DEFAULT; d.BindFlags = D3D11_BIND_RENDER_TARGET;
+    dev_->CreateTexture2D(&d, nullptr, (ID3D11Texture2D**)&msaaTex_);
+    dev_->CreateRenderTargetView((ID3D11Texture2D*)msaaTex_, nullptr, (ID3D11RenderTargetView**)&msaaRtv_);
+    rt::Targets t;
+    if (allowRt && rt::Available() && samples_ > 1 && rtDepthPs_ && rt::CreateTargets(w, h, t)) {
+        // ray tracing: the resolved colour, the first sample's depth and the resolved direct sunlight are shared with Direct3D 12
+        rtTargets_ = true;
+        resolveTex_ = t.color; directRes_ = t.direct;
+        dev_->CreateRenderTargetView(t.depth, nullptr, (ID3D11RenderTargetView**)&rtDepthRtv_);
+        d.Format = DXGI_FORMAT_R16G16B16A16_FLOAT; d.BindFlags = D3D11_BIND_RENDER_TARGET;
+        dev_->CreateTexture2D(&d, nullptr, (ID3D11Texture2D**)&directMsaa_);
+        dev_->CreateRenderTargetView((ID3D11Texture2D*)directMsaa_, nullptr, (ID3D11RenderTargetView**)&directRtv_);
+    }
+    d.Format = DXGI_FORMAT_R32_TYPELESS; d.BindFlags = D3D11_BIND_DEPTH_STENCIL | (samples_ > 1 ? D3D11_BIND_SHADER_RESOURCE : 0);
+    dev_->CreateTexture2D(&d, nullptr, (ID3D11Texture2D**)&depthTex_);
+    D3D11_DEPTH_STENCIL_VIEW_DESC dv = {}; dv.Format = DXGI_FORMAT_D32_FLOAT;
+    dv.ViewDimension = samples_ > 1 ? D3D11_DSV_DIMENSION_TEXTURE2DMS : D3D11_DSV_DIMENSION_TEXTURE2D;
+    dev_->CreateDepthStencilView((ID3D11Texture2D*)depthTex_, &dv, (ID3D11DepthStencilView**)&dsv_);
+    if (rtTargets_) {
+        D3D11_SHADER_RESOURCE_VIEW_DESC sv = {}; sv.Format = DXGI_FORMAT_R32_FLOAT; sv.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2DMS;
+        dev_->CreateShaderResourceView((ID3D11Texture2D*)depthTex_, &sv, (ID3D11ShaderResourceView**)&rtDepthSrv_);
+    } else {
+        d.Format = DXGI_FORMAT_R8G8B8A8_UNORM; d.SampleDesc.Count = 1; d.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+        dev_->CreateTexture2D(&d, nullptr, (ID3D11Texture2D**)&resolveTex_);
+    }
+    dev_->CreateShaderResourceView((ID3D11Texture2D*)resolveTex_, nullptr, &srv_);
+    if (waterPs_ && depthTex_ && samples_ > 1) {      // the water pass reads copies of depth and picture as they were without water
+        D3D11_TEXTURE2D_DESC z = {}; z.Width = w; z.Height = h; z.MipLevels = z.ArraySize = 1; z.Format = DXGI_FORMAT_R32_TYPELESS;
+        z.SampleDesc.Count = samples_; z.BindFlags = D3D11_BIND_DEPTH_STENCIL | D3D11_BIND_SHADER_RESOURCE;
+        dev_->CreateTexture2D(&z, nullptr, (ID3D11Texture2D**)&depthCopy_);
+        D3D11_SHADER_RESOURCE_VIEW_DESC sv = {}; sv.Format = DXGI_FORMAT_R32_FLOAT; sv.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2DMS;
+        if (depthCopy_) dev_->CreateShaderResourceView((ID3D11Texture2D*)depthCopy_, &sv, (ID3D11ShaderResourceView**)&depthSrv_);
+        D3D11_TEXTURE2D_DESC c = {}; c.Width = w; c.Height = h; c.MipLevels = c.ArraySize = 1; c.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        c.SampleDesc.Count = 1; c.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET;
+        dev_->CreateTexture2D(&c, nullptr, (ID3D11Texture2D**)&sceneTex_);
+        if (sceneTex_) dev_->CreateShaderResourceView((ID3D11Texture2D*)sceneTex_, nullptr, (ID3D11ShaderResourceView**)&sceneSrv_);
+    }
+    tw_ = w; th_ = h;
+}
+
+int WorldView::NextRequest() {
+    while (!want_.empty()) {
+        int m = want_.front(); want_.erase(want_.begin());
+        float pr = wantPrio_.empty() ? -1 : wantPrio_.front();
+        if (!wantPrio_.empty()) wantPrio_.erase(wantPrio_.begin());
+        if (m >= 0 && m < (int)models_.size() && models_[m].state == WorldModel::None) {
+            models_[m].state = WorldModel::Requested;
+            static FILE* log = [] { const char* v = getenv("TTPF_LOAD_LOG"); return v ? fopen(v, "w") : nullptr; }();
+            if (log) { fprintf(log, "%llu %.1f\n", (unsigned long long)frame_, pr); fflush(log); }   // testing aid: request order
+            return m;
+        }
+    }
+    return -1;
+}
+
+void WorldView::Unrequest(int model) {
+    if (model >= 0 && model < (int)models_.size() && models_[model].state == WorldModel::Requested) models_[model].state = WorldModel::None;
+}
+
+void WorldView::OnFailed(int model) {
+    if (model >= 0 && model < (int)models_.size()) models_[model].state = WorldModel::Failed;
+}
+
+void WorldView::OnMesh(int model, std::vector<WorldPart>&& parts, int lod) {
+    if (model < 0 || model >= (int)models_.size()) return;
+    WorldModel& m = models_[model];
+    std::vector<float> vb; std::vector<uint32_t> ib;
+    m.subs.clear();
+    size_t allV = 0, allI = 0;
+    for (auto& p : parts) { allV += p.pos.size() / 3; allI += p.idx.size(); }
+    vb.reserve(allV * kVF); ib.reserve(allI);
+    for (auto& p : parts) {
+        size_t n = p.pos.size() / 3;
+        if (!n || p.idx.empty()) continue;
+        uint32_t base = (uint32_t)(vb.size() / kVF);
+        bool has1 = p.hasUV && p.uv1.size() >= n * 2;
+        bool tan = p.hasUV && p.normals[0] && p.tangents.size() >= n * 4;
+        int mode = !p.hasUV || !p.layers[0] ? 0 : p.paint ? 2 : p.weights.size() >= n * 4 ? 1 : 0;
+        bool blend = p.weights.size() >= n * 4;   // terrain: layer weights; paint: grime + palette colour; else palette colour
+        const size_t start = vb.size(); vb.resize(start + n * kVF);
+        const bool has2 = p.uv2.size() >= n * 2, tinted = p.tint.size() >= n * 4;
+        const size_t piece = 4096;
+        FramePool::Get().Run((n + piece - 1) / piece, [&](size_t job) {
+            float* o = vb.data() + start + job * piece * kVF;
+            for (size_t v = job * piece; v < std::min(n, (job + 1) * piece); v++, o += kVF) {
+                for (int a = 0; a < 3; a++) { float x = p.pos[v * 3 + a]; o[a] = std::isfinite(x) ? x : 0; }
+                for (int a = 0; a < 3; a++) o[3 + a] = v * 3 + a < p.nrm.size() ? p.nrm[v * 3 + a] : 0;
+                o[6] = p.hasUV ? p.uv[v * 2] : 0; o[7] = p.hasUV ? p.uv[v * 2 + 1] : 0;
+                uint32_t w = 0, tg = 0, tc = 0xFFFFFFFFu;           // (bit patterns: copied, never kept as floats)
+                if (blend) memcpy(&w, &p.weights[v * 4], 4);
+                else if (mode == 0) w = 0xFFFFFF00u;                // no palette: white (untinted)
+                memcpy(o + 8, &w, 4);
+                if (tan) memcpy(&tg, &p.tangents[v * 4], 4);
+                memcpy(o + 9, &tg, 4);
+                o[10] = has1 ? p.uv1[v * 2] : o[6]; o[11] = has1 ? p.uv1[v * 2 + 1] : o[7];
+                if (tinted) memcpy(&tc, &p.tint[v * 4], 4);
+                memcpy(o + 12, &tc, 4);
+                o[13] = has2 ? p.uv2[v * 2] : 0; o[14] = has2 ? p.uv2[v * 2 + 1] : 0;
+                o[15] = v < p.tintOff.size() ? p.tintOff[v] / 255.0f : 0;
+            }
+        });
+        WorldSubmesh s{(uint32_t)ib.size(), (uint32_t)p.idx.size(), p.hasUV ? p.diffuse : 0, {}, mode};
+        if (mode) memcpy(s.layers, p.layers, sizeof s.layers);
+        if (tan) memcpy(s.normals, p.normals, sizeof s.normals);
+        if (tan && !p.imposter && !p.water && !p.flow) for (uint64_t v : s.normals) if (v) atlas::AsNormal(v);
+        s.valpha = p.valpha && blend;
+        s.fade = p.fade && s.valpha;
+        s.adecal = p.adecal && mode == 2;
+        s.imposter = p.imposter; m.imposter |= p.imposter;
+        if (s.imposter) { memcpy(s.mats, p.mats, sizeof s.mats); memcpy(s.normals, p.normals, sizeof s.normals); for (uint64_t v : {s.diffuse, s.normals[0], s.mats[0]}) atlas::KeepMips(v); }
+        s.cable = p.cable; s.water = p.water; s.flow = p.flow; s.plain = p.plain && blend && p.hasUV;
+        if (s.water && !s.flow && p.hasUV) s.maskTex = p.maskTex;           // plants on it
+        if (s.plain && !p.vehicle.empty() && p.vehicle.size() % 40 == 0 && p.tint.size() >= n * 4) {
+            void*& buf = vehicleCbs_[p.vehicle];
+            if (!buf) {
+                D3D11_BUFFER_DESC td = {}; td.ByteWidth = (UINT)(p.vehicle.size() * 4); td.Usage = D3D11_USAGE_IMMUTABLE; td.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+                D3D11_SUBRESOURCE_DATA ts = {p.vehicle.data()};
+                dev_->CreateBuffer(&td, &ts, (ID3D11Buffer**)&buf);
+            }
+            s.vehicleCb = buf; memcpy(s.vehicleMaps, p.vehicleMaps, sizeof s.vehicleMaps);
+        }
+        memcpy(s.one, p.one, sizeof s.one);
+        if (p.glowMap && p.hasUV) {
+            void*& buf = vehicleCbs_[std::vector<float>(p.glow, p.glow + 12)];
+            if (!buf) {
+                D3D11_BUFFER_DESC td = {}; td.ByteWidth = sizeof p.glow; td.Usage = D3D11_USAGE_IMMUTABLE; td.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+                D3D11_SUBRESOURCE_DATA ts = {p.glow};
+                dev_->CreateBuffer(&td, &ts, (ID3D11Buffer**)&buf);
+            }
+            s.glowCb = buf; s.glowMap = p.glowMap;
+        }
+        if (mode == 0 && p.hasUV && !s.water && !s.vehicleCb && !s.fade) s.metalMap = p.metalMap;
+        if (mode == 0 && blend && has1) { s.overlay = p.overlay; s.overlayMode = p.overlayMode; }
+        if (mode == 0 && blend) { s.tintMasked = p.tintMasked; s.tintSharpen = p.tintSharpen; s.maskTex = p.maskTex; }
+        if (p.detail && p.hasUV) {
+            TerrainKey key = {}; memcpy(key.v, p.detailK, sizeof p.detailK); memcpy(key.v + 32, p.detailTable, sizeof p.detailTable);
+            void*& buf = detailCbs_[key];
+            if (!buf) {
+                D3D11_BUFFER_DESC td = {}; td.ByteWidth = sizeof p.detailK + sizeof p.detailTable; td.Usage = D3D11_USAGE_IMMUTABLE; td.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+                D3D11_SUBRESOURCE_DATA ts = {key.v};
+                dev_->CreateBuffer(&td, &ts, (ID3D11Buffer**)&buf);
+            }
+            s.detailCb = buf;
+            if (mode == 0) s.maskTex = p.maskTex;
+        }
+        if (mode == 0 && p.hasUV) s.sdf = p.sdf;
+        s.twoLayer = mode == 2 && p.twoLayer && blend;
+        if (s.twoLayer && !s.fade && !s.adecal && p.metalMap1) { s.metalMap = p.metalMap; s.metalMap1 = p.metalMap1; }
+        if (mode == 1 || s.twoLayer || s.flow) {
+            s.noise = p.noise;
+            s.tintTex = p.tintTex;
+            memcpy(s.mats, p.mats, sizeof s.mats); memcpy(s.matMaps, p.matMaps, sizeof s.matMaps);
+            TerrainKey key; memcpy(key.v, p.terrain, sizeof key.v);
+            void*& buf = terrainCbs_[key];
+            if (!buf) {
+                D3D11_BUFFER_DESC td = {}; td.ByteWidth = sizeof key.v; td.Usage = D3D11_USAGE_IMMUTABLE; td.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+                D3D11_SUBRESOURCE_DATA ts = {key.v};
+                dev_->CreateBuffer(&td, &ts, (ID3D11Buffer**)&buf);
+            }
+            s.terrainCb = buf;
+        }
+        for (size_t v = 0; v < n; v++) {
+            float x = p.pos[v * 3], y = p.pos[v * 3 + 1], z = p.pos[v * 3 + 2];
+            if (std::isfinite(x) && std::isfinite(y) && std::isfinite(z)) m.radius = std::max(m.radius, sqrtf(x * x + y * y + z * z));
+        }
+        for (uint32_t i : p.idx) ib.push_back(i + base);
+        m.subs.push_back(s);
+    }
+    if (vb.empty() || ib.empty()) { m.state = WorldModel::Failed; return; }
+    D3D11_BUFFER_DESC bd = {}; bd.Usage = D3D11_USAGE_IMMUTABLE; bd.BindFlags = D3D11_BIND_VERTEX_BUFFER; bd.ByteWidth = (UINT)(vb.size() * 4);
+    D3D11_SUBRESOURCE_DATA sd = {vb.data()};
+    if (FAILED(dev_->CreateBuffer(&bd, &sd, (ID3D11Buffer**)&m.vb))) { m.state = WorldModel::Failed; return; }
+    bd.BindFlags = D3D11_BIND_INDEX_BUFFER; bd.ByteWidth = (UINT)(ib.size() * 4); sd.pSysMem = ib.data();
+    if (FAILED(dev_->CreateBuffer(&bd, &sd, (ID3D11Buffer**)&m.ib))) { REL(ID3D11Buffer, m.vb); m.state = WorldModel::Failed; return; }
+    m.bytes = vb.size() * 4 + ib.size() * 4; gpuBytes += m.bytes;
+    g_made.models++; g_made.modelBytes += m.bytes;
+    m.state = WorldModel::Loaded; m.lod = lod; m.lastUse = frame_;
+    m.texReady = false; m.loadTime = ImGui::GetTime();
+    if (rt::Available() && rtShadows && !m.rt) {          // kept only while ray traced shadows are on
+        size_t nv = vb.size() / kVF;
+        m.rtPos.resize(nv * 3);
+        for (size_t v = 0; v < nv; v++) memcpy(&m.rtPos[v * 3], &vb[v * kVF], 12);
+        m.rtIdx = std::move(ib);
+        m.rtPending = true; m.loadFrame = frame_;
+        rtPending_.push_back(model);
+    }
+    evictDue_ = true;
+}
+
+void WorldView::Evict() {
+    g_card.models = gpuBytes;
+    // ray tracing structures count against the model budget too (with 768 MB more for them)
+    size_t budget = kModelBudget + std::min(rt::Bytes(), (size_t)768 << 20);
+    auto drop = [&](WorldModel& m) {
+        REL(ID3D11Buffer, m.vb); REL(ID3D11Buffer, m.ib);
+        if (m.rt && m.castUse + 120 < frame_) { rt::RemoveModel(m.rt); m.rt = 0; }
+        m.rtPending = false; m.rtPos.clear(); m.rtPos.shrink_to_fit(); m.rtIdx.clear(); m.rtIdx.shrink_to_fit();
+        gpuBytes -= m.bytes; m.bytes = 0; g_made.freed++; m.subs.clear(); m.state = WorldModel::None;
+    };
+    // batch LODs only stand in at a distance: once the camera is close enough for the real props they go at once
+    if ((frame_ & 31) == 0)
+        for (auto& m : models_) if (m.batch && m.state == WorldModel::Loaded && m.lastUse + 300 < frame_) drop(m);
+    // the card is short of room for the textures in view: what has not been drawn for two seconds goes, longest first
+    for (auto& m : models_) if (m.rt && m.state != WorldModel::Loaded && m.castUse + 120 < frame_) { rt::RemoveModel(m.rt); m.rt = 0; }
+    size_t goal = budget * 3 / 4;
+    const size_t held = gpuBytes + rt::Bytes(), lack = atlas::Short();
+    if (held <= budget) {
+        if (!lack) return;
+        goal = held - std::min(held, lack + ((size_t)64 << 20));
+    }
+    std::vector<int> order;
+    for (int i = 0; i < (int)models_.size(); i++) if (models_[i].state == WorldModel::Loaded && models_[i].lastUse + 120 < frame_) order.push_back(i);
+    std::sort(order.begin(), order.end(), [&](int a, int b) { return models_[a].lastUse < models_[b].lastUse; });
+    for (int i : order) {
+        if (gpuBytes + rt::Bytes() <= goal) break;
+        drop(models_[i]);
+    }
+}
+
+static void AddBox(std::vector<LineVert>& v, const WorldEntity& e, const WorldEntitySrc* q, uint32_t c) {
+    float p[8][3];
+    float h = e.radius * 0.577f;     // instances keep no box: a cube inside their bounds sphere
+    for (int i = 0; i < 8; i++) {
+        if (q) {
+            float l[3] = {(i & 1) ? q->bmax[0] : q->bmin[0], (i & 2) ? q->bmax[1] : q->bmin[1], (i & 4) ? q->bmax[2] : q->bmin[2]};
+            for (int r = 0; r < 3; r++) p[i][r] = e.m[r * 4] * l[0] + e.m[r * 4 + 1] * l[1] + e.m[r * 4 + 2] * l[2] + e.m[r * 4 + 3];
+        } else for (int r = 0; r < 3; r++) p[i][r] = e.center[r] + ((i >> r) & 1 ? h : -h);
+    }
+    const int ed[12][2] = {{0, 1}, {2, 3}, {4, 5}, {6, 7}, {0, 2}, {1, 3}, {4, 6}, {5, 7}, {0, 4}, {1, 5}, {2, 6}, {3, 7}};
+    for (auto& k : ed) for (int j = 0; j < 2; j++) { LineVert lv; memcpy(lv.p, p[k[j]], 12); lv.c = c; v.push_back(lv); }
+}
+
+// Models waiting for their structure: once their diffuse textures are decoded (or after ~4 s), parts that are
+// opaque, layered or untextured go into it; cut-out, decal and placeholder parts cast no shadow.
+void WorldView::PrepareRt() {
+    size_t k = 0;
+    int checked = 0;
+    for (size_t i = 0; i < rtPending_.size(); i++) {
+        int mi = rtPending_[i];
+        WorldModel& m = models_[mi];
+        if (!m.rtPending || m.state != WorldModel::Loaded) continue;           // evicted meanwhile
+        if (checked++ > 64) { rtPending_[k++] = mi; continue; }
+        bool waiting = false;
+        std::vector<uint32_t> idx;
+        for (auto& s : m.subs) {
+            bool use = true;
+            if (s.sdf || s.water || s.cable || s.imposter || s.fade || s.adecal) use = false;         // lettering: a sheet with cut-out glyphs; strips and decals: see-through
+            else if (!s.blend && s.diffuse) {
+                bool failed = false; int alpha = 0;
+                ID3D11ShaderResourceView* t = atlas::Get(s.diffuse, &failed, &alpha);
+                if (t) use = alpha == 0;
+                else if (!failed) { waiting = true; break; }
+            }
+            if (use) idx.insert(idx.end(), m.rtIdx.begin() + s.first, m.rtIdx.begin() + s.first + s.count);
+        }
+        if (waiting && frame_ < m.loadFrame + 240) { rtPending_[k++] = mi; continue; }
+        if (waiting) {          // textures never came: every part
+            idx.clear();
+            for (auto& s : m.subs) idx.insert(idx.end(), m.rtIdx.begin() + s.first, m.rtIdx.begin() + s.first + s.count);
+        }
+        if (!idx.empty()) m.rt = rt::AddModel(m.rtPos.data(), (uint32_t)(m.rtPos.size() / 3), idx.data(), (uint32_t)idx.size());
+        m.rtPending = false; m.rtPos.clear(); m.rtPos.shrink_to_fit(); m.rtIdx.clear(); m.rtIdx.shrink_to_fit();
+    }
+    rtPending_.resize(k);
+}
+
+// Everything drawn this frame that the ray cam + t * dir meets, triangle by triangle. The meshes live on the GPU only,
+// so those whose bounds the ray crosses are read back, nearest first, until nothing nearer can follow.
+void WorldView::Pick(const float* dir, const std::vector<std::pair<int, int>>& inst, const float* grassM, size_t grassStride) {
+    hits.clear(); hitSel = -1; pickNew = true;
+    struct Cand { float t; int model, entity; const float* m; };
+    std::vector<Cand> cand;
+    for (auto [mi, i] : inst) {
+        if (i >= 0 && fades_[i].seen != ((uint32_t)frame_ & 0x7FFFFFFF)) continue;          // fading out: its replacement counts
+        const float* m = i >= 0 ? ents_[i].m : (const float*)((const char*)grassM + (size_t)(-1 - i) * grassStride);
+        float sc = 0;
+        for (int c = 0; c < 3; c++) sc += m[c] * m[c] + m[4 + c] * m[4 + c] + m[8 + c] * m[8 + c];
+        float r = models_[mi].radius * sqrtf(sc), d[3] = {m[3] - cam[0], m[7] - cam[1], m[11] - cam[2]};
+        float b = d[0] * dir[0] + d[1] * dir[1] + d[2] * dir[2], c2 = d[0] * d[0] + d[1] * d[1] + d[2] * d[2] - b * b;
+        if (c2 > r * r || b + r < 0) continue;
+        cand.push_back({std::max(0.0f, b - sqrtf(r * r - c2)), mi, i, m});
+    }
+    std::sort(cand.begin(), cand.end(), [](const Cand& a, const Cand& b) { return a.t < b.t; });
+    struct Mesh { std::vector<float> pos; std::vector<uint32_t> idx; float mn[3], mx[3]; };
+    std::map<int, Mesh> meshes;
+    auto readBack = [&](size_t from, size_t to) {                          // copies first, then maps: one wait for all
+        struct Copy { int model; ID3D11Buffer *vb, *ib; UINT vn, in; };
+        std::vector<Copy> cs;
+        for (size_t k = from; k < to; k++) {
+            int mi = cand[k].model;
+            if (!meshes.emplace(mi, Mesh{}).second) continue;
+            Copy c{mi, nullptr, nullptr, 0, 0};
+            auto stage = [&](void* src, UINT& n) {
+                ID3D11Buffer* out = nullptr;
+                D3D11_BUFFER_DESC bd; ((ID3D11Buffer*)src)->GetDesc(&bd);
+                n = bd.ByteWidth;
+                bd.Usage = D3D11_USAGE_STAGING; bd.BindFlags = 0; bd.CPUAccessFlags = D3D11_CPU_ACCESS_READ; bd.MiscFlags = 0;
+                if (SUCCEEDED(dev_->CreateBuffer(&bd, nullptr, &out))) ctx_->CopyResource(out, (ID3D11Buffer*)src);
+                return out;
+            };
+            c.vb = stage(models_[mi].vb, c.vn); c.ib = stage(models_[mi].ib, c.in);
+            cs.push_back(c);
+        }
+        for (auto& c : cs) {
+            Mesh& q = meshes[c.model];
+            D3D11_MAPPED_SUBRESOURCE mp;
+            if (c.vb && c.ib && SUCCEEDED(ctx_->Map(c.vb, 0, D3D11_MAP_READ, 0, &mp))) {
+                size_t n = c.vn / kStride;
+                q.pos.resize(n * 3);
+                for (int a = 0; a < 3; a++) { q.mn[a] = 1e30f; q.mx[a] = -1e30f; }
+                for (size_t v = 0; v < n; v++) {
+                    float* p = &q.pos[v * 3];
+                    memcpy(p, (const char*)mp.pData + v * kStride, 12);
+                    for (int a = 0; a < 3; a++) { q.mn[a] = std::min(q.mn[a], p[a]); q.mx[a] = std::max(q.mx[a], p[a]); }
+                }
+                ctx_->Unmap(c.vb, 0);
+                if (SUCCEEDED(ctx_->Map(c.ib, 0, D3D11_MAP_READ, 0, &mp))) {
+                    q.idx.assign((const uint32_t*)mp.pData, (const uint32_t*)mp.pData + c.in / 4);
+                    ctx_->Unmap(c.ib, 0);
+                }
+            }
+            if (c.vb) c.vb->Release();
+            if (c.ib) c.ib->Release();
+        }
+    };
+    const float kBehind = 1.0f;            // copies standing in the same place are listed too
+    float best = 1e30f;
+    size_t have = 0;
+    for (size_t k = 0; k < cand.size() && cand[k].t <= best + kBehind; k++) {
+        if (k >= have) { have = std::min(cand.size(), k + 16); readBack(k, have); }
+        const Cand& c = cand[k];
+        const Mesh& q = meshes[c.model];
+        const WorldModel& mo = models_[c.model];
+        if (q.idx.empty()) continue;
+        const float* m = c.m;              // the ray in the model's space: t stays the distance in metres
+        float a00 = m[0], a01 = m[1], a02 = m[2], a10 = m[4], a11 = m[5], a12 = m[6], a20 = m[8], a21 = m[9], a22 = m[10];
+        float inv[9] = {a11 * a22 - a12 * a21, a02 * a21 - a01 * a22, a01 * a12 - a02 * a11, a12 * a20 - a10 * a22, a00 * a22 - a02 * a20,
+                        a02 * a10 - a00 * a12, a10 * a21 - a11 * a20, a01 * a20 - a00 * a21, a00 * a11 - a01 * a10};
+        float det = a00 * inv[0] + a01 * inv[3] + a02 * inv[6];
+        if (fabsf(det) < 1e-20f) continue;
+        float o[3], d[3], w[3] = {cam[0] - m[3], cam[1] - m[7], cam[2] - m[11]};
+        for (int a = 0; a < 3; a++) {
+            o[a] = (inv[a * 3] * w[0] + inv[a * 3 + 1] * w[1] + inv[a * 3 + 2] * w[2]) / det;
+            d[a] = (inv[a * 3] * dir[0] + inv[a * 3 + 1] * dir[1] + inv[a * 3 + 2] * dir[2]) / det;
+        }
+        float t[2] = {1e30f, 1e30f}; int part[2] = {-1, -1};               // solid, see-through
+        for (size_t si = 0; si < mo.subs.size(); si++) {
+            const WorldSubmesh& s = mo.subs[si];
+            if (s.sdf || (size_t)s.first + s.count > q.idx.size()) continue;
+            bool soft = c.entity < 0 || s.fade || s.adecal;
+            if (!soft && !s.blend && s.diffuse) { int alpha = 0; bool bad = false; if (atlas::Get(s.diffuse, &bad, &alpha)) soft = alpha == 2; }
+            if (soft && c.entity >= 0 && !decals) continue;
+            for (uint32_t j = s.first; j + 2 < s.first + s.count; j += 3) {
+                const float *A = &q.pos[(size_t)q.idx[j] * 3], *B = &q.pos[(size_t)q.idx[j + 1] * 3], *C = &q.pos[(size_t)q.idx[j + 2] * 3];
+                float e1[3] = {B[0] - A[0], B[1] - A[1], B[2] - A[2]}, e2[3] = {C[0] - A[0], C[1] - A[1], C[2] - A[2]};
+                float p[3] = {d[1] * e2[2] - d[2] * e2[1], d[2] * e2[0] - d[0] * e2[2], d[0] * e2[1] - d[1] * e2[0]};
+                float dt = e1[0] * p[0] + e1[1] * p[1] + e1[2] * p[2];
+                if (dt == 0) continue;
+                float s0[3] = {o[0] - A[0], o[1] - A[1], o[2] - A[2]}, u = (s0[0] * p[0] + s0[1] * p[1] + s0[2] * p[2]) / dt;
+                if (!(u >= 0 && u <= 1)) continue;
+                float r[3] = {s0[1] * e1[2] - s0[2] * e1[1], s0[2] * e1[0] - s0[0] * e1[2], s0[0] * e1[1] - s0[1] * e1[0]};
+                float v = (d[0] * r[0] + d[1] * r[1] + d[2] * r[2]) / dt;
+                if (!(v >= 0 && u + v <= 1)) continue;
+                float tt = (e2[0] * r[0] + e2[1] * r[1] + e2[2] * r[2]) / dt;
+                if (tt > 0 && tt < t[soft]) { t[soft] = tt; part[soft] = (int)si; }
+            }
+        }
+        int z = part[0] >= 0 ? 0 : 1;
+        if (part[z] < 0) continue;
+        WorldHit hit;
+        hit.model = c.model; hit.entity = c.entity < 0 ? -1 : c.entity;
+        memcpy(hit.m, m, 48); memcpy(hit.mn, q.mn, 12); memcpy(hit.mx, q.mx, 12);
+        hit.dist = t[z]; hit.soft = z == 1;
+        for (int a = 0; a < 3; a++) hit.pos[a] = cam[a] + dir[a] * t[z];
+        const WorldSubmesh& s = mo.subs[part[z]];
+        hit.sub = part[z]; hit.subs = (int)mo.subs.size(); hit.tris = (int)(q.idx.size() / 3); hit.verts = (int)(q.pos.size() / 3);
+        hit.lod = mo.lod; hit.blend = s.blend; hit.bytes = mo.bytes; hit.tex = s.blend ? s.layers[0] : s.diffuse;
+        hits.push_back(hit);
+        if (!hit.soft) best = std::min(best, hit.dist);
+    }
+    hits.erase(std::remove_if(hits.begin(), hits.end(), [&](const WorldHit& q) { return q.dist > best + kBehind; }), hits.end());
+    std::sort(hits.begin(), hits.end(), [](const WorldHit& a, const WorldHit& b) { return a.dist < b.dist; });
+    for (size_t i = 0; i < hits.size() && hitSel < 0; i++) if (!hits[i].soft) hitSel = (int)i;
+    if (hitSel < 0 && !hits.empty()) hitSel = 0;
+    if (hits.size() > 12) hits.resize(std::max(12, hitSel + 1));
+}
+
+// the smallest room around the point: rooms overlap where one opens into another
+int WorldView::RoomAt(const float p[3]) const {
+    int best = -1; float least = FLT_MAX;
+    for (size_t i = 0; i < rooms.size(); i++) {
+        const Room& r = rooms[i]; float vol = 1; bool in = true;
+        for (int a = 0; a < 3 && in; a++) {
+            const float* m = r.m + a * 4; float x = m[0] * p[0] + m[1] * p[1] + m[2] * p[2] + m[3];
+            in = x >= r.box[a] && x <= r.box[a + 3]; vol *= r.box[a + 3] - r.box[a];
+        }
+        if (in && vol < least) { least = vol; best = (int)i; }
+    }
+    return best;
+}
+
+void WorldView::Draw(float w, float h) {
+    LARGE_INTEGER qf, q0, q1, q2; QueryPerformanceFrequency(&qf); QueryPerformanceCounter(&q0);
+    int W = std::max(16, (int)w), H = std::max(16, (int)h);
+    ImVec2 p0 = ImGui::GetCursorScreenPos();
+    ImGui::InvisibleButton("##world3d", ImVec2((float)W, (float)H), ImGuiButtonFlags_MouseButtonLeft | ImGuiButtonFlags_MouseButtonRight);
+    bool hovered = ImGui::IsItemHovered(), active = ImGui::IsItemActive();
+    ImGuiIO& io = ImGui::GetIO();
+    // a right click that did not turn the camera
+    bool pick = !orbit && hovered && ImGui::IsMouseReleased(ImGuiMouseButton_Right) && io.MouseDragMaxDistanceSqr[1] < 16;
+    float pickX = (io.MousePos.x - p0.x) / W, pickY = (io.MousePos.y - p0.y) / H;
+    if (orbit) {
+        if (active && (ImGui::IsMouseDown(ImGuiMouseButton_Right) || io.KeyShift)) {
+            float px = orbitDist * 2 * tanf(kFov / 2) / H;             // metres per pixel at the target
+            float r[3] = {sinf(yaw), -cosf(yaw), 0}, u[3] = {-sinf(pitch) * cosf(yaw), -sinf(pitch) * sinf(yaw), cosf(pitch)};
+            for (int a = 0; a < 3; a++) target[a] += (u[a] * io.MouseDelta.y - r[a] * io.MouseDelta.x) * px;
+        } else if (active) {
+            yaw -= io.MouseDelta.x * 0.008f;
+            pitch = std::clamp(pitch - io.MouseDelta.y * 0.008f, -1.55f, 1.55f);
+        }
+        if (hovered && io.MouseWheel != 0) orbitDist = std::clamp(orbitDist * powf(0.85f, io.MouseWheel), 0.02f, 5000.0f);
+        float d[3] = {cosf(pitch) * cosf(yaw), cosf(pitch) * sinf(yaw), sinf(pitch)};
+        for (int a = 0; a < 3; a++) cam[a] = target[a] - d[a] * orbitDist;
+    } else if (active) {
+        yaw -= io.MouseDelta.x * 0.004f;
+        pitch = std::clamp(pitch - io.MouseDelta.y * 0.004f, -1.55f, 1.55f);
+    }
+    float f[3] = {cosf(pitch) * cosf(yaw), cosf(pitch) * sinf(yaw), sinf(pitch)};
+    float rgt[3] = {sinf(yaw), -cosf(yaw), 0};
+    if (!orbit && (hovered || active)) {
+        if (io.MouseWheel != 0) speed = std::clamp(speed * powf(1.25f, io.MouseWheel), 1.0f, 5000.0f);
+        float mul = io.KeyShift ? 4.0f : io.KeyCtrl ? 0.25f : 1.0f, step = speed * mul * io.DeltaTime;
+        auto key = [](ImGuiKey k) { return ImGui::IsKeyDown(k); };
+        for (int a = 0; a < 3; a++) {
+            if (key(ImGuiKey_W) || key(ImGuiKey_UpArrow)) cam[a] += f[a] * step;
+            if (key(ImGuiKey_S) || key(ImGuiKey_DownArrow)) cam[a] -= f[a] * step;
+            if (key(ImGuiKey_D) || key(ImGuiKey_RightArrow)) cam[a] += rgt[a] * step;
+            if (key(ImGuiKey_A) || key(ImGuiKey_LeftArrow)) cam[a] -= rgt[a] * step;
+        }
+        if (key(ImGuiKey_E) || key(ImGuiKey_Space)) cam[2] += step;
+        if (key(ImGuiKey_Q)) cam[2] -= step;
+        if (ImGui::IsKeyPressed(ImGuiKey_H)) Home();
+    }
+    frame_++;
+
+    // view
+    float at[3] = {cam[0] + f[0], cam[1] + f[1], cam[2] + f[2]}, up[3] = {0, 0, 1};
+    M4 vp = Mul(LookAtRH(cam, at, up), PerspectiveRevRH(kFov, (float)W / H, orbit ? std::clamp(orbitDist * 0.01f, 0.001f, kNear) : kNear, kFar));
+    float planes[6][4];
+    for (int i = 0; i < 6; i++) {
+        int col = i / 2; float sgn = (i & 1) ? -1.0f : 1.0f;
+        for (int r = 0; r < 4; r++) {
+            float c3 = vp.m[r][3];
+            planes[i][r] = i < 4 ? c3 + sgn * vp.m[r][col] : (i == 4 ? c3 - vp.m[r][2] : vp.m[r][2]);
+        }
+        float l = sqrtf(planes[i][0] * planes[i][0] + planes[i][1] * planes[i][1] + planes[i][2] * planes[i][2]);
+        for (int r = 0; r < 4; r++) planes[i][r] /= l;
+    }
+
+    PERF("ui");
+    // visibility (GTA's rule) and requests
+    visible = drawn = waiting = grey = holes = holesTex = 0;
+    memset(levelCount, 0, sizeof levelCount);
+    std::vector<std::pair<int, int>> inst;           // (model, entity)
+    std::vector<std::pair<float, int>> want;
+    std::vector<LineVert> lines;
+    auto dist = [&](const WorldEntity& e) {
+        float dx = e.px() - cam[0], dy = e.py() - cam[1], dz = e.pz() - cam[2];
+        return sqrtf(dx * dx + dy * dy + dz * dz);
+    };
+    // load order: rings out from the camera. The near side of the bounds counts, but at most 15 m of the radius,
+    // so a large LOD or terrain tile far off does not jump ahead of what is next to the camera.
+    auto prio = [&](float d, float radius) { return std::max(0.0f, d - std::min(radius, 15.0f)); };
+    auto inFrustum = [&](const WorldEntity& e) {
+        float r = e.radius;
+        if (e.model >= 0 && models_[e.model].radius > 0) {       // archetype boxes can be missing (merged LODs)
+            float sc = std::max({fabsf(e.m[0]) + fabsf(e.m[4]) + fabsf(e.m[8]), fabsf(e.m[1]) + fabsf(e.m[5]) + fabsf(e.m[9]), fabsf(e.m[2]) + fabsf(e.m[6]) + fabsf(e.m[10])});
+            r = std::max(r, models_[e.model].radius * sc);
+            for (auto& p : planes) if (p[0] * e.px() + p[1] * e.py() + p[2] * e.pz() + p[3] < -r) return false;
+            return true;
+        }
+        for (auto& p : planes) if (p[0] * e.center[0] + p[1] * e.center[1] + p[2] * e.center[2] + p[3] < -r) return false;
+        return true;
+    };
+    // a loaded model is shown only once its colour textures are on the GPU (or failed / not in the index), so
+    // nothing pops in grey: small versions of them all come first (atlas.h). After kTexWait seconds it is shown anyway
+    // (fail-safe for a texture that never comes). Models out of view for a moment are looked up again: theirs may be gone
+    const double kTexWait = 30.0, now = ImGui::GetTime();
+    const float perPixel = 2 * tanf(kFov / 2) / H;                  // metres a pixel covers at 1 m
+    auto ask = [&](const WorldEntity& e, float d, float at) {       // what the entity's textures are asked for with
+        float px = orbit ? 1e9f : 2 * e.radius / (std::max(d - e.radius, 1.0f) * perPixel);
+        WorldModel& m = models_[e.model];
+        if (m.imposter) px *= 2;            // one of 8 x 8 pictures, close to its size on the screen: 8 = 2 x what atlas adds
+        atlas::SetPriority(at, px);
+        if (m.nearFrame != frame_) { m.nearFrame = frame_; m.nearAt = at; m.pixels = px; }
+        else { m.nearAt = std::min(m.nearAt, at); m.pixels = std::max(m.pixels, px); }
+    };
+    const bool texGate = textured && !wire && atlas::state() != atlas::Off && atlas::state() != atlas::Failed;
+    auto texOk = [&](WorldModel& m) {
+        if (m.texFrame == frame_ || (m.texReady && m.lastUse + 2 >= frame_)) return m.texReady;
+        m.texFrame = frame_;
+        if (!texGate || now - m.loadTime > kTexWait) return m.texReady = true;
+        bool all = true;
+        for (auto& s : m.subs) {
+            bool bad = false;
+            if (!s.blend && s.diffuse && !atlas::Get(s.diffuse, &bad) && !bad) all = false;    // Get also queues it
+            if (s.blend) for (uint64_t v : s.layers) { bad = false; if (v && !atlas::Get(v, &bad) && !bad) all = false; }
+            if (s.imposter) for (uint64_t v : {s.normals[0], s.mats[0]}) { bad = false; if (v && !atlas::Get(v, &bad) && !bad) all = false; }
+            bad = false;
+            if (s.maskTex && !atlas::Get(s.maskTex, &bad) && !bad) all = false;
+            for (uint64_t v : {s.metalMap, s.metalMap1}) if (bool none; v && !atlas::Metal(v, &bad, &none) && !bad && !none) all = false;
+            if (s.vehicleCb) for (uint64_t v : s.vehicleMaps) { bad = false; if (v && !atlas::Get(v, &bad) && !bad) all = false; }
+        }
+        return m.texReady = all;
+    };
+    auto ready = [&](int i) {         // a model that will not change any more: shown, failed or none
+        int m = ents_[i].model;
+        if (m >= 0) { float d = dist(ents_[i]); ask(ents_[i], d, prio(d, ents_[i].radius)); }
+        return m < 0 || models_[m].state == WorldModel::Failed || (models_[m].state == WorldModel::Loaded && texOk(models_[m]));
+    };
+    // a child counts for the hand-over only if the camera may see it; an unloaded child without an archetype box
+    // (radius 0.5 stand-in) has no reliable bounds, so it counts
+    auto kidSeen = [&](int i) {
+        const WorldEntity& c = ents_[i];
+        if (c.model >= 0 && models_[c.model].state != WorldModel::Loaded && c.radius <= 0.5f) return true;
+        return inFrustum(c);
+    };
+    auto touch = [&](const WorldModel& m) {
+        for (auto& s : m.subs) {
+            if (s.diffuse && !s.blend) atlas::Get(s.diffuse);
+            if (s.blend) for (uint64_t v : s.layers) if (v) atlas::Get(v);
+            if (s.maskTex) atlas::Get(s.maskTex);
+            if (s.glowMap) atlas::Get(s.glowMap);
+            if (s.imposter) atlas::Get(s.mats[0]);
+            for (uint64_t v : {s.metalMap, s.metalMap1}) if (bool bad, none; v) atlas::Metal(v, &bad, &none);
+            for (uint64_t v : s.normals) if (v) atlas::Get(v);
+        }
+    };
+    // GTA's LOD tree: a root is drawn within its lodDist; a parent hands over to its children within its
+    // childLodDist, but only once every child's model is ready, so the parent never leaves a hole.
+    struct Pick1 { int i; float d; bool seen; };
+    std::vector<std::pair<int, float>> stack; std::vector<Pick1> draw;
+    struct Cells { int from, to; };
+    std::vector<Cells> spans;                         // the cells near enough, cut into pieces for the threads
+    std::vector<int> casters;                         // entities that may cast ray traced shadows (near, not tiny)
+    bool wantCasters = rtTargets_ && rtShadows && textured && !wire;
+    for (int b = 0; b < kBands && gridW_ > 0; b++) {
+        float R = bandMax_[b] * lodScale;
+        if (R <= 0) continue;
+        int base = b * gridW_ * gridH_;
+        int x0 = std::max(0, (int)floorf((cam[0] - R - gridMin_[0]) / cellSize_)), x1 = std::min(gridW_ - 1, (int)floorf((cam[0] + R - gridMin_[0]) / cellSize_));
+        int y0 = std::max(0, (int)floorf((cam[1] - R - gridMin_[1]) / cellSize_)), y1 = std::min(gridH_ - 1, (int)floorf((cam[1] + R - gridMin_[1]) / cellSize_));
+        for (int cy = y0; cy <= y1; cy++) {
+            float cy0 = gridMin_[1] + cy * cellSize_, dy = std::max({0.0f, cy0 - cam[1], cam[1] - (cy0 + cellSize_)});
+            for (int cx = x0; cx <= x1; cx++) {
+                int c = base + cy * gridW_ + cx;
+                if (cellStart_[c] == cellStart_[c + 1]) continue;
+                float cx0 = gridMin_[0] + cx * cellSize_, dx = std::max({0.0f, cx0 - cam[0], cam[0] - (cx0 + cellSize_)});
+                float reach = cellMaxLod_[c] * lodScale;
+                if (dx * dx + dy * dy >= reach * reach) continue;     // nothing in this cell is near enough
+                for (int k = cellStart_[c]; k < cellStart_[c + 1]; k += 1024) spans.push_back({k, std::min(k + 1024, cellStart_[c + 1])});
+            }
+        }
+    }
+    auto casts = [&](const WorldEntity& e, float d) { return wantCasters && e.model >= 0 && d <= rtDistance + e.radius && !(e.radius > 0 && e.radius < d * 0.004f); };
+    {   // Most entities have no children: whether they are drawn is settled here. The others go through the tree below
+        struct Found { std::vector<std::pair<int, float>> up; std::vector<Pick1> draw; std::vector<int> cast; };
+        const size_t per = 8, n = (spans.size() + per - 1) / per;
+        static std::vector<Found> found; if (found.size() < n) found.resize(n);
+        FramePool::Get().Run(n, [&](size_t job) {
+            Found& o = found[job]; o.up.clear(); o.draw.clear(); o.cast.clear();
+            for (size_t s = job * per; s < std::min(spans.size(), (job + 1) * per); s++) for (int k = spans[s].from; k < spans[s].to; k++) {
+                if (k + 8 < spans[s].to) _mm_prefetch((const char*)&ents_[cellRoots_[k + 8]], _MM_HINT_T0);
+                int r = cellRoots_[k];
+                const WorldEntity& e = ents_[r];
+                if (e.hasM && (!instances || finestLevel > 0)) continue;
+                if (e.inside && (!interiors || finestLevel > 0)) continue;
+                float d = dist(e);
+                if (!(d < e.lodDist * lodScale && d >= e.nearDist * lodScale)) continue;
+                if (kidStart_[r + 1] > kidStart_[r]) { o.up.push_back({r, d}); continue; }
+                if (e.children > 0 && e.lodLevel > finestLevel && d < e.childLod * lodScale) continue;      // (see below)
+                o.draw.push_back({r, d, inFrustum(e)});
+                if (casts(e, d)) o.cast.push_back(r);
+            }
+        });
+        for (size_t j = 0; j < n; j++) {
+            stack.insert(stack.end(), found[j].up.begin(), found[j].up.end());
+            draw.insert(draw.end(), found[j].draw.begin(), found[j].draw.end());
+            casters.insert(casters.end(), found[j].cast.begin(), found[j].cast.end());
+        }
+    }
+    PERF("scan");
+    while (!stack.empty()) {
+        auto [i, d] = stack.back(); stack.pop_back();
+        const WorldEntity& e = ents_[i];
+        int k0 = kidStart_[i], k1 = kidStart_[i + 1];
+        bool split = k1 > k0 && e.lodLevel > finestLevel && d < e.childLod * lodScale;
+        // In the game the coarse maps reach further than the detailed ones (their streaming boxes: 355 m and more past their
+        // contents against 75), so what stands in is there all the time. So here: a parent that handed over stays loaded, its
+        // textures small, for when a child comes into view that is not
+        if (split && e.model >= 0 && d < e.radius + 600.0f && models_[e.model].state == WorldModel::Loaded) {
+            WorldModel& m = models_[e.model];
+            m.lastUse = frame_;
+            if ((frame_ + (uint64_t)e.model) % 8 == 0) { atlas::SetPriority(prio(d, e.radius), 0); touch(m); }
+        }
+        if (split && inFrustum(e)) {
+            bool all = true;
+            for (int k = k0; k < k1; k++) {
+                int c = kids_[k];
+                if (!kidSeen(c)) continue;          // out of view: not loaded for the hand-over
+                if (!ready(c)) {
+                    all = false;
+                    if (models_[ents_[c].model].state == WorldModel::None) want.push_back({prio(dist(ents_[c]), ents_[c].radius), ents_[c].model});
+                }
+            }
+            if (all) { for (int k = k0; k < k1; k++) stack.push_back({kids_[k], dist(ents_[kids_[k]])}); continue; }
+        } else if (split) {
+            for (int k = k0; k < k1; k++) stack.push_back({kids_[k], dist(ents_[kids_[k]])});
+            continue;
+        }
+        // children not linked (parent unknown): plain distance band, the children draw themselves as roots
+        if (k1 == k0 && e.children > 0 && e.lodLevel > finestLevel && d < e.childLod * lodScale) continue;
+        draw.push_back({i, d, inFrustum(e)});
+        if (casts(e, d)) casters.push_back(i);
+    }
+    PERF("tree");
+    // cross-fade: an entity chosen to draw (and ready) fades in over kFade seconds, one no longer chosen fades out
+    // over the same time while still drawn; out-of-view entities fade too, so turning the camera shows no fades
+    if (fades_.size() != ents_.size()) { fades_.assign(ents_.size(), Fade{0, 0, 0}); fadeList_.clear(); }
+    static const float kFade = [] { const char* v = getenv("TTPF_FADE_SECONDS"); float f = v ? (float)atof(v) : 0;
+                                    return f > 0 ? f : 0.5f; }();         // testing aid: a slower fade
+    const float fstep = orbit ? 1.0f : std::clamp(io.DeltaTime / kFade, 0.0f, 1.0f);   // a lone model has nothing to fade from
+    const uint32_t fr = (uint32_t)frame_ & 0x7FFFFFFF;
+    auto markOn = [&](int i) {
+        Fade& x = fades_[i];
+        if (x.seen == fr) return;
+        x.seen = fr;
+        if (!x.in) { x.in = 1; fadeList_.push_back(i); }
+        x.a = std::min(1.0f, x.a + fstep);
+    };
+    for (auto [i, d, seen] : draw) {
+        const WorldEntity& e = ents_[i];
+        if (e.model >= 0) {
+            WorldModel& m = models_[e.model];
+            if (seen) ask(e, d, prio(d, e.radius));
+            if (m.state == WorldModel::Loaded && (seen ? texOk(m) : m.texReady)) markOn(i);
+        }
+        if (!seen) continue;
+        visible++;
+        levelCount[std::clamp((int)e.lodLevel, 0, 7)]++;
+        if (e.model < 0) { if (showMissing && lines.size() + 24 < kLineCap) AddBox(lines, e, (size_t)i < src_.size() ? &src_[i] : nullptr, 0xA04060FFu); continue; }
+        WorldModel& m = models_[e.model];
+        m.lastUse = frame_;
+        // As the game's map files, the far picture comes first: a LOD model that is all there is to draw goes before details,
+        // which take its place once they are complete
+        const float at = e.lodLevel > 0 && e.lodLevel < 6 ? prio(d, e.radius) - 1e5f : prio(d, e.radius);
+        ask(e, d, at);
+        if (m.state == WorldModel::Loaded && texOk(m)) inst.push_back({e.model, i});
+        else if (m.state == WorldModel::Loaded) { waiting++; holesTex += e.lodLevel > 0 && e.lodLevel < 6; }   // textures on the way
+        else {
+            holes += e.lodLevel > 0 && e.lodLevel < 6 && m.state != WorldModel::Failed;
+            if (m.state != WorldModel::Failed) waiting++;
+            if (m.state == WorldModel::None) want.push_back({at, e.model});
+            if (showMissing && lines.size() + 24 < kLineCap) AddBox(lines, e, (size_t)i < src_.size() ? &src_[i] : nullptr, m.state == WorldModel::Failed ? 0xA04060FFu : 0x80C0C0C0u);
+        }
+    }
+    for (size_t k = 0; k < fadeList_.size();) {          // fading out: drawn until transparent
+        int i = fadeList_[k];
+        if (Fade& x = fades_[i]; x.seen != fr) {
+            x.a -= fstep;
+            if (x.a <= 0) { x.a = 0; x.in = 0; fadeList_[k] = fadeList_.back(); fadeList_.pop_back(); continue; }
+            const WorldEntity& e = ents_[i];
+            if (e.model >= 0 && models_[e.model].state == WorldModel::Loaded && inFrustum(e)) {
+                models_[e.model].lastUse = frame_;
+                inst.push_back({e.model, i});
+            }
+        }
+        k++;
+    }
+    PERF("choose");
+    // grass batches: every record of a batch near enough is placed (decoded once into matrices, kept while used);
+    // each fades out by dithering between the batch's fade start and end distances (x grassScale)
+    std::vector<Inst> gInst;
+    struct Field { int b; float d2; }; std::vector<Field> fields;
+    grassDrawn = 0;
+    if (grass && instances && !wire && !grass_.empty()) {
+        const float gs = std::max(0.05f, grassScale);
+        // (the whole map's batches are looked through: in pieces, on the threads)
+        const size_t per = 8192, pieces = (grass_.size() + per - 1) / per;
+        static std::vector<std::vector<Field>> close; if (close.size() < pieces) close.resize(pieces);
+        FramePool::Get().Run(pieces, [&](size_t job) {
+        close[job].clear();
+        for (size_t b = job * per; b < std::min(grass_.size(), (job + 1) * per); b++) {
+            const GrassBatch& g = grass_[b];
+            if (g.model < 0) continue;
+            float end = g.fadeEnd * gs;
+            float dx = std::max({0.0f, g.lo[0] - cam[0], cam[0] - g.hi[0]}), dy = std::max({0.0f, g.lo[1] - cam[1], cam[1] - g.hi[1]}),
+                  dz = std::max({0.0f, g.lo[2] - cam[2], cam[2] - g.hi[2]});
+            float d2 = dx * dx + dy * dy + dz * dz;
+            if (d2 >= end * end) continue;
+            bool out = false;
+            for (auto& p : planes) {
+                float c = 0, r = 0;
+                for (int a = 0; a < 3; a++) { c += p[a] * (g.lo[a] + g.hi[a]) * 0.5f; r += fabsf(p[a]) * (g.hi[a] - g.lo[a]) * 0.5f; }
+                if (c + p[3] + r + 2.0f < 0) { out = true; break; }
+            }
+            if (!out) close[job].push_back({(int)b, d2});
+        } });
+        for (size_t p = 0; p < pieces; p++) for (auto [b, d2] : close[p]) {
+            const GrassBatch& g = grass_[b];
+            WorldModel& m = models_[g.model];
+            if (m.state == WorldModel::None) { m.lastUse = frame_; want.push_back({sqrtf(d2), g.model}); continue; }
+            atlas::SetPriority(sqrtf(d2));
+            if (m.nearFrame != frame_ || m.nearAt > sqrtf(d2)) { m.nearFrame = frame_; m.nearAt = sqrtf(d2); m.pixels = 1e9f; }
+            const bool shown = m.state == WorldModel::Loaded && texOk(m);
+            m.lastUse = frame_;
+            if (shown) fields.push_back({b, d2});
+        }
+        static std::vector<std::vector<Inst>> placed; if (placed.size() < fields.size()) placed.resize(fields.size());
+        std::atomic<long long> decoded{0};
+        FramePool::Get().Run(fields.size(), [&](size_t job) {
+            std::vector<Inst>& out = placed[job]; out.clear();
+            const size_t b = fields[job].b; const GrassBatch& g = grass_[b]; const WorldModel& m = models_[g.model];
+            const float end = g.fadeEnd * gs;
+            GrassCache& gc = grassCache_[b];
+            gc.lastUse = frame_;
+            if (gc.m.empty()) {
+                gc.m.resize((size_t)g.count * 13);
+                const uint8_t* r = grassRec_ + g.first * 16;
+                for (uint32_t j = 0; j < g.count; j++, r += 16) {
+                    uint16_t u[3]; memcpy(u, r, 6);
+                    float* o = &gc.m[(size_t)j * 13];
+                    float p[3];
+                    for (int a = 0; a < 3; a++) p[a] = g.lo[a] + (g.hi[a] - g.lo[a]) * (u[a] / 65535.0f);
+                    float nx = r[6] / 127.5f - 1, ny = r[7] / 127.5f - 1, nz = sqrtf(std::max(0.0f, 1 - nx * nx - ny * ny));
+                    float t = std::clamp(g.orient, 0.0f, 1.0f);           // orient to the ground normal
+                    float z[3] = {nx * t, ny * t, nz * t + (1 - t)}; Norm(z);
+                    uint32_t hsh = (uint32_t)(b * 2654435761u) ^ (j * 2246822519u) ^ (uint32_t)u[0] * 3266489917u;
+                    hsh ^= hsh >> 15; hsh *= 2246822519u; hsh ^= hsh >> 13;
+                    float ang = (hsh & 0xFFFF) * (6.2831853f / 65536.0f);   // random turn about the normal
+                    float x[3] = {cosf(ang), sinf(ang), 0};
+                    float dd = x[0] * z[0] + x[1] * z[1];
+                    for (int a = 0; a < 3; a++) x[a] -= z[a] * dd;
+                    Norm(x);
+                    float y[3] = {z[1] * x[2] - z[2] * x[1], z[2] * x[0] - z[0] * x[2], z[0] * x[1] - z[1] * x[0]};
+                    float sc = g.s0 + (g.s1 - g.s0) * (r[11] / 255.0f);
+                    for (int a = 0; a < 3; a++) { o[a * 4] = x[a] * sc; o[a * 4 + 1] = y[a] * sc; o[a * 4 + 2] = z[a] * sc; o[a * 4 + 3] = p[a]; }
+                    uint32_t tint = r[8] | (uint32_t)r[9] << 8 | (uint32_t)r[10] << 16 | 180u << 24;
+                    memcpy(&o[12], &tint, 4);
+                }
+                decoded += g.count;
+            }
+            float start = std::min(g.fadeStart * gs, end - 0.01f), span = end - start;
+            float rad = std::max(0.5f, m.radius * std::max(g.s0, g.s1));
+            for (uint32_t j = 0; j < g.count; j++) {
+                const float* o = &gc.m[(size_t)j * 13];
+                float ex = o[3] - cam[0], ey = o[7] - cam[1], ez = o[11] - cam[2];
+                float d = sqrtf(ex * ex + ey * ey + ez * ez);
+                if (d >= end) continue;
+                bool vis = true;
+                for (auto& p : planes) if (p[0] * o[3] + p[1] * o[7] + p[2] * o[11] + p[3] < -rad) { vis = false; break; }
+                if (!vis) continue;
+                Inst q; memcpy(q.r, o, 48); memcpy(&q.tint, &o[12], 4);
+                q.fade = d > start ? std::min(1.0f, (d - start) / span) : 0.0f;
+                if (q.fade >= 0.999f) continue;
+                out.push_back(q);
+            }
+        });
+        grassCached_ += decoded;
+        for (size_t f = 0; f < fields.size(); f++) {
+            for (size_t j = 0; j < placed[f].size(); j++) inst.push_back({grass_[fields[f].b].model, -1 - (int)(gInst.size() + j)});
+            gInst.insert(gInst.end(), placed[f].begin(), placed[f].end());
+        }
+        grassDrawn = (int)gInst.size();
+        if (grassCached_ > 6000000) {          // ~310 MB of matrices: drop batches not used for a while
+            for (auto& gc : grassCache_)
+                if (!gc.m.empty() && gc.lastUse + 120 < frame_) { grassCached_ -= gc.m.size() / 13; std::vector<float>().swap(gc.m); }
+        }
+    }
+    PERF("grass");
+    if (pickAt[0] >= 0 && (pickCalm_ = waiting == 0 && drawn + visible > 0 ? pickCalm_ + 1 : 0) > 40) {
+        pick = true; pickX = pickAt[0]; pickY = pickAt[1]; pickAt[0] = -1;
+    }
+    if (pick) {
+        float ty = tanf(kFov / 2), x = (pickX * 2 - 1) * ty * W / H, y = (1 - pickY * 2) * ty;
+        float u[3] = {-sinf(pitch) * cosf(yaw), -sinf(pitch) * sinf(yaw), cosf(pitch)}, dir[3];
+        for (int a = 0; a < 3; a++) dir[a] = f[a] + rgt[a] * x + u[a] * y;
+        Norm(dir);
+        Pick(dir, inst, gInst.empty() ? nullptr : gInst[0].r, sizeof(Inst));
+    }
+    if (hitSel >= 0 && hitSel < (int)hits.size()) {      // the chosen one's box
+        const WorldHit& q = hits[hitSel];
+        WorldEntity e; memcpy(e.m, q.m, 48); e.radius = 0;
+        WorldEntitySrc b; memcpy(b.bmin, q.mn, 12); memcpy(b.bmax, q.mx, 12);
+        if (lines.size() + 24 >= kLineCap) lines.resize(kLineCap - 24);
+        AddBox(lines, e, &b, 0xFF00E0FFu);
+    }
+    // the draw pass below asks again, for what was set here
+    auto askAs = [&](const WorldModel& m) { if (m.nearFrame == frame_) atlas::SetPriority(m.nearAt, m.pixels); else atlas::SetPriority(FLT_MAX); };
+    std::sort(want.begin(), want.end());
+    want_.clear();
+    wantPrio_.clear();
+    for (auto& [d, m] : want) if (std::find(want_.begin(), want_.end(), m) == want_.end()) { want_.push_back(m); wantPrio_.push_back(d); if (want_.size() >= 64) break; }
+    if (evictDue_ && (gpuBytes + rt::Bytes() > kModelBudget || (frame_ & 31) == 0) || (frame_ % 32 == 0 && atlas::Short())) { Evict(); evictDue_ = false; }      // (looks through every model)
+    for (int i : casters) models_[ents_[i].model].castUse = frame_;
+    if (frame_ % 16 == 0) loaded = failed = 0;
+    if (frame_ % 16 == 0) for (auto& m : models_) { loaded += m.state == WorldModel::Loaded; failed += m.state == WorldModel::Failed; }
+    Evict();
+
+    PERF("count");
+    EnsureTarget(W, H);
+    if (!srv_) return;
+    {   // by model, then by entity: a radix sort, as the pairs' own order
+        static std::vector<uint64_t> a, b; a.resize(inst.size()); b.resize(inst.size());
+        uint64_t any = 0, all = ~0ull;
+        for (size_t k = 0; k < inst.size(); k++) { a[k] = (uint64_t)(uint32_t)inst[k].first << 32 | ((uint32_t)inst[k].second ^ 0x80000000u); any |= a[k]; all &= a[k]; }
+        for (int sh = 0; sh < 64; sh += 11) {
+            if (!(((any ^ all) >> sh) & 2047)) continue;             // the same everywhere
+            uint32_t at[2049] = {};
+            for (uint64_t x : a) at[((x >> sh) & 2047) + 1]++;
+            for (int q = 0; q < 2048; q++) at[q + 1] += at[q];
+            for (uint64_t x : a) b[at[(x >> sh) & 2047]++] = x;
+            a.swap(b);
+        }
+        for (size_t k = 0; k < inst.size(); k++) inst[k] = {(int)(a[k] >> 32), (int)((uint32_t)a[k] ^ 0x80000000u)};
+    }
+    drawn = (int)inst.size();
+    if ((int)inst.size() > instCap_) {
+        REL(ID3D11Buffer, instVb_);
+        instCap_ = std::max(4096, (int)inst.size() * 3 / 2);
+        D3D11_BUFFER_DESC bd = {}; bd.ByteWidth = (UINT)(instCap_ * sizeof(Inst)); bd.Usage = D3D11_USAGE_DYNAMIC; bd.BindFlags = D3D11_BIND_VERTEX_BUFFER; bd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+        dev_->CreateBuffer(&bd, nullptr, (ID3D11Buffer**)&instVb_);
+    }
+
+    PERF("sort");
+    auto* ctx = ctx_;
+    ID3D11RenderTargetView* oldRtv = nullptr; ID3D11DepthStencilView* oldDsv = nullptr;
+    ctx->OMGetRenderTargets(1, &oldRtv, &oldDsv);
+    UINT nvp = 1; D3D11_VIEWPORT oldVp; ctx->RSGetViewports(&nvp, &oldVp);
+    const float skyWorld[4] = {0.55f, 0.66f, 0.78f, 1}, skyModel[4] = {0.27f, 0.29f, 0.32f, 1};
+    const float* sky = orbit ? skyModel : skyWorld;
+    rtActive = rtTargets_ && rtShadows && textured && !wire;
+    const UINT nRt = rtActive ? 2 : 1;               // the direct sunlight on its own is only for the shadow rays
+    ctx->ClearRenderTargetView((ID3D11RenderTargetView*)msaaRtv_, sky);
+    ctx->ClearDepthStencilView((ID3D11DepthStencilView*)dsv_, D3D11_CLEAR_DEPTH, 0, 0);
+    ID3D11RenderTargetView* rtvs[2] = {(ID3D11RenderTargetView*)msaaRtv_, (ID3D11RenderTargetView*)directRtv_};
+    if (rtActive) {
+        const float zero[4] = {0, 0, 0, 0};
+        ctx->ClearRenderTargetView(rtvs[1], zero);
+    }
+    ctx->OMSetRenderTargets(nRt, rtvs, (ID3D11DepthStencilView*)dsv_);
+    D3D11_VIEWPORT v = {0, 0, (float)W, (float)H, 0, 1};
+    ctx->RSSetViewports(1, &v);
+    float blend[4] = {0, 0, 0, 0};
+    ctx->OMSetBlendState(nullptr, blend, 0xffffffff);
+
+    float sun[3] = {0.45f, 0.3f, 0.84f}; Norm(sun);
+    bool meter = false;
+    {   // the light of this hour, and the dome behind everything
+        Sky::Consts sc;
+        if (orbit) Sky::Studio(sc);
+        else {
+            room = interiors ? RoomAt(cam) : -1;
+            const int m0 = room >= 0 ? (int)rooms[room].mod[0] : -1, m1 = room >= 0 ? (int)rooms[room].mod[1] : -1;
+            if (timecycle.Update(hour, weather, m0, m1) || !skySrv_) {
+                if (!skyTex_) {
+                    D3D11_TEXTURE2D_DESC td = {}; td.Width = Sky::kW; td.Height = Sky::kH; td.MipLevels = td.ArraySize = 1; td.Format = DXGI_FORMAT_R32G32B32A32_FLOAT;
+                    td.SampleDesc.Count = 1; td.Usage = D3D11_USAGE_DEFAULT; td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+                    dev_->CreateTexture2D(&td, nullptr, (ID3D11Texture2D**)&skyTex_);
+                    if (skyTex_) dev_->CreateShaderResourceView((ID3D11Texture2D*)skyTex_, nullptr, (ID3D11ShaderResourceView**)&skySrv_);
+                }
+                if (skyTex_) ctx->UpdateSubresource((ID3D11Texture2D*)skyTex_, 0, nullptr, timecycle.picture().data(), Sky::kW * 16, 0);
+            }
+            sc = timecycle.consts(); sc.ray[3] = fog ? 1.0f : 0.0f;
+            memcpy(sun, timecycle.lightDir(), 12);
+            // By day the sun sets the exposure (sky.cpp); after sunset and in rooms the picture itself does, as in the game
+            static const bool kNoLamps = [] { const char* v = getenv("TTPF_LAMPS"); return v && *v == '0'; }();      // testing aid
+            const bool lit = lampsOn && !kNoLamps && !lamps.empty() && textured && !wire;
+            float dark = std::clamp((0.12f - sc.sunDir[2]) / 0.14f, 0.0f, 1.0f); dark = dark * dark * (3 - 2 * dark);
+            if (room >= 0) dark = 1;
+            meter = lit && dark > 0;
+            exposureNow = timecycle.exposure;
+            if (meter) {
+                float e = lamps.Exposure(ctx, std::min(timecycle.exposure, 200.0f), timecycle.Setting("postfx_exposure_min", -11), io.DeltaTime);
+                exposureNow = expf(logf(timecycle.exposure) * (1 - dark) + logf(e) * dark);
+            } else lamps.Reset();
+            sc.more[0] = exposureNow / timecycle.exposure; sc.more[1] = 0.008f;
+            sc.more[2] = lampsOn && !kNoLamps ? exposureNow * 1e-3f : 0; sc.more[3] = std::clamp((sc.sunDir[2] + 0.02f) / 0.14f, 0.0f, 1.0f);
+            for (int a = 0; a < 3; a++) { sc.sun[a] *= sc.more[0]; for (auto& m : sc.amb) m[a] *= sc.more[0]; }
+            if (lit) {
+                Lamps::View lv = {}; const float t = tanf(kFov / 2), up3[3] = {-sinf(pitch) * cosf(yaw), -sinf(pitch) * sinf(yaw), cosf(pitch)};
+                memcpy(lv.cam, cam, 12); memcpy(lv.fwd, f, 12); memcpy(lv.right, rgt, 12); memcpy(lv.up, up3, 12);
+                lv.tanX = t * W / H; lv.tanY = t; lv.W = W; lv.H = H; lv.hour = (int)hour % 24;
+                lv.outside = sc.sunDir[2] < 0.15f; lv.inside = interiors; lv.scale = exposureNow * 1e-3f / 3.14159265f * timecycle.Setting("light_intensity_mult", 1);
+                lv.tint[0] = timecycle.Setting("light_interior_tint_r", 1); lv.tint[1] = timecycle.Setting("light_interior_tint_g", 1); lv.tint[2] = timecycle.Setting("light_interior_tint_b", 1);
+                lamps.Bind(dev_, ctx, lv, sc.lampGrid);
+            } else lamps.lit = 0;
+        }
+        float ty = tanf(kFov / 2), u[3] = {-sinf(pitch) * cosf(yaw), -sinf(pitch) * sinf(yaw), cosf(pitch)};
+        for (int a = 0; a < 3; a++) { sc.fwd[a] = f[a]; sc.right[a] = rgt[a] * ty * W / H; sc.up[a] = u[a] * ty; }
+        D3D11_MAPPED_SUBRESOURCE mp;
+        if (SUCCEEDED(ctx->Map((ID3D11Buffer*)skyCb_, 0, D3D11_MAP_WRITE_DISCARD, 0, &mp))) { memcpy(mp.pData, &sc, sizeof sc); ctx->Unmap((ID3D11Buffer*)skyCb_, 0); }
+        ctx->PSSetConstantBuffers(4, 1, (ID3D11Buffer**)&skyCb_);
+        ctx->PSSetShaderResources(28, 1, (ID3D11ShaderResourceView**)&skySrv_);
+    }
+    void* boundCb = nullptr;
+    static const WorldSubmesh kPlain{};
+    const float* one = kPlain.one;           // the material constants setCB passes on
+    float fine = 0;                          // ... close-up detail: 0 none, 1 on, 2 on with the material map bound
+    auto setCB = [&](float textured, float wirePass, float waterPass = 0, float alphaMode = 1, float layered = 0, float normalMode = 0, float masked = -1, float sharpen = 0) {
+        float key[25] = {textured, wirePass, waterPass, alphaMode, layered, normalMode, masked, sharpen};
+        memcpy(key + 8, one, 64); key[24] = fine;
+        CbSlot* slot = nullptr;
+        uint64_t hash = 14695981039346656037ull;
+        for (int a = 0; a < 25; a++) { uint32_t u; memcpy(&u, key + a, 4); hash = (hash ^ u) * 1099511628211ull; hash ^= hash >> 29; }
+        for (auto [at, to] = cbAt_.equal_range(hash); at != to; ++at) if (!memcmp(cbs_[at->second].key, key, sizeof key)) { slot = &cbs_[at->second]; break; }
+        if (!slot) {
+            D3D11_BUFFER_DESC bd = {}; bd.ByteWidth = sizeof(CB); bd.Usage = D3D11_USAGE_DYNAMIC; bd.BindFlags = D3D11_BIND_CONSTANT_BUFFER; bd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+            CbSlot c = {}; memcpy(c.key, key, sizeof key);
+            if (FAILED(dev_->CreateBuffer(&bd, nullptr, (ID3D11Buffer**)&c.buf))) return;
+            cbAt_.emplace(hash, (int)cbs_.size()); cbs_.push_back(c); slot = &cbs_.back();
+        }
+        if (slot->frame != frame_) {
+            slot->frame = frame_;
+            D3D11_MAPPED_SUBRESOURCE mp;
+            if (FAILED(ctx->Map((ID3D11Buffer*)slot->buf, 0, D3D11_MAP_WRITE_DISCARD, 0, &mp))) return;
+            CB* c = (CB*)mp.pData; c->viewProj = vp;
+        c->cam[0] = cam[0]; c->cam[1] = cam[1]; c->cam[2] = cam[2]; c->cam[3] = fog ? 0.00022f : 0.0f;
+        c->sun[0] = sun[0]; c->sun[1] = sun[1]; c->sun[2] = sun[2]; c->sun[3] = normalMode;
+        c->params[0] = textured; c->params[1] = alphaMode; c->params[2] = wirePass; c->params[3] = waterPass;
+            memcpy(c->sky, sky, 16); c->sky[3] = layered;
+            c->mat[0] = masked; c->mat[1] = sharpen; c->mat[2] = fine; c->mat[3] = waterPass > 1.5f ? FlowTime() : wear; memcpy(c->one, one, sizeof c->one);
+            ctx->Unmap((ID3D11Buffer*)slot->buf, 0);
+        }
+        if (slot->buf != boundCb) {
+            boundCb = slot->buf;
+            ctx->VSSetConstantBuffers(0, 1, (ID3D11Buffer**)&slot->buf);
+            ctx->PSSetConstantBuffers(0, 1, (ID3D11Buffer**)&slot->buf);
+        }
+    };
+    ctx->PSSetSamplers(0, 1, (ID3D11SamplerState**)&sampler_);
+    if (!orbit && skyVs_ && skyPs_) {
+        setCB(0, 0);
+        ctx->IASetInputLayout(nullptr); ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        ctx->VSSetShader((ID3D11VertexShader*)skyVs_, nullptr, 0); ctx->PSSetShader((ID3D11PixelShader*)skyPs_, nullptr, 0);
+        ctx->OMSetDepthStencilState((ID3D11DepthStencilState*)dsLine_, 0); ctx->RSSetState((ID3D11RasterizerState*)rsSolid_);
+        ctx->Draw(3, 0);
+    }
+
+    PERF("light");
+    static const char* kWear = getenv("TTPF_WEAR");      // testing aid
+    if (kWear) wear = (float)atof(kWear);
+    draws = 0;
+    const bool waterPass = textured && !wire && waterPs_ && depthSrv_ && sceneSrv_ && (waterMap_[3] || orbit);      // (the model viewer has no water map)
+    struct Wet { size_t k, e; int model, sub; };
+    std::vector<Wet> cables;                  // power lines
+    std::vector<Wet> wet;                     // water surfaces, drawn last: they show what is under them
+    static std::vector<int> fading;           // how many of the instances before k do
+    fading.assign(inst.size() + 1, 0);
+    if (!inst.empty() && instVb_) {
+        D3D11_MAPPED_SUBRESOURCE mp;
+        if (SUCCEEDED(ctx->Map((ID3D11Buffer*)instVb_, 0, D3D11_MAP_WRITE_DISCARD, 0, &mp))) {
+            Inst* d = (Inst*)mp.pData;
+            for (size_t k = 0; k < inst.size(); k++) {
+                int i = inst[k].second;
+                if (i < 0) { const Inst& g = gInst[-1 - i]; d[k] = g; fading[k + 1] = fading[k] + (g.fade != 0); continue; }       // grass
+                if (size_t b = (size_t)i - bulbFirst; (size_t)i >= bulbFirst && b < bulbs.size()) d[k].tint = bulbs[b];
+                else d[k].tint = ents_[i].inside ? 1 : 0;                 // no colour, only the mark for the shader
+                memcpy(d[k].r, ents_[i].m, sizeof d[k].r);
+                float a = fades_[i].a;
+                fading[k + 1] = fading[k] + (a < 1);
+                d[k].fade = a >= 1 ? 0.0f : fades_[i].seen == fr ? 1 - a : -(1 - a);
+            }
+            ctx->Unmap((ID3D11Buffer*)instVb_, 0);
+        }
+        PERF("upload");
+        ctx->IASetInputLayout((ID3D11InputLayout*)layout_);
+        ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        ctx->VSSetShader((ID3D11VertexShader*)vs_, nullptr, 0);
+        ctx->PSSetShader((ID3D11PixelShader*)ps_, nullptr, 0);
+        ctx->GSSetShader(nullptr, nullptr, 0); ctx->HSSetShader(nullptr, nullptr, 0); ctx->DSSetShader(nullptr, nullptr, 0);
+        ctx->OMSetDepthStencilState((ID3D11DepthStencilState*)dsState_, 0);
+        ctx->RSSetState((ID3D11RasterizerState*)(wire ? rsWire_ : rsSolid_));
+        int lastTex = -1;
+        struct Soft { size_t k, e; int model, sub; };
+        // binds the mask that holds a part's palette colour back; returns how far it does (0: none loaded)
+        auto bindMask = [&](const WorldSubmesh& s) {
+            if (s.tintMasked <= 0 && !s.detailCb) return s.tintMasked;
+            ID3D11ShaderResourceView* mk = s.maskTex ? atlas::Get(s.maskTex) : nullptr;
+            if (!mk) return std::min(s.tintMasked, 0.0f);
+            ctx->PSSetShaderResources(1, 1, &mk);
+            if (fine > 0) fine = 2;
+            return s.tintMasked;
+        };
+        static const bool kNoDetail = getenv("TTPF_NO_DETAIL") != nullptr;      // testing aid
+        ID3D11ShaderResourceView* fineArray = textured && !wire && detail && !kNoDetail ? atlas::Detail() : nullptr;
+        if (fineArray) {
+            if (!detailNoise_) MakeDetailNoise();
+            ID3D11ShaderResourceView* F[2] = {fineArray, (ID3D11ShaderResourceView*)detailNoise_};
+            ctx->PSSetShaderResources(14, 2, F);
+        }
+        void* boundFine = nullptr;
+        void* boundGlow = nullptr; ID3D11Buffer* noGlow = nullptr; ctx->PSSetConstantBuffers(5, 1, &noGlow);
+        auto bindDetail = [&](const WorldSubmesh& s) {      // call before setCB
+            ID3D11ShaderResourceView* gl = s.glowCb && textured && !wire && !orbit ? atlas::Get(s.glowMap) : nullptr;
+            if (gl) ctx->PSSetShaderResources(32, 1, &gl);
+            if (void* cb = gl ? s.glowCb : nullptr; cb != boundGlow) { boundGlow = cb; ctx->PSSetConstantBuffers(5, 1, (ID3D11Buffer**)&cb); }
+            fine = fineArray && s.detailCb ? 1.0f : 0.0f;
+            if (fine > 0 && boundFine != s.detailCb) { boundFine = s.detailCb; ctx->PSSetConstantBuffers(2, 1, (ID3D11Buffer**)&s.detailCb); }
+        };
+        // binds a layered part's four colour layers (missing ones replaced); false while none is loaded
+        auto bindLayers = [&](const WorldSubmesh& s) {
+            ID3D11ShaderResourceView* L[4];
+            ID3D11ShaderResourceView* any = nullptr;
+            for (int l = 0; l < 4; l++) { L[l] = s.layers[l] ? atlas::Get(s.layers[l]) : nullptr; if (L[l] && !any) any = L[l]; }
+            if (!any) return false;
+            bool noMask = s.blend == 2 && !L[2];
+            bool noGrime = s.blend == 2 && !L[3];
+            if (s.twoLayer) {                    // a missing mask or dirt map reads as 0: neither shows
+                if (!L[0]) L[0] = L[1] ? L[1] : any;
+                if (!L[1]) L[1] = L[0];
+                ctx->PSSetShaderResources(0, 4, L);
+                ctx->PSSetConstantBuffers(1, 1, (ID3D11Buffer**)&s.terrainCb);
+                return true;
+            }
+            for (int l = 0; l < 4; l++) if (!L[l]) L[l] = l ? L[0] ? L[0] : any : any;
+            if (noMask) L[1] = L[0];             // no mask (yet): clean paint only
+            if (noGrime) L[3] = L[1];            // no grime (yet): stays paint
+            ctx->PSSetShaderResources(0, 4, L);
+            if (s.blend == 1) ctx->PSSetConstantBuffers(1, 1, (ID3D11Buffer**)&s.terrainCb);
+            return true;
+        };
+        // binds a terrain part's lookup and tint textures: the fraction setCB's layered value carries for them
+        auto bindBlend = [&](const WorldSubmesh& s) {
+            ID3D11ShaderResourceView* nz = (s.blend == 1 || s.twoLayer) && s.noise ? atlas::Get(s.noise) : nullptr;
+            ID3D11ShaderResourceView* tt = (s.blend == 1 || s.twoLayer) && s.tintTex ? atlas::GetWhole(s.tintTex) : nullptr;
+            if (nz) ctx->PSSetShaderResources(8, 1, &nz);
+            if (tt) ctx->PSSetShaderResources(9, 1, &tt);
+            bool maps = s.blend == 1 && s.mats[0] && s.mats[1] && s.mats[2] && s.mats[3];
+            if (maps) {
+                ID3D11ShaderResourceView* M[4];
+                for (int l = 0; l < 4; l++) if (!(M[l] = atlas::Get(s.mats[l]))) maps = false;
+                if (maps) ctx->PSSetShaderResources(10, 4, M);
+            }
+            if (s.twoLayer && s.mats[0]) {       // a third and fourth layer (one still missing: the layers below stand in)
+                ID3D11ShaderResourceView* M[4], *H[2];
+                for (int l = 0; l < 4; l++) M[l] = s.mats[l] ? atlas::Get(s.mats[l]) : nullptr;
+                for (int l = 0; l < 2; l++) H[l] = s.matMaps[l] ? atlas::Get(s.matMaps[l]) : nullptr;
+                ctx->PSSetShaderResources(10, 4, M); ctx->PSSetShaderResources(22, 2, H);
+            }
+            return (nz ? 0.25f : 0.0f) + (tt ? 0.125f : 0.0f) + (s.twoLayer || maps ? 0.0625f : 0.0f);
+        };
+        float shiny[16];
+        auto bindMetal = [&](const WorldSubmesh& s) {       // call before setCB, after one = s.one
+            bool bad, none;
+            ID3D11ShaderResourceView* g = s.metalMap ? atlas::Metal(s.metalMap, &bad, &none) : nullptr;
+            ID3D11ShaderResourceView* g1 = g && s.metalMap1 ? atlas::Metal(s.metalMap1, &bad, &none) : nullptr;
+            if (!g || (s.metalMap1 && !g1)) return;
+            ctx->PSSetShaderResources(27, 1, &g);
+            if (g1) ctx->PSSetShaderResources(33, 1, &g1);
+            memcpy(shiny, s.one, sizeof shiny); shiny[15] = 1; one = shiny;
+        };
+        // binds the normal maps of a part: 0 none, 1 one map, 2 one per layer (missing ones: the first)
+        auto bindNormals = [&](const WorldSubmesh& s) {
+            if (!textured || wire || !normalMaps || !s.normals[0]) return 0.0f;
+            ID3D11ShaderResourceView* N[4] = {};
+            for (int l = 0; l < 4; l++) N[l] = s.normals[l] ? atlas::Get(s.normals[l]) : nullptr;
+            if (!N[0]) return 0.0f;
+            for (int l = 1; l < 4; l++) if (!N[l]) N[l] = N[0];
+            ctx->PSSetShaderResources(4, 4, N);
+            return s.normals[1] ? 2.0f : 1.0f;
+        };
+        std::vector<Soft> lit;                // bulbs, for their light through the glass
+        std::vector<Soft> soft;               // soft-alpha parts, drawn after everything opaque
+        // near models first (in coarse steps of distance): what they cover need not be shaded
+        struct Group { int step; size_t k, e; };
+        std::vector<Group> groups;
+        static const bool byModel = getenv("TTPF_MODEL_ORDER") != nullptr;      // testing aid
+        for (size_t k = 0, e; k < inst.size(); k = e) {
+            for (e = k; e < inst.size() && inst[e].first == inst[k].first;) e++;
+            const WorldModel& m = models_[inst[k].first];
+            const float at = m.nearFrame != frame_ ? 1e6f : m.nearAt < -5e4f ? m.nearAt + 1e5f : m.nearAt;
+            groups.push_back({byModel ? 0 : (int)(log2f(std::max(at, 0.0f) + 4) * 4), k, e});
+        }
+        std::stable_sort(groups.begin(), groups.end(), [](const Group& a, const Group& b) { return a.step < b.step; });
+        void* boundPs = ps_;
+        auto usePs = [&](void* p) { if (!p) p = ps_; if (p != boundPs) { boundPs = p; ctx->PSSetShader((ID3D11PixelShader*)p, nullptr, 0); } };
+        for (auto [step, k, e] : groups) {
+            int mi = inst[k].first;
+            const bool still = fading[e] == fading[k];
+            WorldModel& m = models_[mi]; askAs(m);
+            ID3D11Buffer* bufs[2] = {(ID3D11Buffer*)m.vb, (ID3D11Buffer*)instVb_};
+            UINT strides[2] = {kStride, sizeof(Inst)}, offs[2] = {0, 0};
+            ctx->IASetVertexBuffers(0, 2, bufs, strides, offs);
+            ctx->IASetIndexBuffer((ID3D11Buffer*)m.ib, DXGI_FORMAT_R32_UINT, 0);
+            for (size_t si = 0; si < m.subs.size(); si++) {
+                auto& s = m.subs[si];
+                if (s.hidden) continue;
+                if (s.cable) { cables.push_back({k, e, mi, (int)si}); continue; }
+                if (s.water && textured && !wire) { if (waterPass && (water || orbit)) wet.push_back({k, e, mi, (int)si}); continue; }
+                if (s.imposter && textured && !wire && imposterVs_ && imposterPs_) {
+                    ID3D11ShaderResourceView *t = atlas::Get(s.diffuse), *n = atlas::Get(s.normals[0]), *c = atlas::Get(s.mats[0]);
+                    if (!t || !n || !c) continue;
+                    ID3D11ShaderResourceView* both[2] = {t, c};
+                    ctx->PSSetShaderResources(0, 2, both); ctx->PSSetShaderResources(4, 1, &n); ctx->VSSetShaderResources(0, 1, &t);
+                    one = s.one; setCB(1, 0); lastTex = -1;
+                    ctx->VSSetShader((ID3D11VertexShader*)imposterVs_, nullptr, 0);
+                    usePs(imposterPs_);
+                    ctx->DrawIndexedInstanced(s.count, (UINT)(e - k), s.first, 0, (UINT)k);
+                    ctx->VSSetShader((ID3D11VertexShader*)vs_, nullptr, 0);
+                    draws++;
+                    continue;
+                }
+                one = s.one;
+                bindDetail(s);
+                float nmode = bindNormals(s);
+                if (s.glowCb && lampsOn && inst[k].second >= 0 && (size_t)inst[k].second >= bulbFirst && (size_t)inst[k].second - bulbFirst < bulbs.size()) lit.push_back({k, e, mi, (int)si});
+                if (textured && !wire && s.blend) {            // layered: terrain (1) or paint (2)
+                    if ((s.fade || s.adecal) && decals) { soft.push_back({k, e, mi, (int)si}); continue; }   // strip, decal
+                    if (bindLayers(s)) {
+                        if (s.twoLayer) bindMetal(s);
+                        const float layered = (float)s.blend + bindBlend(s);
+                        setCB(1, 0, 0, 1, layered, nmode);
+                        usePs(layered > 2.03f && layered < 2.5f ? kindPs_[4 + still] : layered < 1.5f ? kindPs_[6 + still] : ps_);
+                        lastTex = -1;
+                        ctx->DrawIndexedInstanced(s.count, (UINT)(e - k), s.first, 0, (UINT)k);
+                        draws++;
+                        continue;
+                    }
+                    grey++;
+                }
+                int alpha = 0; bool bad = false;
+                ID3D11ShaderResourceView* t = textured && !wire && s.diffuse ? atlas::Get(s.diffuse, &bad, &alpha) : nullptr;
+                grey += textured && !wire && s.diffuse && !t && !bad;
+                if (textured && !wire && s.sdf && (t || !s.diffuse)) {                       // sign lettering, cut out of the sheet by its glyph atlas
+                    ID3D11ShaderResourceView* g = atlas::GetWhole(s.sdf);
+                    if (!g) continue;                   // not here yet: no blank rectangles meanwhile
+                    ID3D11ShaderResourceView* ov = s.overlay ? atlas::GetWhole(s.overlay) : nullptr;
+                    ctx->PSSetShaderResources(0, 1, &t); ctx->PSSetShaderResources(8, 1, &g);
+                    if (ov) ctx->PSSetShaderResources(3, 1, &ov);
+                    setCB(1, 0, 0, t ? 5.0f : 6.0f, !ov ? 0.0f : s.overlayMode ? 4.0f : 3.0f, 0, t ? bindMask(s) : 0.0f, s.tintSharpen); lastTex = -1;
+                    float bf[4] = {0, 0, 0, 0}; usePs(ps_);
+                    if (samples_ > 1) ctx->OMSetBlendState((ID3D11BlendState*)blendCover_, bf, 0xffffffff);
+                    ctx->RSSetState((ID3D11RasterizerState*)rsDecal_);
+                    ctx->DrawIndexedInstanced(s.count, (UINT)(e - k), s.first, 0, (UINT)k);
+                    ctx->OMSetBlendState(nullptr, bf, 0xffffffff);
+                    ctx->RSSetState((ID3D11RasterizerState*)rsSolid_);
+                    draws++;
+                    continue;
+                }
+                if (t && alpha == 3) continue;          // black placeholder: drawing it gives black squares
+                if (s.fade && !s.diffuse && textured && !wire) {     // a decal without colours: its relief
+                    if (decals && normalMaps && s.normals[0] && atlas::Get(s.normals[0])) soft.push_back({k, e, mi, (int)si});
+                    continue;
+                }
+                if (s.fade && !t && textured && !wire) continue;     // a decal without its texture is a grey sheet
+                if (t && (alpha == 2 || s.fade) && decals && !m.foliage && s.one[13] < 1.5f) { soft.push_back({k, e, mi, (int)si}); continue; }
+                ID3D11ShaderResourceView* ramps = s.vehicleCb && textured && !wire ? atlas::Ramps() : nullptr;
+                if (ramps) {                                         // a vehicle prop: its materials and maps
+                    if (!neutral_) {
+                        const uint8_t px[4] = {128, 128, 255, 255};
+                        D3D11_TEXTURE2D_DESC td = {}; td.Width = td.Height = td.MipLevels = td.ArraySize = 1; td.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+                        td.SampleDesc.Count = 1; td.Usage = D3D11_USAGE_IMMUTABLE; td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+                        D3D11_SUBRESOURCE_DATA sd = {px, 4}; ID3D11Texture2D* g = nullptr;
+                        if (SUCCEEDED(dev_->CreateTexture2D(&td, &sd, &g))) { dev_->CreateShaderResourceView(g, nullptr, (ID3D11ShaderResourceView**)&neutral_); g->Release(); }
+                    }
+                    ID3D11ShaderResourceView* M[4];
+                    for (int l = 0; l < 4; l++) if (!(M[l] = s.vehicleMaps[l] ? atlas::Get(s.vehicleMaps[l]) : nullptr)) M[l] = (ID3D11ShaderResourceView*)neutral_;
+                    ctx->PSSetShaderResources(0, 4, M); ctx->PSSetShaderResources(26, 1, &ramps);
+                    ctx->PSSetConstantBuffers(3, 1, (ID3D11Buffer**)&s.vehicleCb);
+                    setCB(1, 0, 0, -2, 0, nmode); lastTex = -1; usePs(ps_);
+                    ctx->DrawIndexedInstanced(s.count, (UINT)(e - k), s.first, 0, (UINT)k);
+                    draws++;
+                    continue;
+                }
+                if (s.plain && !s.vehicleCb && textured && !wire) {
+                    bindMetal(s);
+                    setCB(1, 0, 0, -1, 0, nmode, bindMask(s), s.tintSharpen); lastTex = -1; usePs(kindPs_[8 + (still && !(s.one[7] > 0))]);
+                    ctx->DrawIndexedInstanced(s.count, (UINT)(e - k), s.first, 0, (UINT)k);
+                    draws++;
+                    continue;
+                }
+                if (t) bindMetal(s);
+                int want = t ? 1 : 0;
+                ID3D11ShaderResourceView* ov = t && s.overlay ? atlas::GetWhole(s.overlay) : nullptr;
+                if (ov) {
+                    ctx->PSSetShaderResources(0, 1, &t); ctx->PSSetShaderResources(3, 1, &ov);
+                    setCB(1, 0, 0, 1, s.overlayMode ? 4.0f : 3.0f, nmode, bindMask(s), s.tintSharpen); lastTex = -1;
+                } else if (want != lastTex || t) { ctx->PSSetShaderResources(0, 1, &t); setCB((float)want, wire ? 1.0f : 0.0f, 0, 1, 0, t ? nmode : 0, t ? bindMask(s) : -1.0f, s.tintSharpen); lastTex = want; }
+                one = s.one;
+                bool cover = t && s.one[13] > 0 && samples_ > 1;     // cut-outs: the alpha is their coverage
+                float bf[4] = {0, 0, 0, 0};
+                const bool leaves = t && s.one[13] > 1.5f && foliagePs_;
+                usePs(ov || !t || wire ? leaves ? foliagePs_ : ps_ : leaves ? kindPs_[0] ? kindPs_[0] : foliagePs_ : kindPs_[2 + (still && alpha == 0 && s.one[13] == 0 && !(s.one[7] > 0))]);
+                if (leaves) {}
+                else if (cover) ctx->OMSetBlendState((ID3D11BlendState*)blendCover_, bf, 0xffffffff);
+                ctx->DrawIndexedInstanced(s.count, (UINT)(e - k), s.first, 0, (UINT)k);
+                if (!leaves && cover) ctx->OMSetBlendState(nullptr, bf, 0xffffffff);
+                draws++;
+            }
+        }
+        usePs(ps_);
+        // what is blended goes on in the models' own order, as before: it must not depend on where the camera is
+        std::stable_sort(soft.begin(), soft.end(), [](const Soft& a, const Soft& b) { return a.k < b.k; });
+        std::stable_sort(wet.begin(), wet.end(), [](const Wet& a, const Wet& b) { return a.k < b.k; });
+        std::stable_sort(cables.begin(), cables.end(), [](const Wet& a, const Wet& b) { return a.k < b.k; });
+        PERF("solid");
+        if (!soft.empty()) {                  // decals: blended over what is there, no depth writes, pulled forward
+            float bf[4] = {0, 0, 0, 0};
+            ctx->OMSetBlendState((ID3D11BlendState*)blendAlpha_, bf, 0xffffffff);
+            ctx->OMSetDepthStencilState((ID3D11DepthStencilState*)dsLine_, 0);
+            ctx->RSSetState((ID3D11RasterizerState*)rsDecal_);
+            setCB(1, 0, 0, 2);
+            int lastModel = -1, lastFade = 0;
+            for (auto& d : soft) {
+                WorldModel& m = models_[d.model]; askAs(m);
+                if (d.model != lastModel) {
+                    ID3D11Buffer* bufs[2] = {(ID3D11Buffer*)m.vb, (ID3D11Buffer*)instVb_};
+                    UINT strides[2] = {kStride, sizeof(Inst)}, offs[2] = {0, 0};
+                    ctx->IASetVertexBuffers(0, 2, bufs, strides, offs);
+                    ctx->IASetIndexBuffer((ID3D11Buffer*)m.ib, DXGI_FORMAT_R32_UINT, 0);
+                    lastModel = d.model;
+                }
+                auto& s = m.subs[d.sub];
+                one = s.one;
+                bindDetail(s);
+                // the normal map first: what it does to the light on the ground, then the colours on top
+                static const bool kNoRelief = getenv("TTPF_NO_RELIEF") != nullptr;      // testing aid
+                const float relief = !kNoRelief && s.one[14] > 0 && (!s.blend || s.twoLayer) ? bindNormals(s) : 0.0f;
+                auto lay = [&](bool blended) {
+                    if (blended) ctx->OMSetBlendState((ID3D11BlendState*)blendRelief_, bf, 0xffffffff);
+                    ctx->DrawIndexedInstanced(s.count, (UINT)(d.e - d.k), s.first, 0, (UINT)d.k);
+                    if (blended) ctx->OMSetBlendState((ID3D11BlendState*)blendAlpha_, bf, 0xffffffff);
+                    draws++;
+                };
+                if (s.blend) {                // layered transition strip: its layers, faded by vertex alpha
+                    if (!bindLayers(s)) continue;
+                    const float how = s.fade ? 3.0f : 4.0f, layered = (float)s.blend + bindBlend(s);
+                    if (relief > 0) { setCB(1, 0, -1, how, layered, relief); lay(true); }
+                    if (s.one[12] <= 0) continue;
+                    setCB(1, 0, 0, how, layered, relief); lastFade = -1;
+                } else {
+                    int want = s.valpha ? 1 : 0;
+                    const float how = s.valpha ? 3.0f : 2.0f, held = bindMask(s);
+                    ID3D11ShaderResourceView* t = s.diffuse ? atlas::Get(s.diffuse) : nullptr;
+                    ctx->PSSetShaderResources(0, 1, &t);
+                    if (relief > 0) { setCB(1, 0, s.diffuse ? -1.0f : -2.0f, how, 0, relief, held, s.tintSharpen); lay(true); }
+                    if (s.one[12] <= 0 || !t) continue;
+                    setCB(1, 0, 0, how, 0, relief, held, s.tintSharpen); lastFade = want;
+                }
+                lay(false);
+            }
+            ctx->OMSetBlendState(nullptr, bf, 0xffffffff);
+            ctx->OMSetDepthStencilState((ID3D11DepthStencilState*)dsState_, 0);
+            ctx->RSSetState((ID3D11RasterizerState*)rsSolid_);
+        }
+        if (!lit.empty() && !soft.empty() && bulbPs_) {
+            float bf[4] = {0, 0, 0, 0};
+            ctx->OMSetBlendState((ID3D11BlendState*)blendMax_, bf, 0xffffffff);
+            ctx->OMSetDepthStencilState((ID3D11DepthStencilState*)dsLine_, 0);
+            ctx->RSSetState((ID3D11RasterizerState*)rsDecal_);
+            ctx->PSSetShader((ID3D11PixelShader*)bulbPs_, nullptr, 0);
+            for (auto& d : lit) {
+                WorldModel& m = models_[d.model]; auto& s = m.subs[d.sub]; askAs(m);
+                ID3D11Buffer* bufs[2] = {(ID3D11Buffer*)m.vb, (ID3D11Buffer*)instVb_};
+                UINT strides[2] = {kStride, sizeof(Inst)}, offs[2] = {0, 0};
+                ctx->IASetVertexBuffers(0, 2, bufs, strides, offs);
+                ctx->IASetIndexBuffer((ID3D11Buffer*)m.ib, DXGI_FORMAT_R32_UINT, 0);
+                one = s.one; bindDetail(s);
+                if (!boundGlow) continue;
+                setCB(1, 0, 0, 1);
+                ctx->DrawIndexedInstanced(s.count, (UINT)(d.e - d.k), s.first, 0, (UINT)d.k);
+                draws++;
+            }
+            ctx->PSSetShader((ID3D11PixelShader*)ps_, nullptr, 0);
+            ctx->OMSetBlendState(nullptr, bf, 0xffffffff);
+            ctx->OMSetDepthStencilState((ID3D11DepthStencilState*)dsState_, 0);
+            ctx->RSSetState((ID3D11RasterizerState*)rsSolid_);
+        }
+        one = kPlain.one; fine = 0;
+        ID3D11ShaderResourceView* none = nullptr;
+        ctx->PSSetShaderResources(0, 1, &none);
+    }
+    PERF("decals");
+    if (waterPass && (water || !wet.empty())) {
+        ctx->ResolveSubresource((ID3D11Texture2D*)sceneTex_, 0, (ID3D11Texture2D*)msaaTex_, 0, DXGI_FORMAT_R8G8B8A8_UNORM);
+        // water writes its depth: where two surfaces lie over each other (a river 1.2 m above the marsh) the upper one is seen
+        ID3D11DepthStencilView* zv = (ID3D11DepthStencilView*)dsv_;
+        ctx->OMSetRenderTargets(0, nullptr, nullptr);
+        ctx->CopyResource((ID3D11Texture2D*)depthCopy_, (ID3D11Texture2D*)depthTex_);
+        ctx->OMSetRenderTargets(nRt, rtvs, zv);
+        ID3D11ShaderResourceView* v6[6] = {(ID3D11ShaderResourceView*)depthSrv_, (ID3D11ShaderResourceView*)sceneSrv_, (ID3D11ShaderResourceView*)waterMap_[0],
+            (ID3D11ShaderResourceView*)waterMap_[1], (ID3D11ShaderResourceView*)waterMap_[2], (ID3D11ShaderResourceView*)waterMap_[3]};
+        ctx->PSSetShaderResources(16, 6, v6);
+        if (!detailNoise_) MakeDetailNoise();
+        ctx->PSSetShaderResources(15, 1, (ID3D11ShaderResourceView**)&detailNoise_);
+    }
+    if (water && !wire && waterVb_ && waterInst_ && (room < 0 || timecycle.Setting("water_rendering_disabled", 0) < 0.5f)) {
+        D3D11_MAPPED_SUBRESOURCE mp;
+        if (SUCCEEDED(ctx->Map((ID3D11Buffer*)waterInst_, 0, D3D11_MAP_WRITE_DISCARD, 0, &mp))) {
+            Inst w = {{1, 0, 0, floorf(cam[0] / 1000) * 1000, 0, 1, 0, floorf(cam[1] / 1000) * 1000, 0, 0, 1, waterLevel}};
+            memcpy(mp.pData, &w, sizeof w);
+            ctx->Unmap((ID3D11Buffer*)waterInst_, 0);
+            ctx->IASetInputLayout((ID3D11InputLayout*)layout_);
+            ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            ctx->VSSetShader((ID3D11VertexShader*)vs_, nullptr, 0);
+            ctx->PSSetShader((ID3D11PixelShader*)(waterPass ? waterPs_ : ps_), nullptr, 0);
+            ctx->OMSetDepthStencilState((ID3D11DepthStencilState*)dsState_, 0);
+            ctx->RSSetState((ID3D11RasterizerState*)rsSolid_);
+            ID3D11Buffer* bufs[2] = {(ID3D11Buffer*)waterVb_, (ID3D11Buffer*)waterInst_};
+            UINT strides[2] = {kStride, sizeof(Inst)}, offs[2] = {0, 0};
+            ctx->IASetVertexBuffers(0, 2, bufs, strides, offs);
+            ctx->IASetIndexBuffer((ID3D11Buffer*)waterIb_, DXGI_FORMAT_R32_UINT, 0);
+            static const float zero[16] = {};
+            if (waterPass) one = zero;
+            setCB(0, 0, 1); one = kPlain.one;
+            ctx->DrawIndexedInstanced(6, 1, 0, 0, 0);
+            draws++;
+        }
+    }
+    if (waterPass && (water || !wet.empty())) {
+        ctx->PSSetShader((ID3D11PixelShader*)waterPs_, nullptr, 0);
+        ctx->OMSetDepthStencilState((ID3D11DepthStencilState*)dsState_, 0);
+        ctx->RSSetState((ID3D11RasterizerState*)rsSolid_);
+        // still water first, then the sheets that run over things
+        std::stable_sort(wet.begin(), wet.end(), [&](const Wet& a, const Wet& b) { return !models_[a.model].subs[a.sub].flow && models_[b.model].subs[b.sub].flow; });
+        bool flowing = false;
+        for (auto& d : wet) {
+            WorldModel& m = models_[d.model]; auto& s = m.subs[d.sub]; askAs(m);
+            if (s.flow && !flowPs_) continue;
+            if (s.flow && !flowing) {
+                flowing = true;
+                ctx->OMSetDepthStencilState((ID3D11DepthStencilState*)dsLine_, 0);
+                ctx->PSSetShader((ID3D11PixelShader*)flowPs_, nullptr, 0);
+                MakeNoise();
+                ctx->PSSetShaderResources(24, 2, (ID3D11ShaderResourceView**)noise_);
+                static const bool still = getenv("TTPF_NO_SWAY") != nullptr;      // testing aid
+                if (flowVs_ && noise_[1] && !still) {
+                    ctx->VSSetShader((ID3D11VertexShader*)flowVs_, nullptr, 0);
+                    ctx->VSSetShaderResources(25, 1, (ID3D11ShaderResourceView**)&noise_[1]);
+                    ctx->VSSetSamplers(0, 1, (ID3D11SamplerState**)&sampler_);
+                }
+                const float bf[4] = {};
+                ctx->OMSetBlendState((ID3D11BlendState*)blendAlpha_, bf, 0xffffffff);
+            }
+            ID3D11Buffer* bufs[2] = {(ID3D11Buffer*)m.vb, (ID3D11Buffer*)instVb_};
+            UINT strides[2] = {kStride, sizeof(Inst)}, offs[2] = {0, 0};
+            ctx->IASetVertexBuffers(0, 2, bufs, strides, offs);
+            ctx->IASetIndexBuffer((ID3D11Buffer*)m.ib, DXGI_FORMAT_R32_UINT, 0);
+            one = s.one;
+            if (s.flow) {
+                ID3D11ShaderResourceView* t[2] = {s.diffuse ? atlas::Get(s.diffuse) : nullptr, s.overlay ? atlas::Get(s.overlay) : nullptr};
+                ID3D11ShaderResourceView* nm[2] = {s.normals[0] ? atlas::Get(s.normals[0]) : nullptr, s.normals[1] ? atlas::Get(s.normals[1]) : nullptr};
+                if (!nm[1]) nm[1] = nm[0];
+                ctx->PSSetShaderResources(0, 2, t); ctx->PSSetShaderResources(4, 2, nm);
+                ctx->PSSetConstantBuffers(1, 1, (ID3D11Buffer**)&s.terrainCb); ctx->VSSetConstantBuffers(1, 1, (ID3D11Buffer**)&s.terrainCb);
+                setCB(1, 0, (float)s.flow, 1, 0, nm[0] && normalMaps ? 1.0f : 0.0f);
+            } else {
+                static const bool bare = getenv("TTPF_NO_PLANTS") != nullptr;      // testing aid
+                ID3D11ShaderResourceView* c = s.maskTex && !bare ? atlas::Get(s.diffuse) : nullptr, *k = c ? atlas::Get(s.maskTex) : nullptr;
+                if (k) { ctx->PSSetShaderResources(0, 1, &c); ctx->PSSetShaderResources(2, 1, &k); }
+                setCB(1, 0, 0, k ? 7.0f : 1.0f);
+            }
+            ctx->DrawIndexedInstanced(s.count, (UINT)(d.e - d.k), s.first, 0, (UINT)d.k);
+            draws++;
+        }
+        if (flowing) ctx->VSSetShader((ID3D11VertexShader*)vs_, nullptr, 0);
+        if (flowing) { const float bf[4] = {}; ctx->OMSetBlendState(nullptr, bf, 0xffffffff); }
+        one = kPlain.one;
+        ID3D11ShaderResourceView* off[6] = {};
+        ctx->PSSetShaderResources(16, 6, off);
+        ctx->OMSetRenderTargets(nRt, rtvs, (ID3D11DepthStencilView*)dsv_);
+        ctx->PSSetShader((ID3D11PixelShader*)ps_, nullptr, 0);
+    }
+    PERF("water");
+    if (!cables.empty() && cableVs_ && cablePs_) {
+        ctx->IASetInputLayout((ID3D11InputLayout*)layout_);
+        ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        ctx->VSSetShader((ID3D11VertexShader*)cableVs_, nullptr, 0);
+        ctx->PSSetShader((ID3D11PixelShader*)cablePs_, nullptr, 0);
+        ctx->OMSetDepthStencilState((ID3D11DepthStencilState*)dsLine_, 0);
+        ctx->RSSetState((ID3D11RasterizerState*)rsSolid_);
+        const float bf[4] = {};
+        ctx->OMSetBlendState((ID3D11BlendState*)blendAlpha_, bf, 0xffffffff);
+        for (auto& d : cables) {
+            WorldModel& m = models_[d.model]; auto& s = m.subs[d.sub]; askAs(m);
+            ID3D11Buffer* bufs[2] = {(ID3D11Buffer*)m.vb, (ID3D11Buffer*)instVb_};
+            UINT strides[2] = {kStride, sizeof(Inst)}, offs[2] = {0, 0};
+            ctx->IASetVertexBuffers(0, 2, bufs, strides, offs);
+            ctx->IASetIndexBuffer((ID3D11Buffer*)m.ib, DXGI_FORMAT_R32_UINT, 0);
+            ID3D11ShaderResourceView* t = textured && s.diffuse ? atlas::Get(s.diffuse) : nullptr;
+            ctx->PSSetShaderResources(0, 1, &t);
+            // one: colour, radius | second colour, wind | least opacity, tiling, light | pixel size at 1 m
+            const float k[16] = {s.one[0], s.one[1], s.one[2], s.one[3], s.one[4], s.one[7], s.one[5], s.one[6],
+                                 s.one[8], s.one[10], s.one[9], 0, 2 * tanf(kFov / 2) / H, 0, 0, 0};
+            one = k;
+            setCB(t ? 1.0f : 0.0f, 0, 2);          // 2: the shader's clock
+            ctx->DrawIndexedInstanced(s.count, (UINT)(d.e - d.k), s.first, 0, (UINT)d.k);
+            draws++;
+        }
+        one = kPlain.one;
+        ctx->OMSetBlendState(nullptr, bf, 0xffffffff);
+        ctx->VSSetShader((ID3D11VertexShader*)vs_, nullptr, 0);
+        ctx->PSSetShader((ID3D11PixelShader*)ps_, nullptr, 0);
+    }
+    if (orbit && floorGrid) {                 // under the model: 1, 10, 100 m or 10 cm squares by its size
+        float ext = std::max({max_[0] - min_[0], max_[1] - min_[1], 0.2f}), step = powf(10.0f, floorf(log10f(ext))), z = min_[2];
+        float x0 = (floorf(min_[0] / step) - 1) * step, y0 = (floorf(min_[1] / step) - 1) * step;
+        float x1 = (ceilf(max_[0] / step) + 1) * step, y1 = (ceilf(max_[1] / step) + 1) * step;
+        for (float x = x0; x <= x1 + step / 2; x += step) { lines.push_back({{x, y0, z}, 0xFF6A6460u}); lines.push_back({{x, y1, z}, 0xFF6A6460u}); }
+        for (float y = y0; y <= y1 + step / 2; y += step) { lines.push_back({{x0, y, z}, 0xFF6A6460u}); lines.push_back({{x1, y, z}, 0xFF6A6460u}); }
+    }
+    // area outline + boxes
+    if (!orbit) {
+        float z = std::max(0.0f, min_[2]);
+        float c[4][3] = {{min_[0], min_[1], z}, {max_[0], min_[1], z}, {max_[0], max_[1], z}, {min_[0], max_[1], z}};
+        for (int i = 0; i < 4; i++) { LineVert a{{c[i][0], c[i][1], c[i][2]}, 0xFF30A0FFu}, b{{c[(i + 1) % 4][0], c[(i + 1) % 4][1], c[(i + 1) % 4][2]}, 0xFF30A0FFu}; lines.push_back(a); lines.push_back(b); }
+    }
+    if (!lines.empty()) {
+        if ((int)lines.size() > kLineCap) lines.resize(kLineCap);
+        D3D11_MAPPED_SUBRESOURCE mp;
+        if (SUCCEEDED(ctx->Map((ID3D11Buffer*)lineVb_, 0, D3D11_MAP_WRITE_DISCARD, 0, &mp))) {
+            memcpy(mp.pData, lines.data(), lines.size() * sizeof(LineVert));
+            ctx->Unmap((ID3D11Buffer*)lineVb_, 0);
+            setCB(0, 0);
+            ctx->RSSetState((ID3D11RasterizerState*)rsSolid_);
+            ctx->OMSetDepthStencilState((ID3D11DepthStencilState*)dsLine_, 0);
+            ctx->IASetInputLayout((ID3D11InputLayout*)lineLayout_);
+            ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_LINELIST);
+            ctx->VSSetShader((ID3D11VertexShader*)lineVs_, nullptr, 0);
+            ctx->PSSetShader((ID3D11PixelShader*)linePs_, nullptr, 0);
+            UINT stride = sizeof(LineVert), off = 0;
+            ctx->IASetVertexBuffers(0, 1, (ID3D11Buffer**)&lineVb_, &stride, &off);
+            ctx->Draw((UINT)lines.size(), 0);
+        }
+    }
+    if (samples_ > 1) ctx->ResolveSubresource((ID3D11Texture2D*)resolveTex_, 0, (ID3D11Texture2D*)msaaTex_, 0, DXGI_FORMAT_R8G8B8A8_UNORM);
+    else ctx->CopyResource((ID3D11Texture2D*)resolveTex_, (ID3D11Texture2D*)msaaTex_);
+    if (meter) { ctx->RSSetState((ID3D11RasterizerState*)rsSolid_); lamps.Meter(dev_, ctx, skyVs_, meterPs_, srv_, exposureNow); }
+    ctx->OMSetRenderTargets(1, &oldRtv, oldDsv);
+    // ray traced sun shadows: every entity chosen by the LOD rule near enough casts (also those off screen)
+    if (rtActive) { PERF("plants"); PrepareRt(); Perf::Get().Mark("rt-prepare", false); }
+    else if (!rtPending_.empty()) {               // shadows off: let go of the positions kept for them
+        for (int mi : rtPending_) {
+            WorldModel& m = models_[mi];
+            m.rtPending = false; m.rtPos.clear(); m.rtPos.shrink_to_fit(); m.rtIdx.clear(); m.rtIdx.shrink_to_fit();
+        }
+        rtPending_.clear();
+    }
+    if (rtActive) {
+        ctx->ResolveSubresource((ID3D11Texture2D*)directRes_, 0, (ID3D11Texture2D*)directMsaa_, 0, DXGI_FORMAT_R16G16B16A16_FLOAT);
+        {   // the depth each ray starts from
+            ID3D11RenderTargetView* z = (ID3D11RenderTargetView*)rtDepthRtv_; ctx->OMSetRenderTargets(1, &z, nullptr);
+            ctx->RSSetViewports(1, &v); ctx->RSSetState((ID3D11RasterizerState*)rsSolid_); ctx->OMSetBlendState(nullptr, blend, 0xffffffff);
+            ctx->IASetInputLayout(nullptr); ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            ctx->VSSetShader((ID3D11VertexShader*)skyVs_, nullptr, 0); ctx->PSSetShader((ID3D11PixelShader*)rtDepthPs_, nullptr, 0);
+            ctx->PSSetShaderResources(16, 1, (ID3D11ShaderResourceView**)&rtDepthSrv_);
+            ctx->Draw(3, 0);
+            ID3D11ShaderResourceView* off = nullptr; ctx->PSSetShaderResources(16, 1, &off);
+            ctx->OMSetRenderTargets(1, &oldRtv, oldDsv);
+        }
+        std::vector<rt::Instance> ri;
+        ri.reserve(casters.size());
+        for (int i : casters) {                       // small and far ones were left out: their shadow is a pixel or two
+            const WorldEntity& e = ents_[i];
+            WorldModel& m = models_[e.model];
+            if (!m.rt) continue;
+            rt::Instance x; memcpy(x.m, e.m, 48); x.model = m.rt;
+            ri.push_back(x);
+        }
+        static const char* who = getenv("TTPF_RT_WHO");      // testing aid: a file that gets the numbers' models
+        if (who && frame_ % 50 == 0) {
+            std::ofstream f(who); size_t n = 0;
+            for (int i : casters) { WorldModel& m = models_[ents_[i].model]; if (m.rt) f << n++ << ' ' << m.path << " lod " << (int)ents_[i].lodLevel << " z " << ents_[i].m[11] << '\n'; }
+        }
+        M4 ivp = Inverse(vp);
+        QueryPerformanceCounter(&q1);
+        rt::Trace(ri, &ivp.m[0][0], sun, cam, rtDistance, W, H);
+        QueryPerformanceCounter(&q2);
+        rtMs = rtMs * 0.9f + 0.1f * (float)((q2.QuadPart - q1.QuadPart) * 1000.0 / qf.QuadPart);
+        rtInstances = rt::LastInstances();
+    } else rtInstances = 0;
+    if (nvp) ctx->RSSetViewports(1, &oldVp);
+    if (oldRtv) oldRtv->Release(); if (oldDsv) oldDsv->Release();
+    ImGui::GetWindowDrawList()->AddImage(ImTextureRef((ImTextureID)(intptr_t)srv_), p0, ImVec2(p0.x + W, p0.y + H));
+    QueryPerformanceCounter(&q2);
+    PERF("rest");
+    lastMs = (float)((q2.QuadPart - q0.QuadPart) * 1000.0 / qf.QuadPart);
+    cpuMs = cpuMs * 0.9f + 0.1f * (float)((q2.QuadPart - q0.QuadPart) * 1000.0 / qf.QuadPart);
+}

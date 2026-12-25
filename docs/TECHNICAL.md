@@ -1,0 +1,597 @@
+# Technical notes
+
+What is known about the files and how LeonidaWalker draws them. Hexadecimal names are hashes whose text is not known.
+Start with the [README](../README.md) for what the program is and how to run it.
+
+## TTPF texture packs
+
+- **List:** search and sort by number, size, format code or BC type; the arrow keys step through textures.
+- **Preview:** mip level and decoder (BC1/BC3/BC4/BC5/BC7), single channels (Shift+click shows one in grey), zoom (wheel), pan (drag),
+  rotate, flip, the value of the pixel under the cursor, save as PNG.
+- **Swizzle:** automatic, linear or a bit pattern of your own. "Find pattern" searches the block layout by looking at the picture; what it
+  finds is kept in `ttpf_patterns.txt`.
+- **Grid:** small previews, decoded in the background. **Hex:** the ETPF record, an unpacked chunk or the packed bytes.
+  **File structure:** header, directory, ETPF and statistics of the format codes.
+
+### File format
+
+Part of this was found while working on the files. The mip / tail layout, the codec ids and the meaning of the ETPF fields were learned from
+[bcpack-rs](https://github.com/Ahmet-Dedeler/bcpack-rs) (MIT / Apache-2.0, Ahmet Dedeler) and written again in C++; bcpack-rs adapted that
+layout from paryzius' ttpf-viewer.
+
+| Where | What |
+|---|---|
+| `0x00` | `"RDS5"`, number of directory records, `+0x08/+0x0C`: virtual size, `+0x10`: place of the ETPF / 256 |
+| `0x18` | Directory of 64-bit records. Bits 0-25: offset / 256. Codec = (bits 24-29) & 0x3C: 0x00 raw, 0x20 zlib, 0x04-0x1C BCPack. Bits 30-51: virtual address (4 KB). Bits 52-63: zero padding at the end. A record reaches to the next one; the last is an end mark |
+| ETPF | 16-byte texture records, then one 64-bit hash per texture, ascending. The ETPF size field is too small for this list in some atlases (terrain, graphics), so it is always read by the number of records |
+| Data | A range of virtual addresses per texture, split into chunks |
+
+ETPF record:
+- **A:** width-1 (14 bits), height-1 (14), number of mips in the tail (4)
+- **B:** number of mips outside the tail (3), DXGI format (7), array size-1 (11), kind of size (2), tile mode (4). The "format code" is DXGI << 3 |
+  mips outside the tail: 0x243 = 72 (BC1_UNORM_SRGB) and 3.
+- **P:** virtual page (21 bits). **Q:** unknown.
+
+Mip layout (Gfx10): one tail tile shared by the small mips comes first, then the others from small to large, each rounded up to whole tiles. A mip in the
+tail stands at a corner given by Morton order. Patterns (tiles in rows): tile modes 1-3 (4 KB) `xyyxxyxyx` for 8-byte blocks, `yyxxyxyx` for 16-byte
+blocks; tile mode 0 (64 KB) `xyxxyyxyxyxyx` and `xyxyyxyxyxyx`. This gives the exact virtual size of all 10,909 compressed textures of the sample file.
+
+### Known gaps
+
+BC6H (HDR) textures are shown as a tone-mapped 8-bit preview.
+
+### Test options
+
+`--check-chunks file.ttpf result.txt` (tries to unpack every chunk), `--select N`, `--mip N`, `--tab grid|hex|struct`, `--size 1500x900`, `--find`,
+`--capture picture.png` (draws some frames, saves the picture and quits).
+
+## RPF9 archives (OpenVI)
+
+Switch to **RPF9 archives (OpenVI)** in the top-right corner (or start with `--rpf9`). The archive work is done by
+[OpenVI](https://github.com/PhialsBasement/OpenVI): `scripts/openvi_bridge.py` runs as a child process and talks to
+the program over stdin/stdout. Requirements: Python and an OpenVI checkout, set up as its README says.
+Paths are set in **RPF9 > Settings** and stored in `rpf9_settings.ini` next to the exe.
+
+- **Tree:** every archive, folder and nested archive, loaded as rows are expanded (arrow keys work).
+- **Search:** searches the names of every cached table; the first search builds the index (~10-30 s). To cache all
+  nested tables, run OpenVI's `rpf9_nested.py` once per archive.
+- **Tabs:** Info, Hex (first 256 KB), Decoded (PSO / parsed resources / resource readers as a tree), Textures
+  (texture dictionaries, v5), 3D, Text.
+- **3D:** models (v2/v3/v4) per LOD with the fragment's collision, bounds (v6), navmeshes (v79), stream vertices
+  (v18). Orbit/pan/zoom, part colors, normals, UV checker, wireframe, bounding boxes, per-part visibility,
+  OBJ export.
+- **Textured shading:** each geometry's shader is read for its `diffusetex` parameter (joaat `c8e8c282`).
+  Its 64-bit texture hash is looked up in the ETPF hash lists of `<game>/data/ttdb/*.ttpf` (indexed in the
+  background, ~350k textures), decoded up to 1024 px and drawn with GPU mips. Parts whose texture is not in
+  the atlases (vehicle paint, character textures from v5 dictionaries) are drawn gray; the part tooltip shows
+  the hash and the atlas file. "Alpha test" drops pixels with alpha < 0.3.
+- **Export:** raw extract, OBJ, PNG.
+
+## World (map streaming)
+
+Pick **World** in the top-right corner (or run `LeonidaWorld.cmd` / `LeonidaWalker.exe --world`). It streams the
+city centre by default: the four terrain tiles around (0, 0) plus every city district map over them
+(downtown, port, airport, beaches, islands). **Tiles...** opens a map of all terrain tiles to choose another area.
+
+- `pres.v73` map data (GTA V's ymap): entities with position, rotation, scale, lodDist, childLodDist, numChildren,
+  lodLevel and parentIndex (`0xd89231bd`, into the first map named by `0x75d16adf`); instanced rocks/plants with
+  3x4 matrices. `pres.v74` (ytyp): archetype boxes and lodDist. A model is the member whose joaat(name) is the
+  entity's archetype name, or a drawable of that name in a v4 dictionary (city LODs live in `*_merged` folders).
+- City maps list up to ten parent maps and their parentIndex often fits none of them, so only certain links are
+  kept (the index entity has children and lies within its childLodDist); the rest are drawn by their own distance
+  band (lodDist / childLodDist). A parent whose lodDist is shorter than its childLodDist (SLOD4 roots) gets twice
+  its childLodDist.
+- The index is built once by the bridge and cached in `~/.cache/openvi/world/` (one tile: ~1.5 minutes; the four
+  central tiles: ~3.5 minutes and ~5 GB of memory while building; the viewer itself then needs ~1 GB).
+  The bridge answers with the cache file's path and the viewer maps it, so the index is never copied in memory.
+- **Load all tiles** (in the tile picker, or `--world-tile all`): every terrain tile and every environment district,
+  162,893 maps -> 1.68 M entities, 24.8 M instances, 242 k models, a 2.1 GB `all.bin`. It is built by a streaming
+  pass (each map packed into its records as it arrives, instances written straight to the file, parents linked
+  afterwards over the packed arrays): ~7 minutes once, with ~6 GB peak (6 index workers of ~800 MB each).
+- Map reading skips the generic decoder's per-field dicts for the two big record arrays: instance matrices
+  (`0x7ee6cc43` at offset 0 of a 64-byte record) come back as one float array, and grass batch records
+  (`ed86f522`, 16 bytes: u16[3] position, normal, colour, scale, AO - GTA V's grassInstanceList; not drawn yet)
+  as raw bytes, now drawn (see Grass below). That made the whole-map build 4x faster. The raw tree is used, not `decoded_object`'s
+  JSON-safe copy, which cut every list at 2000 items (maps lost entities and instances: +10 k entities).
+- Some models are stored under a hashed member name (`#e0ecec8c5f77ca2f` is the whole `sn_42_structure_apt2b`
+  building), so the archetype name finds nothing. The ~580 such members under `/map/` are matched by box: an
+  unresolved archetype takes the member whose finest-LOD vertex box equals its bbMin / bbMax within 5 cm
+  (`~/.cache/openvi/world/hashed_boxes.json`).
+  The viewer then holds ~6 GB: entities are kept at 92 bytes (matrix, bounds sphere, distances, links); rotation,
+  scale and box of placed entities sit in a side array (for "Invert rotations"), instances keep none.
+- LOD tree as in the game: roots within lodDist are drawn; a parent hands over to its children within its
+  childLodDist once all their models are loaded (no holes while streaming). "LOD distance" scales every distance,
+  "Finest" stops at a coarser level. Roots are bucketed on 2D grids per lodDist band, so only nearby cells are
+  visited each frame.
+- Models are requested nearest first, drawn instanced, textured from the ttdb atlases (terrain included), and
+  evicted over a GPU budget. Water: see "Water, relief, foliage, detail".
+- Controls: drag to look, WASD/arrows, E/Space and Q up/down, Shift/Ctrl speed, wheel speed, H home.
+- Materials without a diffuse texture: terrain / road blend shaders draw their four colour layers (params
+  `0xCE7B968E`, `0xD883AA9E`, `0x32B9DF09`, `0x3D10F3B7`) mixed by `colour1.g`, `colour1.b`, `colour2.a`; building / prop shaders mix
+  clean paint (`0x346394EA`) into weathered paint (`0x7D4F12E2`) by their weathering mask (`0x38EBCDB3`).
+  Parameter names are not known; the roles come from looking at the textures.
+- Textures are classified when decoded: opaque, cut-out (alpha test), soft (decals: blended in a second pass with
+  depth bias, "Decals"), and tiny solid-black placeholders (imposters, LOD signs), which are not drawn.
+- Normal maps ("Normal maps"): `0x1E77BF4C` on standard shaders, `0x84C69350` on paint shaders, and one per
+  terrain layer (`0xDE84C011`, `0x7E1F7F44`, `0x4C759BF1`, `0x27DBD2BE`, mixed with the colour weights), with
+  the mesh tangents (SNORM8 in the vertex).
+- GPU memory: models 1.5 GB (plus 0.75 GB for ray tracing structures); textures keep up to 4 GB, and above 4.75 GB
+  textures unused for two frames are dropped and new ones are uploaded at half resolution, so the viewer stays under
+  about 7.5 GB.
+- Paint shaders also have a fourth layer (`0x7485DAFB`: grime, or the concrete / wood under the paint), mixed in by
+  the vertex colour `colour1.r`; without it walls stay the white of the clean paint. `0x1E2C9340E14A7D07` is the
+  game's "no texture" (in no atlas, used in unused slots of every kind of shader) and is treated as an empty slot;
+  `0x2C8D7182` is the drawable's own colour palette: an RGBA8 strip (13, 37, 256 ... texels wide) embedded in the model (not in any
+  atlas; the shader group's texture list at + 0x30 has a record with hash 0 whose header links to it). Paint shaders
+  multiply the paint by palette entry `colour0.b` (0..126; 127 and up = white), which is what makes walls cream,
+  green etc. instead of white close up.
+- Paint layers tile on `texcoord1` (a steady ~3 m repeat on every face); `texcoord0` collapses to a line on some
+  large faces and stretched the textures into streaks. The bridge keeps `texcoord0` only for parts where `texcoord1`
+  collapses on more of the surface.
+- Plain diffuse shaders take the palette colour too (their textures are grey). The palette's real colours end with
+  white; an index into the magenta (ffbbff) filler after them means untinted.
+- Instance matrices (`0x7ee6cc43`) store their 3x3 transposed, like the inverted entity rotations; batch LODs
+  (`*_batchlod`, `*_batch_slod` instances) carry only an outer lodDist, so the viewer gives them a near limit: a
+  batchlod starts where its prop's lodDist ends, a batch_slod where the batchlods it covers end. Without both, fence
+  batch LODs stood across the fences they replace. Batch LODs with no such match (generic `prop_box_regiontint_batch_slod`-style
+  stand-ins, ~250k instances) start at 0.3 of their own lodDist, the median ratio of the matched ones. A batch LOD
+  model not drawn for 300 frames is unloaded straight away, without waiting for the model budget to fill.
+- Uncompressed textures (A8, R8, R16F, RGBA8/BGRA8, RGBA16 and RGBA16F) are decoded. They use the same tile
+  layout as the BC formats, with one texel per element: the 4 KB patterns are AMD's standard ones (8 bpp
+  `xxxxyyyyyxyx`, 16 bpp `xxxyyyxyxyx`, 32 bpp `xxyyyxyxyx`; 64/128 bpp share BC1/BC7's), and the 64 KB ones were
+  found the same way (`xxxyyyxyyxyxyxyx`, `xxxyyyxyxyxyxyx`, `xxyyxyyxyxyxyx`). The mip tail's 256-byte micro
+  blocks take their shape from the first bits of the pattern. A8 masks (fence screens) carry no colour and are
+  drawn metal grey. Sign shaders keep their only texture in `0xC19F6B45`.
+- colour0.a of decals is their opacity; other plain-diffuse parts use it for dirt. See "One-texture materials and decals".
+- Transition strips between two surfaces (grass verges, kerb edges: shader `0x4F0B809B`) fade out by colour0.a
+  towards the surface they blend into; drawn opaque they showed as streaky bands. They are drawn blended, with
+  colour0.a in the grime slot (they have no grime).
+  Their colour layers are trim sheets (horizontal bands) laid along the strip by texcoord0 (U along the edge, V a
+  narrow band); texcoord1 there is a flat world projection (1 per metre) that turned the bands into combs.
+- Layered parts other than terrain use texcoord1 unless it is stretched into streaks (more than 6:1 in one direction) over much of the
+  part while texcoord0 tiles cleanly at a similar scale (kerb paint, trim sheets).
+- Testing aids: an 8th `--world-cam` value of 0 turns decals off; `TTPF_SKIP_SHADER=<hex>[,<hex>]` leaves out the
+  parts of those shaders.
+- Overlay layer (texture parameter `0df47048`, prop shaders such as `512937b5`): a second colour layer on texcoord1
+  over the diffuse, mixed in by its own alpha times colour0.a. On most props it holds grime / rust patches; on
+  billboards (e.g. `dn_27b_bbd_01a`) the diffuse is the blank board and this layer is the advert (alpha 1).
+- Layered decals (shader `0b3ca885`, painted road arrows on freeway decks) are paint materials whose layers carry
+  the marking's alpha; they are drawn in the blended pass with alpha = the layers' alpha mixed by the weathering
+  mask. Drawn opaque they showed as dark grey boards under each arrow.
+- The grime layer is mixed by colour1.r times the grime texture's alpha: materials without grime point it at a 4x4
+  stand-in (`2acfdd44be10c24c`) that is white with alpha 0, which painted soil and mulch white.
+- The palette colour multiplies every texture, coloured or not (the shaders have no "grey textures only" test).
+- A texture with a single mip level has no mip tail: its data starts at offset 0. Reading it from a tail slot
+  turned thousands of 4x4 helper textures (flat normal maps, white masks) black, which darkened every part that
+  used them (black windows).
+- `x_imposter` instances (645 plant models, 382k instances) are cards standing in for plant x far away ("Imposters"),
+  placed where x's instances are, with only an outer lodDist (275 against x's 80). Their near limit is their lodDist
+  scaled by x's / their own, so they no longer stand as grey boards at the foot of every tree and bush.
+- A loaded model is drawn only once its colour textures are on the GPU (or failed / not in the index), so nothing
+  pops in grey; after 5 s it is drawn anyway. A parent LOD keeps drawing until its children are both loaded and
+  textured.
+- LOD cross-fade: an entity chosen to draw fades in over 0.5 s and one no longer chosen fades out over 0.5 s,
+  through a 4x4 ordered dither (the incoming and outgoing models take complementary pixels, so a parent and its
+  children never leave a hole between them). Entities out of view keep fading, so turning the camera shows no
+  fades. Testing aid: `TTPF_FADE_SECONDS=<s>` slows it down (`screenshots/world_lod_dither.png`, 60 s).
+- When a parent hands over to its children, only the children inside the view frustum are loaded and waited for;
+  the rest load when the camera turns to them (the parent covers them meanwhile).
+- Occlusion data: the districts' `*_occl` / `*_occl_metadata` folders hold power-line cable drawables and map
+  headers (pres.v73, extents only), not occluder geometry; no baked visibility data was found to use.
+- The window opens maximized; with `--size` it opens centred, or maximized if the screen cannot hold that size.
+- Not drawn yet: masks of the blend shaders (cracks, AO).
+- Testing aid: hashes listed in `%TEMP%\ttpf_dump_hashes.txt` are decoded at start and written to `%TEMP%` as PNG.
+
+### Direct3D 12 and ray traced shadows
+
+- The program draws with Direct3D 11 on the fast GPU of a laptop (the export `NvOptimusEnablement` and
+  `EnumAdapterByGpuPreference`). Ray traced shadows have a Direct3D 12 device of their own on the same card: colour, first-sample
+  depth and direct sunlight are shared textures, a shared fence keeps the order. `--dx11` leaves that device out.
+- "RT shadows" (DXR 1.1): each loaded model gets a bottom-level structure built from its positions (cut-out, decal and
+  placeholder parts left out, decided from their decoded textures); the entities chosen by the LOD rule within 1.5 km
+  (off screen too, small far ones left out) form the top level, rebuilt only when that set changes. A compute shader
+  (`src/rt_shadow.hlsl`, compiled by `dxc` from the Windows SDK at build time) traces one ray per pixel towards the sun
+  from the depth buffer and removes the direct sunlight the raster pass wrote to a second target.
+- The depth a ray starts from is the first sample's, so its place in the pixel is used (`GetSamplePosition`): taken for the pixel's middle,
+  flat ground far away lay 0.1 m under itself and turned black. Blended strips and decals cast no shadow.
+  Testing aid: `TTPF_RT_WHO=<file>` paints what blocks the sun: number (red + 256 green) of the line in the file, blue = metres x 10.
+- The game's own ray tracing structures (`core_bvh4/<archive>/<model>`, one per drawable) are not used: they are in the
+  console's compressed form, which `XboxBvhBuilder.dll` expands on the console only. Building from the meshes gives
+  the same triangles.
+- Costs on an RTX 4070 Laptop GPU in a dense street: structures 230-280 MB, rays under 1 ms, the top level 0.2-0.3 ms;
+  (figures from when all drawing went through D3D11On12, which cost 11 ms a frame; see "Speed" for today's).
+- "Load threads": world models are decoded by this many Python processes (the bridge plus extra ones; about 170 MB
+  each). 8 threads loaded a street view in 21 s against 55 s with one. Saved as `load_threads` in `rpf9_settings.ini`;
+  `--load-threads N` sets it for one run. `--world-cam x,y,z,yaw,pitch,boxes,rt` takes 0 as 7th value to start
+  without ray traced shadows.
+
+Test options: `--world-tile "PATH[;PATH...]"`, `--world-cam x,y,z,yawDeg,pitchDeg[,1 = boxes for missing models]`
+(with `--capture`). Environment variable `TTPF_OPEN_TILES=1` opens the tile picker at start.
+
+Test options: `--rpf9-open PATH`, `--rpf9-tab info|hex|decoded|textures|3d`, `--rpf9-lod N` (with `--capture`).
+Bridge errors go to `openvi_bridge.log` next to the exe.
+
+### Sky, sun, haze and time of day
+
+`scripts/openvi_timecycle.py` reads the game's timecycle, `src/sky.cpp` turns it into light, the shaders in `src/world_view.cpp` use it (cbuffer A,
+texture t28). The toolbar has a time slider and the weathers.
+
+- **Data:** `common/data/timecycle/w_*.xml` (region GLOBAL, 13 hours a day), hours and easing from `levels/americas/time.xml`.
+- **Sky:** the game's model is Hillaire 2020 (`CS_Transmittance`, `CS_MultipleScattering`, `CS_SkyView`), computed on the CPU (about 20 ms) when the
+  hour, weather or room changes. Light from the sky and ground is taken from that picture; sunlight is its colour after the air.
+- **Haze:** `local_atmosphere_fog_*` with height, plus the blue of the air; scattered forward as the game does (`haze_phase_anisotropy`).
+- **Picture:** the game's tone curve (Hable, `visualsettings.dat`). `Tone` / `UnTone` in the shader.
+- **Rooms:** `interior_rooms.npz` (built once, 40 s) has 5,802 rooms with their timecycle modifiers. The one the camera is in is shown under LIGHT; its sky,
+  sun, haze and water settings are used. Rooms' `light_interior_tint_*`, `light_intensity_mult` and `postfx_exposure_min` are used (see Lamps).
+- **Stand-ins:** the date (21 June) and the full moon opposite the sun; the overall brightness (the game's curve gives the change between day and night, the
+  unit of its luminance is unknown); how `multiscattering_angle_offset` is applied; how the haze thins with height; stars (the game has textures); leaves lit from behind.
+- **Not done:** clouds (ray marched, `CS_Gather`), rain, the weathers' colour gradient (`postfx_grad_*`), modifiers of map areas. Missions' and cutscenes' are left out on purpose.
+- The Model tab keeps the plain studio light (rooms too while their lamps are not loaded or switched off). Testing: `TTPF_HOUR`, `TTPF_WEATHER`; `--shots` takes hour and weather number as 10th and 11th value;
+  `tools/shots/shots.sh` renders the eight test cameras.
+
+### Lamps
+`scripts/openvi_lights.py` finds every lamp once (about 6 minutes, 10 to 12 processes; kept in `~/.cache/openvi/world/lights.npz`): 363,981 lights, 101,526
+of them in rooms, and 172,233 bulbs. Without that file the map opens first and the lamps come when the search is done; their bulbs at the next start.
+
+- **Where they are**: an archetype (pres.v74) lists its lights in extension `0x27922c43` and named variants in `0x7af058f7`; a placed entity picks a
+  variant (`0x11867b6f`) or brings its own lights. A light (`0xf54b227b`): position, direction, colour, candela, falloff, cone, tube length, hours,
+  and up to 8 planes that keep its light in its room. Field names are in the script.
+- **Bulbs**: a light names its bulb model (`le_streetlight_led_corn_01` ...) with offset, turn and scale; z runs along the light's direction, x along its tangent.
+  Glass is blended after the tone curve here (before it in the game), so a pass puts 15 % (a stand-in) of the bulb's light back through it (`psg`).
+- **Lighting** (`src/lamps.cpp`, `LampLight` in `world_view.cpp`): the formula of `CS_lightAtlas_Sprite`: (1 - (d/r)^4)^2 / d^2, the spot's edge t (t - t^2 + t^4 (3 - 2 t^2)),
+  tubes as the nearest point of their line. Up to 2,048 lamps a frame, sorted into 32 x 18 x 24 cells of the view.
+- **Shining surfaces** (`standard_emissive*`, `signs_emissive`; a shader's hash is joaat of its name): (map x colour)^power x cd/m2, a second strength by day.
+- **Exposure**: `PS_CalculateExposure`: 2^(-3.1 - 1.15 ln L), L = cd/m2 of the picture without its darkest 30 % and brightest 20 %. Used after sunset and in
+  rooms; by day outside the sun still sets it (sky.cpp), so that look is unchanged.
+
+Cost (4070 Laptop, 22:00): 22 -> 17 fps over a street, 24 -> 20 in a room; no difference in a fast flight.
+
+Stand-ins and gaps: no glow (bloom) around lamps; sign strengths are held to 2,000 cd/m2; light off a room's walls (the game has probes) and daylight in rooms are rough shares; lamps cast no shadows; their thrown pictures, animated and
+flickering lamps, lightmapped far windows (`standard_emissive_lightmap*`) and the game's distant-light sprites are not drawn; big street lamps light the ground up to
+600 m instead; water, wires and far plant pictures take no lamp light; `EXP_*` exposure curves only count in the game's key-value mode, which its settings leave off.
+Testing: `TTPF_HOUR=22`, `TTPF_LAMPS=0`.
+
+### Grass
+
+Instance-placement maps carry grass batches (`0x9920dc29` -> `0xf3773dd`, GTA V's CGrassInstanceListDef): an
+archetype (short grass, weeds, litter, small rocks), a box, a scale range, fade start / end distances, an
+orient-to-ground flag and 16-byte records (u16[3] position in the box, normal x / y, colour rgb, scale). The index
+build writes them to `<index>.grass` (whole map: ~200 k batches, ~220 M records, 3.5 GB); the viewer maps the file
+and decodes a batch into matrices only when it comes within its fade end, tilted to the record's normal, turned
+at random about it, tinted by its colour, and dithered out between fade start and end. Toggle: **Grass**. Grass
+models are alpha-tested (never in the blended decal pass). Near a park it adds ~200 k instances (~15 ms CPU).
+
+### Imposters
+Distant plants (`x_imposter`) are one card each that always faces the camera. The model files only hold blank cards.
+- Table `data/data/metadata/impostertiledtextureinfo`: u16 count at 0x38 (801), 64-byte records from 0x40 (`<QQ4fQ3Q`): hash of
+  the plant's name (MurmurHash3 h1, without `_imposter`), 0, centre, radius, up axis (0/1/2), three textures of
+  `props/octa_imposters.ttpf`. 796 of the map's 797 imposters are in it.
+- Textures: 8 x 8 pictures of the plant from directions over the upper half sphere (hemi-octahedron). First: r depth, g coverage,
+  b brightness; second: normal in the plant's axes; third (half size): two colour differences, roughness, leafiness. Colour is
+  linear light. A texture narrower than high means a narrower card.
+- Which picture (`VS_Octa`): the direction to the camera in the plant's axes, folded onto the 8 x 8 square, falls between three
+  pictures; all three are mixed, the nearest one strongest (stronger still towards the rim and from 300 to 2000 m:
+  `imposter.trees.weightScale*` in `visualsettings.dat`). So nothing flips over as the camera moves. There are no pictures
+  from below: the direction is held at a slope of at most 1 : 7 up.
+- `PS_Octa`: a blurred first look gives the plant's depth at the pixel; the three pictures are then read shifted by it, so branches
+  line up, and that depth is written. Each picture is turned into RGB (and cut to 0..1) before they are mixed: the weights may add
+  up to more than 1. Coverage is dithered.
+- The files' own small versions of these textures are used (`atlas::KeepMips`): they are padded with colour around the plant.
+- Left out: the plant's tint, the gain of the coverage and an offset of the depth (set while the game runs, not found), wind.
+  Our light on them is the foliage light of the other plants, without the roughness and leafiness.
+  Ray tracing does not see them (no shadows). `ip_slod_imposter` cards are made at run time by the game: still not drawn.
+- Testing aids: `TTPF_LOD=<x>` sets the detail distance (2.6 shows the real plants where the imposters stand),
+  `TTPF_OWN_MIPS=0`, `TTPF_MIP=<n>` for `--export-png`.
+
+### Parent links
+
+An entity's parentIndex (`0xd89231bd`) indexes the entities of `parents[0x84799847]`, the map's parent list
+(`0x75d16adf`) picked by the entity's own parent-map field, not always the first map. Linking through the first
+map tied ~93 k city entities to an unrelated LOD that never handed over, so whole buildings (e.g.
+`dn_27_structure_02`) only showed as their LOD or not at all. Parent maps that keep their LODs as instances (batch
+LODs) leave their children as roots (distance band).
+
+### Missing textures
+
+`%TEMP%\ttpf_missing_textures.txt` lists, when the viewer closes, the texture hashes asked for that are in no atlas.
+The ones seen downtown (94, almost all prop `diffusetex`) are in none of the 57 `.ttpf` atlases (raw 8-byte scan of
+all 62 GB, not only the ETPF lists), not in the RPF texture dictionaries (resource v5) and not embedded in the
+drawables: these textures are not in this copy of the game. Such parts are drawn untextured.
+
+Far models (`*_batchlod`, shader 32036843: a plain one-texture material whose shine and normal slots hold shared defaults) each have a
+baked texture of their own. For 16 of 10,583 the game does not ship it, 14 of them wall art (`mint_art_canvas_04a_batchlod` ...). Where the
+near model has its textures, it is drawn instead (`far_model_without_texture`). Left: `prop_am_boat_dinghy_01a`, where both lack it.
+
+### Stand-in boxes
+
+- Merged LODs (blocks, terrain, beaches: every LOD..SLOD4 with children) have the box -1..1 in the map data, whatever their size (50-1500 m).
+  `BoundParents` replaces it with the sphere around their children. Without it a tower whose centre was just off screen was never loaded and
+  left a hole, until a visit from another side had taught the viewer the model's real size.
+
+### Interiors
+Same design as GTA V's MLOs (`scripts/openvi_interiors.py`, "Interiors" checkbox on the World tab):
+- `levels/.../interiors/*_metadata` (pres.v74): an archetype of type `10506455` is an interior (1358). It lists its entities
+  (`ccab9307`, relative to the interior), rooms (`cd20d7a8`), portals (`89f7e992`) and entity sets (`45bcb930`).
+- A map entity of type `09cc28be` places one (2242). `53df8649` names the entity sets that are on from the start.
+- The placement's rotation is used as stored, all other entities' rotations are inverted. Checked: portals to the outside against
+  the map's doors and windows (2740 of 10,362 within 10 cm, 14 if inverted); props sticking out of their interior (380 of 41,913,
+  2711 if not inverted).
+- 605,027 entities, kept in `interiors.npz` (built once, about 5.5 minutes) and written next to the index as `*.bin.interiors`. 59 have
+  no model. Drawn up to their own LOD distance, at most the interior's own plus half its size.
+- Left out: `prop_am_mattress_queen_megarig_01a`, a sheet the game drapes by animation; it is stored flat, on top of a finished bed.
+- Not done: entity sets that scripts switch on, hiding by rooms and portals, the rooms' own lights (they get the outdoor light).
+
+### Metal and gloss
+`speculartex` (`c6f46e79`): r = metalness, g = roughness. Read from the `standard` pixel shader (PS 6084): painted colour = colour x
+(1 - metalness), reflectance = lerp(dielectric, colour, metalness). Without it rose gold handles look like pink paint. The rest mirrors 4 %, sharper or duller by its roughness, which drops by up to 0.3 at a glancing view (`8f296ec1`). The maps
+are loaded at 128 texels (r and g only); lit by the vehicle props' reflection code.
+- Two-layer materials (PS 5171): `2bb2ede8` and `4d56d7fe` are layer 0's and layer 1's map, blended by the layers' weight. Not `3c4af3d4`
+  / `fa0446c7`: those vary the colour and hold the height, and their red (1 on thatch, wood, asphalt) turned a thatched roof into foil.
+- Cloth of beds (`ped_standard_muv`, `d5ed50f4`): colour from `data/data/pedgarmentpresets_v2`, by the archetype's preset (`CLOTHS`). Its
+  gloss map means something else and is not used. The pillow's cloth map is not in the game's files: one cloth all over. A few apartments
+  give the pillow another preset (`461c3a6a`); not done.
+- Not from the game: what the metal mirrors. Outdoors a sky over grey ground, in interiors a light ceiling, walls and a dark floor.
+  Without the game's probes and its shading of corners, matt dark surfaces come out a little paler than they should.
+- Left out: how much dirt dulls a surface (only its metal goes), the dimming of near-black colours, roughness from fine normal detail.
+- Not done: gloss of terrain layers and decals.
+- Texture budget at most 3712 / 4480 MB; in practice less, see "Speed".
+
+### Packed normals
+Vertex format `29` holds two encodings, told apart by bit 31. Set: octahedral normal with 10 + 10 bits. Clear: 8 + 8 bits. Reading all of
+them as 10 + 10 left single vertices with a wrong normal, seen as small dark or bright rings. Measured on 27 million vertices of 25,612
+meshes: 0.4 % have bit 31 clear; of those, 8 % agreed with the surface before and 58 % do now (90 % for the others; most of the gap is in
+meshes whose other normals do not follow the surface either). `packed_normals` in `scripts/openvi_world.py`.
+
+### Start-up
+The bridge keeps its answers that only depend on the game's files (map index, rooms, water map, timecycle, shared textures) in
+`~/.cache/openvi/world/replies` and gives them again until an archive, a script or an index changes (`files_stamp`; `TTPF_NO_KEPT=1` turns it off).
+The map is asked for first. It is there 3.3 s after the start instead of 15.6 s. Testing aid: `TTPF_START_LOG=<file>`.
+
+### Load order
+
+How the game does it, read from its files:
+
+- **Map files (v73)** carry a streaming box and an entities box, as GTA V's do. The streaming box reaches past the contents by
+  71-75 m for HD maps, 150 m for HD without a parent, 355-475 m for LOD, about 1,200 m for SLOD1 (medians, 77 files). Coarse
+  maps are therefore there first and stay while the detailed ones come and go. Entities carry no priorities of their own (one
+  value in all 5,159 sampled).
+- **Textures (.ttpf)**: one small chunk with all the small mips together, then up to three large mips, each a chunk of its own,
+  stored from small to large. The layout lets a texture be there blurred at once and sharpen mip by mip.
+- **Terrain** is mixed into cached pages at the detail the screen needs (page feedback shaders). Not done here.
+
+That the game reads small mips and coarse maps first follows from this layout; its streaming code itself was not read.
+
+The viewer:
+
+- A LOD model that is all there is to draw is requested before details; within each class, rings out from the camera (distance
+  to the near side of the bounds, at most 15 m of the radius counted). A parent that has handed over to its children stays
+  loaded, with small textures, within 600 m.
+- A texture comes at 128 px first, all of those before any large one, then at the size its entity has on the screen
+  (`atlas::SetPriority(distance, pixels)`, four times its pixels, at most 1024). One with an alpha channel in use starts at
+  512 px, as small mips blur cut-outs into half transparency. Up to 8 decode threads; uploads stop after 5 ms or 12 MB a frame.
+- A model is drawn once all its colour textures are there in some size (fail-safe: after 30 s anyway).
+- The texture budget follows what Windows grants (`Room()` in `src/atlas.cpp`), the whole card staying under 7.4 GB. Over it the
+  longest unused textures go first, and those now farther away are taken again smaller.
+- Start-up: the map is put together on threads, loader processes start on threads, compiled shaders are kept in `shader_cache/`
+  (named by a hash of their source; safe to delete).
+
+Testing aids: `TTPF_LAPSE=<prefix>` writes pictures and a log of the first 45 s (grey parts, holes = LOD models that should stand
+in and are missing + waiting for textures, memory), `TTPF_FLY=<m/s>` flies ahead from second 12, `TTPF_FRAMES=<file>` lists
+frames over 300 ms, `TTPF_LOAD_LOG=<file>` each model request's frame and order.
+
+### Speed
+City camera `-436,-323,40,240,-15`, everything loaded, 4070 Laptop, ms a frame: 36.5 -> 13.1 (with ray traced shadows 36.5 -> 15.3).
+Flight over the city at 100 m/s: 5-10 -> about 30 fps, no frame over 100 ms (with shadows 21-28 fps).
+
+- Drawing on Direct3D 11 directly; whole-map work (cells, grass batches, grass) on threads that stay (`FramePool`); leaf entities
+  settled there without the tree; textures looked up through a small table without a lock; radix sort of the draw list.
+- Opaque models are drawn near first in coarse steps of distance; what is blended keeps the models' order. The common materials have
+  their own versions of the pixel shader (`KIND`, `SOLID`; compiled on the first start, kept in `shader_cache`). Same formulas.
+- Textures go to the card as the file's own BC1/2/3/7 blocks with the file's own small versions, a third to an eighth of the memory.
+  The small versions used to be averages made on the card, so far surfaces differ slightly (thin lines in paving stay visible).
+  Unpacked as before: other formats, and textures whose small versions end early.
+- **Card memory**: Windows' budget does not count what other programs have set aside but not on the card at the moment (Discord and
+  the desktop: 2.9 GB). Past some 6.7 GB set aside in all, frames took up to a second with the card idle. The texture budget now
+  follows the counter `GPU Adapter Memory / Total Committed` (card size - 1.8 GB for everyone), never under 1 GB.
+- **Turning the camera with shadows on** froze for up to 2.2 s: the limit above was not kept, as models out of view stayed (1.1 GB)
+  and shadow structures were built at their largest size (0.6 GB). Now: structures share 32 MB blocks and are compacted (a third to a
+  half of the size); while the card is short of room, meshes not drawn for 120 frames go (their shadow structure stays while they
+  are near) and textures get 2 texels a pixel instead of 4. Models that arrive are taken in for some 8 ms a frame, and the look
+  through all 277k models happens once every 32 frames, not once per arriving model. Worst frame while turning: 2187 -> 100 ms.
+- Loading runs at a lower priority than the drawing. This was not what caused the stalls.
+
+Testing aids: `TTPF_PERF=<file>` ms per stage (CPU/GPU) every 60 frames, `TTPF_QUIET=<n>` frames drawn after loading before a capture,
+`TTPF_FRAMES_ALL=1` with `TTPF_FRAMES` lists every frame (with who holds the card's memory), `TTPF_WIGGLE=<degrees>` with
+`TTPF_LAPSE` turns and rests, `tools/shots/drag.ps1` (env `DCAM`, `DOUT`, `DROUNDS`, `DFULL`) drags the mouse in a normal start, `TTPF_TEX_MB`, `TTPF_UNPACKED=1`, `TTPF_ONE_SHADER=1`, `TTPF_MODEL_ORDER=1`.
+
+### Soft alpha
+
+A texture counts as soft (blended in the decal pass, no depth writes) only when more than 2 % of it has real
+partial transparency, alpha 9..199. Window textures keep a glass / reflection mask at ~235 in alpha, and many cut-outs
+have anti-aliased edges in 200..247: counted as soft (the old 9..246 band), whole facades were blended and showed the
+building behind and inside them. In a sample of 825 diffuse textures from four districts, 37 of the 208 soft ones
+(18 %: windows, building details, props, ivy) are now opaque or cut-out; real decals (tyre marks, stains, graffiti)
+stay soft.
+
+### Palettes and sign lettering
+
+- The embedded palette header holds the texel count padded to 64 at + 0x08 and the width in texels at + 0x38. Reading
+  the first as bytes accepted 1024-texel palettes only: in a 3000-model sample 879 of the 1197 models with a palette
+  (73 %) were drawn untinted. Now over 99 % of the parts find a real colour.
+- Road sign letters (shaders 9eedd8db, 6161fc0c, 3e933acd) are quads cut out by a signed distance field atlas of glyphs
+  and pictograms, texture `0xCDAB98A0` on texcoord2 (inside > 0.5). They are drawn opaque with alpha to coverage and
+  hidden from behind.
+
+### Helper shells, vertex tint, 0x10 textures
+
+- Models named gi_proxy, gi_occ_proxy, rainfall_proxy, vfx_proxy, shadow_proxy, _col_proxy, fire_proxy are invisible
+  helpers (global illumination, rain, effects, shadows, collision). They are left out; other "proxy" models are drawn.
+- Shader parameter names are plain joaat; shaders.rpf (SGD5 database) holds the shader names and parameter layouts. The
+  terrain / road blends are `standard_uber_4lyr_*`. Layers: diffusetexture_layer0 = CE7B968E, 1 = D883AA9E, 2 = 32B9DF09,
+  3 = 3D10F3B7 (they used to be taken in another order). Weights of layers 0..3: colour1.r, g, b and colour2.a, divided by
+  their sum. Where colour1.a is 0 they come from lookuptexture (C075F9B6) instead: r, g, b, and 1 - r - g - b.
+- uvset (724BED95, per layer), lookupuvset (F354F896), tinttextureuvset (39E5683C): 1 = texcoord0, 2 = texcoord1,
+  3 = texcoord2. uv0scalebias (4344D2CC) scales texcoord0 for the layers only; the lookup and tint maps span a whole
+  pavement or tile (test: the mosaic pavement at -372,-225).
+- The blend itself, the paints and the normals follow the game's shader: see "Terrain and road blends".
+- ETPF B bit 28 (0x10 of the tile mode byte) is a flag, not a tile mode: 0x12 is laid out like 0x02. 133 of 357115
+  textures have it, among them the freeway surfaces. Real arrays / cube maps (697) are still not decoded. BC2 is.
+- Testing aids: TTPF_TINT=off, TTPF_FINEST=0..4 (0 HD, 1 LOD ...).
+
+### Terrain and road blends (from the shaders)
+
+`standard_uber_4lyr*` (PS 7818; the 36 variants agree). `terrain_constants()` / `LayerPaint()`:
+
+- w = saturate(max(.01, (height - `03754af2`) x `b2339a6c`) x base weight), height = blue of the layer's material map
+  (3022de38, 42110214, 0cd6179f, 3ea37b39); divided by the largest, raised to 20 - 19 x saturate((blendsoftness - 0.2) x
+  1.75439), minus 0.001, normalised.
+- Vertex paint amount x the map's alpha, then the tint texture, then back to the vertex paint by colour0.a; linear colours.
+- Normals: xy x `f6712b81`, z rebuilt from xy (never read from the texture).
+- Not done: parallax, the rare switch `834fb13b`.
+
+### One-texture materials and decals (from the shaders)
+
+- Palette (PS 6084, 6463): q = 1 - (1 - mask alpha) x `381999f3`; colour = lerp(1, palette, q). With sharpening
+  `73511514` = 1: white -> palette over q's lower half, palette -> second colour `b1b16aaf` (sRGB) over its upper half.
+- Decals (constant `c6313e07` or `0bc0cd58` present) are always blended: texture alpha x colour0.a x `0bc0cd58`. That
+  last one (0.4-0.6 on tyre marks) was missing, which made them too strong; at 0 the decal only adds relief.
+- `terrain_decal(_ground)` (PS 9363): opacity = a h / (a h + (1-a)(1-h)), both raised to 1 + 19 x `cbc6c5b3`, a = colour0.a,
+  h = material map blue remapped `1bceea11`..`aed6191d`; texture alpha ignored while `8f8e1d68` is 1. Paint: `1caef69a`,
+  `db26e4de`, `40d6ccd6`, `236b91ca`.
+- Dirt overlay: as before, plus its UV scale / offset. Cut-outs: dithered by alpha.
+- Not done: the roughness decals add to the ground below.
+- Finding a shader's code: match it by the constant offsets it reads. The record lists (`rec()`) point at wrong shaders for several families.
+
+### Model viewer
+
+"Model" in the menu bar shows one model with exactly the World view's materials, without loading the map index
+(7-9 s from start to picture; the World view takes about 35 s). Left: find a model by name (models placed on the map, or every archive).
+Right: its parts with shader hash, textures and render mask; click one to see it alone. Top: LOD, drawable,
+stand-ins, and for signs the texts the map puts on the model or your own text. The archive tab's 3D view has an
+"Open in Model viewer" button.
+
+- `--model <name|path> [--model-lod N] [--model-cam yaw,pitch,dist[,x,y,z]] [--sign "A|B"] [--model-standins]`,
+  with `--capture` as usual. Testing aid: `TTPF_TO_MODEL=1` with `--rpf9-open ... --rpf9-tab 3d` presses the button.
+
+### Picking in the World view
+
+A right click without dragging selects the object under the cursor: yellow box, and its name, path, placement, LOD
+distances, mesh and clicked part's texture in the right panel. Everything else the cursor ray meets up to 1 m behind it is
+listed too (grass and soft decals count as see-through and are chosen only when nothing solid is there; holes of
+cut-out textures are not tested). The Model tab, or "Open in Model viewer", then shows that model alone, with the
+entity's own sign texts. The meshes near the ray are read back from the GPU on the click, so nothing extra stays in RAM.
+
+- Testing aids: `TTPF_PICK=x,y` (0..1 of the view) clicks once everything is loaded; with `TTPF_TO_MODEL=1` it goes on
+  to the Model tab.
+
+### Sign texts and render mask
+
+- Street names, headstones, tee markers ... are entity extension 0xf41297be: a list of texts with font, size, spacing,
+  offsets, box, colour. The n-th text goes on the n-th geometry with shader `signs` (0x8e0475a1), once per connected
+  piece. `scripts/openvi_signs.py` lays them out; `<index>.texts.json` caches them (3649 entities).
+- The byte at drawable model +0x34 is a render mask: without bit 0 the model is not drawn in the main view (simplified
+  shapes for shadows, reflections, rain).
+- Batch LOD names have several spellings (`_batchlod`, `_batch_lod`, `_batch_slod`, `_batchslod`, `_bathchslod` ...);
+  those not recognised stood in front of the real props (grey plates on traffic lights).
+- Read from the game's compiled pixel shaders (`#0e70c62e949f6042`, RDNA2 code inside the XDAT chunk):
+  `signs`: glyph colour is the albedo, cut-out threshold = max(0.02, 0.5 - min(0.95, d * smoothstep(1, 15, d) / 100)).
+  Prop shaders (`standard_retroreflection_dirt` and relatives): palette factor = 1 - (1 - a) * 0x381999f3 with a = alpha
+  of texture 0x739e3d0d (sharpened by 0x73511514); overlay weight = its alpha x colour0.a x 0x3eecfe54 x 0x3bb5eb4c;
+  0x458013dc set: "overlay" blend over the desaturated base. All in linear colour.
+- Not confirmed: whether the text colour (street names 0x808080) is sRGB or linear (converted outside the shader; used
+  as sRGB); the text layout (measured from the data); font 0x2b6619ff (headstones), drawn with a similar one; the
+  overlay level the game can set per entity (the material's value is used).
+### Two-layer materials (standard_2lyr*)
+
+Building, prop, kerb and road-decal materials, read from the compiled shaders (`two_layer_constants()` in
+`openvi_world.py`, `tl*` names in the HLSL). All constants go by hash name; the offsets differ between shader variants.
+
+- Each layer, the mask and the dirt have their own UV set: `3f4b6d62` layer 0, `7346b832` layer 1, `f50070cc` mask
+  (1 = texcoord0, 2 = texcoord1); dirt is always texcoord1 with its own scale and offset.
+- Weight of layer 1: `x = sat(colour1.r * (1 + m))`, `m = dot(mask, 59eb15c5)`; sharpened by `cbc6c5b3` squared. Zero
+  where the layer 1 texture has alpha 0.
+- Palette: entry colour0.b or colour1.a per layer, amount `52d8a564` / `6f07eed1`, held back by the material maps' alpha.
+- Dirt by colour0.a. Colours are mixed in linear space.
+- Every `standard_2lyr*decal*` shader is blended: alpha = layer 0 alpha -> layer 1 alpha by the same weight. Drawn opaque,
+  asphalt seams and cracks look like white stripes on the road.
+- `terrain_decal_ground` / `standard_pxm_decal_ground` parts without a colour texture only add relief.
+
+### Three and four layers (PS 5293 / 3460, 5355 / 5334)
+
+- x = colour1.r picks a pair of neighbouring layers. 3 layers: x < 0.5 mixes 0/1 by sat(2x), else 1/2 by
+  sat((x - 0.51) x 2.0408). 4 layers: sat(3x), sat((x - 0.34) x 3), sat((x - 0.67333) x 3.0612).
+- Each step has its own mask, channels, invert and softness, with the two-layer formula. Normals use the level minus colour1.g.
+- `MORE_LAYERS`, `MORE_TEXTURES` in `openvi_world.py`; `LayerWeight()` in the HLSL. `TTPF_LAYERS=2` shows the old two-layer picture.
+
+### Vehicle materials (props)
+
+- `standard_vehicle_2lyr_prop`, `reflector_prop`, `wheel_2lyr` have no colour texture: each vertex carries a material number (colour0.a x 255).
+  Their texture parameters share names with the paint shaders but hold masks, `c8e8c282` too (a flat olive default): none is drawn as colour.
+- `scripts/openvi_vehicles.py` follows the game's data (PRES files in `packs/packs/base/data/vehicles/vehicle_metadata/`): record `f9749148`
+  lists props (`8856f65a`, murmur3 names) and names their kit (`cff74a31`); the kit, record `f14244fd`, has colour sets (`78476477`), each one
+  material name per number (`2efff0ae` / `4f9f7603`, joaat: "midnight blue", "black plastic1", "leather cream2"). Kept in
+  `vehicle_props.json` in the world cache (12 s to build). A few props with these shaders have no kit and stay grey.
+- Colour `f1379639`: a fixed ABGR `5bdc13e3`, or where that is black a row and layer of the ramp texture `fbc2b8d31c2f4684`; map `346394ea`.g
+  is the place along the ramp.
+- Metal, plastic, leather, rubber and cloth are one shader with different numbers. Shine `307f162c` holds a range of metalness and one of
+  roughness; map `4d56d7fe` picks between them (r metalness, g roughness, b shade). Clear coat `2b84f07e`: how much, how rough.
+- Surface `9e4de959` (`8576d517` in the kit) names shine, coat and wear. The kit's own `2cc72f7c` / `174770cc` are stale where a surface is
+  named: "black plastic" says chrome there. Read the surface's.
+- Wear `cc518af0`: colour0.rgb is painted wear, weighed per channel (bytes 27.. of the record) by age (`fe5d32e7`, a from..to range), times the
+  masks `d37026cb` / `b9f4bdac` (`3539c333`: weights, tiling). Worn = the same colour's variant ramp row, read along by how deep the wear is
+  (bytes 44/45), shown from byte 42 to 43. Game function 14173f430 packs these bytes, 1437769f5 fills the table.
+- "Vehicle wear" slides through the game's own age range. The ranges are narrow, so 0 to 1 changes little (1-3 % of the pixels).
+  `TTPF_WEAR=<n>` sets it for captures.
+- Not from the game: the reflected surroundings (a sky and ground gradient, the game uses probes); the kind of wear and the place in each
+  range (the game rolls them, here the model name picks the kind and ranges stand at the middle); the colour set of an entity (spread by
+  position). Not shown: the third layer (rust or primer under the worn colour). Not proven: which of the two masks a record means.
+  Worn spots keep the top layer's metalness and roughness, only colour and coat change.
+
+- A colour slot holding `1e2c9340e14a7d07` (blank white) together with a palette is a plain palette colour, not a missing texture: far models
+  (`*_batchlod`, shader 32036843) and some small props, about 0.5 % of all parts (`plain`). `TTPF_NO_BLANK=1` turns it off for comparison.
+
+### Water, relief, foliage, detail (from the shaders)
+
+- Water (`water_micro_geom`, 7f3a6aa9): scattering `2c64469d`, extinction `701c8911` (1/1000 per metre); where they are 0, the world
+  atlas `textures/textures/waterfogatlas` (512 m tiles). Transmittance exp(-extinction x depth), Fresnel 0.02 + 0.98 (1-c)^5.
+  The waves are an approximation (two noise layers; the game simulates them). Rain wetness is not drawn.
+  Marsh water (`*_waterveg`, 64 m tiles): a tile holds three sheets, the water's square at height 0 and two squares turned by 45
+  degrees, one at +1 m and one at -1 m (27 of 2848 tiles: down to -8 m); rivers and pools have one triangle 3 m down (its own flag,
+  83c0c9e3 = 1). `CS_GenerateWaterPatches` reads no triangles: a record of 84 bytes per tile holds the box, a mask and a height texture,
+  and the level is minZ + texture x (maxZ - minZ), or the middle of the box without one. So the turned squares most likely only make the
+  box (which level the 27 uneven tiles get is not known). They and the triangles are left out; `TTPF_WATER_TRIM=0` (testing aid) draws them.
+  The game's height map (`watersystemheightmap`, 737 tiles of 512 m, R16, 1 m texels, (v / 65535 - 0.5) x 1600 m) is the ground, not
+  the water: cut at 1.48 m it gives the outline of the plants mask of the tiles (27dbefe1) at -3264,832.
+  Water writes its depth (it reads a copy of the scene's): where a river lies above the marsh, the upper surface is seen.
+  Far versions draw the near tiles' squares (`marsh_water`, by the map's links). How the game uses the far square is not known.
+  Plants on it: mask `27dbefe1` (`watersurfacedetailtexture`), colour from the tile's baked map `d3f807ca`; the mesh's own coordinates pick
+  the tile's piece (checked across the edges of 684 pairs of tiles), far tiles have pictures of their own. A stand-in: the game lays three
+  tiling plant textures there (`surfacedetailtexture0`-`2`), and those are not in its files. `TTPF_NO_PLANTS=1` leaves them out.
+- Textures under several names: a model may ask for an id that is in no atlas. `textures/#fab49ff13d01e721` (`EDUP`, u32 count, then sorted
+  u64 pairs) gives the id under which the atlases keep the same picture; bridge command `shared`, `atlas::SetSame`. Ids are the murmur3 name
+  hash (`rpf9_namehash`). About half of all texture references that looked missing are such copies; most of the rest are embedded palettes.
+- Power lines (`cable`, 01605013; 7,650 models in the `*_occl` folders): strips without width. `texcoord0.x` = +-1 edge, `.y` = slack in
+  metres (how far the wind moves it), normal = direction of the line, `colour0.rg` = wind phase, `.a` = mix of `cablediffuse` and
+  `cablediffuse2`. From `MSNC_VS_Cable` / `PS_Cable_Deferred`: widened across the view by `radiusscale`; opacity = radius / pixel size, near
+  by at least `fadeexponent`. Stand-ins: wind strength and speed, the reach of the least opacity (260 m), a width of at least 1.2 pixels
+  (the game dithers and averages over frames); their normal map and shadows are not used.
+- Flowing water (`FLOW_CONSTANTS`, pixel shader `fps`): `standard_alpha_water` (97596162) and `standard_alpha_waterfall` (735d2de6),
+  352 parts on the map. Texture positions run with time (uv - speed x t; a speed below 0 means "use the main one"). Water: two
+  scrolling normal layers, opacity cut raggedly by noise at the start and end of the flow, a thicker rim, foam by `colour2.r`, clear and
+  refracting otherwise. Waterfall: two streak textures, each averaged with a scrolled copy of itself, the second taking over down the
+  fall. The sheets sway (`fvs`): perlinnoise moves the
+  points along the normal and tangent (`084b2443`, `6908ccdd`, `dfb14632`, weights `colour2.g/.b`). Noise images are the game's own, from
+  `textures/textures/graphics/graphics`: `83c6939e` (three channels, cell-shuffled for the ragged edges) and `17a0d013`, "perlinnoise".
+  Testing aids: `TTPF_TIME=<s>` holds the water still, `TTPF_NO_SWAY=1`. Approximation left: blurred refraction.
+  Shaders were matched by where their constant
+  loads start (vertex and mesh shaders start at `0xBFA0....`).
+- Decal relief: normals are added with opacity `9db47191` x the decal's alpha, also where the colour opacity is 0.
+- Foliage: a pixel is dropped where the game's interleaved gradient noise exceeds alpha; edge-on tree cards fade by
+  `99e1491e`, `115c0c4d`, `3d5582bc`. The grass edge constants were not identified. `ip_slod_imposter` cards are made at
+  run time by the game: not drawn.
+- Close-up detail: array `682239aa6044d0fa` (32 layers), chosen by the material map's green x 16 through a table in the
+  material; strength x mask, without a clamp. Terrain fades it out by sat(1 - 0.2 (distance - 10)).
+- Texture memory: ray tracing structures are taken off the texture budget (`atlas.cpp`).
+- Testing aids: `TTPF_NO_RELIEF`, `TTPF_NO_DETAIL`; `--shots <file>` captures more cameras in the same run, one
+  `<png>|x,y,z,yaw,pitch,boxes,rt[,decals[,detail]]` per line.
+

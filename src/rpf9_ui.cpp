@@ -1,0 +1,2100 @@
+// RPF9 arşiv gezgini: OpenVI köprüsü üzerinden ağaç, önizleme, dokular ve 3D model görüntüleme.
+#include "app_common.h"
+#include "rt_shadow.h"
+extern std::string g_gpuName, g_apiName;
+#include <commdlg.h>
+#include <algorithm>
+#include <chrono>
+#include <dxgi1_4.h>
+#include <functional>
+#include <future>
+#include <mutex>
+#include "parallel.h"
+#include <cmath>
+#include <cstdarg>
+#include <filesystem>
+#include <fstream>
+#include <map>
+#include <set>
+#include <unordered_map>
+
+#include "atlas.h"
+#include "bridge.h"
+#include <memory>
+#include <thread>
+#include "mesh_view.h"
+#include "world_view.h"
+#include "perf.h"
+#include "ttpf.h"
+
+using ttpf::Utf8;
+using ttpf::Wide;
+using ttpf::FmtBytes;
+namespace fs = std::filesystem;
+int g_loadThreadsArg = 0;     // --load-threads N (this run only, not saved)
+
+namespace {
+const ImVec4 C_DIM(0.55f, 0.58f, 0.63f, 1), C_OK(0.30f, 0.76f, 0.54f, 1), C_BAD(0.90f, 0.39f, 0.42f, 1),
+    C_ACC(0.31f, 0.63f, 1.0f, 1), C_WARN(0.88f, 0.70f, 0.32f, 1);
+
+enum Kind { K_ROOT, K_FOLDER, K_ARCHIVE, K_MEMBER };
+enum Tab { T_INFO, T_HEX, T_DECODED, T_TEXTURES, T_3D, T_TEXT, T_COUNT };
+const char* kTabNames[T_COUNT] = {"Info", "Hex", "Decoded", "Textures", "3D", "Text"};
+// the city centre: the four tiles around (0, 0)
+const char* kDefaultTile = "levels/levels/americas/map/terrain/n01_e01_n04_e04;levels/levels/americas/map/terrain/n01_w01_n04_w04;"
+                           "levels/levels/americas/map/terrain/s01_e01_s04_e04;levels/levels/americas/map/terrain/s01_w01_s04_w04";
+const char* kLodLevelNames[] = {"HD", "LOD", "SLOD1", "SLOD2", "SLOD3", "SLOD4", "instances", "?"};
+
+struct Node {
+    int bid = -1;                // köprüdeki düğüm kimliği
+    std::string label, path, type, alias;   // alias: kaynağın kendi içindeki adı (ad hash'i bilinmeyenlerde)
+    int kind = K_MEMBER;
+    int64_t size = -1;
+    int version = -1;
+    int parent = -1, depth = 0;
+    std::vector<int> kids;
+    bool loaded = false, loading = false, open = false, typeAsked = false;
+};
+
+struct TexInfo { int index; std::string name, kind; int w, h, dxgi, levels; };
+struct Preview {
+    int node = -1;
+    bool ready = false, loading = false;
+    std::string error, info, type, text, decodedText, displayName;
+    json::Value decoded; bool decodedParsed = false, decodedOk = false;
+    std::vector<uint8_t> head; int64_t size = 0;
+    std::vector<TexInfo> textures;
+    std::map<std::string, std::string> errors;
+    int lods = 1; bool isMesh = false, isScript = false;
+};
+
+struct Settings {
+    BridgeSettings b;
+    std::wstring file;
+    int loadThreads = 0;       // world models decoded by this many Python processes at once (0: chosen from the CPU)
+};
+int DefaultLoadThreads() { return std::clamp((int)std::thread::hardware_concurrency() / 2, 1, 8); }
+
+struct State {
+    std::wstring exeDir;
+    Settings cfg;
+    Bridge bridge;
+    // world model loaders: the main bridge (0) and extra bridge processes (1..), each decoding models on its own core
+    std::vector<std::unique_ptr<Bridge>> loaders;
+    std::vector<std::future<std::unique_ptr<Bridge>>> loadersStarting;
+    std::future<std::function<void()>> worldBuild;         // the map being put together; what to do with it on the main thread
+    std::vector<std::vector<int>> loaderModels;      // models asked of each loader (0 = main bridge), not answered yet
+    bool started = false;
+    std::vector<Node> nodes;
+    std::vector<int> roots;
+    std::vector<int> rows; bool rowsDirty = true;
+    char filter[128] = "";
+    int sel = -1; bool scrollToSel = false;
+    // arama
+    char search[160] = "";
+    bool searchMode = false, searching = false;
+    std::vector<int> results; std::string searchInfo;
+    // önizleme
+    Preview pv; int gen = 0;
+    int tab = T_INFO, forceTab = -1;
+    // 3D
+    MeshView mesh; bool meshInit = false; int lod = 0; bool meshLoading = false; int meshFor = -1; std::string meshErr;
+    // dokular
+    int texSel = 0, texFor = -1; bool texLoading = false; std::string texErr;
+    GpuTex tex; std::vector<uint8_t> texRgba; int texW = 0, texH = 0;
+    float zoom = 1, panX = 0, panY = 0; bool fitNext = true; int texBg = 0;
+    // çözülmüş görünüm
+    bool decodedAsText = false; std::map<const json::Value*, int> arrayLimit;
+    // hex
+    char hexGo[24] = ""; int hexJump = -1;
+    std::string status;
+    bool settingsOpen = false;
+    char sPython[512], sScript[512], sOpenvi[512], sGame[512], sExe[512], sKeybank[512], sCrypt[512];
+    // komut satırı testleri
+    std::wstring cmdOpen; int cmdTab = -1, cmdLod = 0;
+    // world
+    WorldView world; bool worldInit = false, worldLoading = false, worldAuto = false;
+    struct TileInfo { std::string name; float mn[2], mx[2]; int maps; bool sel; };
+    std::vector<TileInfo> tiles; bool tilesAsked = false, tilesOpen = false;
+    char worldTile[1024] = ""; std::string worldErr, worldInfo; int worldGen = 0, worldInflight = 0;   // worldInflight: model requests not answered yet (all loaders)
+    bool worldCamSet = false, inWorld = false; float worldCam[5] = {};
+    // model viewer: one model with the world's materials
+    struct ModelRow { std::string name, path; int drawable; };
+    struct ModelPart { std::string shader, what, textures; int verts, tris, mask; };
+    WorldView mv; bool mvInit = false, inModel = false;
+    char mvFind[256] = "", mvText[256] = ""; bool mvAll = false, mvOpenFirst = false, mvFinding = false, mvMore = false; std::string mvFound;
+    std::vector<ModelRow> mvRows; ModelRow mvModel{"", "", -1};
+    std::vector<ModelPart> mvParts; std::vector<int> mvLods; std::vector<std::string> mvDrawables, mvTexts;
+    int mvLod = 0, mvLodShown = 0, mvSample = 0, mvBoards = 0, mvHidden = 0, mvGen = 0, mvLoading = 0; bool mvStandins = false, mvAuto = false;
+    std::string mvErr; float mvMin[3] = {}, mvMax[3] = {}; size_t mvVerts = 0, mvTris = 0;
+    std::string mvSign;      // texts of the entity picked in the world view (JSON), until the bridge has found them
+    bool mvCamSet = false; float mvCam[6] = {110, -12, 0};      // command line: yaw, pitch, distance (0: fit), point looked at
+};
+State S;
+
+void PushMono() { if (MonoFont()) ImGui::PushFont(MonoFont(), ImGui::GetStyle().FontSizeBase - 2.5f); }
+void PopMono() { if (MonoFont()) ImGui::PopFont(); }
+void SectionTitle(const char* s) { ImGui::PushStyleColor(ImGuiCol_Text, C_DIM); ImGui::SeparatorText(s); ImGui::PopStyleColor(); }
+void KV(const char* k, const char* fmt, ...) {
+    ImGui::TableNextRow(); ImGui::TableNextColumn(); ImGui::TextColored(C_DIM, "%s", k); ImGui::TableNextColumn();
+    va_list a; va_start(a, fmt); ImGui::TextWrappedV(fmt, a); va_end(a);
+}
+void CenterMessage(ImDrawList* dl, ImVec2 p0, ImVec2 sz, const std::string& msg, ImU32 col) {
+    float wrap = std::min(600.0f, sz.x - 40);
+    ImVec2 ts = ImGui::CalcTextSize(msg.c_str(), nullptr, false, wrap);
+    ImVec2 c(p0.x + (sz.x - ts.x) / 2, p0.y + (sz.y - ts.y) / 2);
+    dl->AddRectFilled(ImVec2(c.x - 16, c.y - 12), ImVec2(c.x + ts.x + 16, c.y + ts.y + 12), IM_COL32(0, 0, 0, 170), 8);
+    dl->AddText(ImGui::GetFont(), ImGui::GetFontSize(), c, col, msg.c_str(), nullptr, wrap);
+}
+std::string Lower(std::string s) { for (auto& c : s) c = (char)tolower((unsigned char)c); return s; }
+
+// ------------------------------------------------------------------ ayarlar
+std::wstring EnvW(const wchar_t* k) { wchar_t b[2048]; DWORD n = GetEnvironmentVariableW(k, b, 2048); return n && n < 2048 ? std::wstring(b, n) : L""; }
+std::wstring FirstExisting(std::initializer_list<fs::path> c) { for (auto& p : c) { std::error_code ec; if (fs::exists(p, ec)) return fs::weakly_canonical(p, ec).wstring(); } return L""; }
+
+void LoadSettings() {
+    auto& b = S.cfg.b;
+    fs::path exe = S.exeDir, up = exe.parent_path();
+    S.cfg.file = (exe / L"rpf9_settings.ini").wstring();
+    // varsayılanlar: ortam değişkenleri, sonra exe'nin yanındaki klasörler
+    b.script = FirstExisting({exe / L"scripts" / L"openvi_bridge.py", up / L"scripts" / L"openvi_bridge.py"});
+    b.openvi = FirstExisting({exe / L"OpenVI", up / L"OpenVI"});
+    b.game = EnvW(L"RPF9_GAME");
+    b.exe = EnvW(L"RPF9_EXE");
+    b.keybank = EnvW(L"RPF9_KEYBANK"); if (b.keybank.empty()) b.keybank = FirstExisting({up / L"openvi_keys" / L"keybank", exe / L"openvi_keys" / L"keybank"});
+    b.cryptCfg = EnvW(L"RPF9_CRYPT_CFG"); if (b.cryptCfg.empty()) b.cryptCfg = FirstExisting({up / L"openvi_keys" / L"crypt.cfg", exe / L"openvi_keys" / L"crypt.cfg"});
+    std::ifstream f{fs::path(S.cfg.file)};
+    std::string line;
+    while (std::getline(f, line)) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        size_t eq = line.find('='); if (eq == std::string::npos || line[0] == '#') continue;
+        std::string k = line.substr(0, eq); std::wstring v = Wide(line.substr(eq + 1));
+        if (k == "python") b.python = v; else if (k == "script") b.script = v; else if (k == "openvi") b.openvi = v;
+        else if (k == "game") b.game = v; else if (k == "exe") b.exe = v; else if (k == "keybank") b.keybank = v; else if (k == "crypt_cfg") b.cryptCfg = v;
+        else if (k == "load_threads") S.cfg.loadThreads = std::clamp(_wtoi(v.c_str()), 0, 64);
+    }
+    if (b.exe.empty() && !b.game.empty()) b.exe = (fs::path(b.game) / L"game_scarlett_master.exe").wstring();
+}
+void SaveSettings() {
+    auto& b = S.cfg.b;
+    std::ofstream f{fs::path(S.cfg.file)};
+    f << "# LeonidaWalker - RPF9 (OpenVI) settings\n";
+    f << "python=" << Utf8(b.python) << "\nscript=" << Utf8(b.script) << "\nopenvi=" << Utf8(b.openvi) << "\ngame=" << Utf8(b.game)
+      << "\nexe=" << Utf8(b.exe) << "\nkeybank=" << Utf8(b.keybank) << "\ncrypt_cfg=" << Utf8(b.cryptCfg) << "\n";
+    if (S.cfg.loadThreads > 0) f << "load_threads=" << S.cfg.loadThreads << "\n";
+}
+void CopyField(char* dst, const std::wstring& v) { strncpy_s(dst, 512, Utf8(v).c_str(), _TRUNCATE); }
+
+// ------------------------------------------------------------------ köprü
+void OpenPath(const std::string& path, int into);
+void ResetTree() {
+    S.nodes.clear(); S.roots.clear(); S.rows.clear(); S.rowsDirty = true; S.sel = -1; S.results.clear(); S.searchMode = false;
+    S.pv = Preview(); S.mesh.Clear(); S.tex.Release(); S.texFor = -1; S.meshFor = -1;
+}
+int AddNode(const json::Value& r, int parent) {
+    Node n;
+    n.bid = r["id"].i32(); n.label = r["label"].str();
+    std::string k = r["kind"].str();
+    n.kind = k == "root" ? K_ROOT : k == "folder" ? K_FOLDER : k == "archive" ? K_ARCHIVE : K_MEMBER;
+    n.size = r["size"].isNum() ? r["size"].i64() : -1;
+    n.version = r["version"].isNum() ? r["version"].i32() : -1;
+    n.parent = parent;
+    if (n.kind == K_ROOT) n.type = "archive"; else if (n.kind == K_FOLDER) n.type = "folder"; else if (n.kind == K_ARCHIVE) n.type = "rpf9";
+    if (parent >= 0) { n.depth = S.nodes[parent].depth + 1; n.path = S.nodes[parent].path + "/" + n.label; }
+    else n.path = n.label;
+    S.nodes.push_back(std::move(n));
+    return (int)S.nodes.size() - 1;
+}
+void StartBridge() {
+    ResetTree();
+    if (S.cfg.b.script.empty()) { S.status = "openvi_bridge.py not found; set its path in RPF9 > Settings."; return; }
+    S.started = true;
+    atlas::Start(S.cfg.b.game);
+    S.bridge.Start(S.cfg.b, (fs::path(S.exeDir) / L"openvi_bridge.log").wstring());
+    S.bridge.Request("shared", "", [](BridgeResponse& r) {      // same textures under other names, noise images
+        if (!r.ok) { S.status = "Could not read the shared textures: " + r.error; return; }
+        size_t n = (size_t)r.head["same"].i64(), at = n * 16;
+        if (r.bin.size() < at) return;
+        std::vector<uint64_t> pairs(n * 2); memcpy(pairs.data(), r.bin.data(), at);
+        atlas::SetSame(pairs.data(), n);
+        int k = 0;
+        for (auto& t : r.head["noise"].arr) {
+            std::vector<uint32_t> sizes; size_t len = 0;
+            for (auto& l : t["levels"].arr) { sizes.push_back((uint32_t)l.i64()); len += sizes.back(); }
+            if (at + len > r.bin.size()) return;
+            WorldView::SetNoise(k++, r.bin.data() + at, sizes, (int)t["width"].i64(), (int)t["height"].i64(), (int)t["dxgi"].i64());
+            at += len;
+        }
+    });
+    S.bridge.Request("roots", "", [](BridgeResponse& r) {
+        if (!r.ok) { S.status = "Could not list archives: " + r.error; return; }
+        for (auto& row : r.head["rows"].arr) S.roots.push_back(AddNode(row, -1));
+        S.rowsDirty = true;
+        S.status = std::to_string(S.roots.size()) + " archives: " + r.head["game"].str();
+        if (!S.cmdOpen.empty()) {
+            std::string p = Utf8(S.cmdOpen); S.cmdOpen.clear();
+            OpenPath(p, -1);
+        }
+    });
+}
+void LoadChildren(int i) {
+    Node& n = S.nodes[i];
+    if (n.loaded || n.loading) return;
+    n.loading = true;
+    S.bridge.Request("ls", "\"node\":" + std::to_string(n.bid), [i](BridgeResponse& r) {
+        if (i >= (int)S.nodes.size()) return;
+        S.nodes[i].loading = false; S.nodes[i].loaded = true;
+        if (!r.ok) { S.status = S.nodes[i].label + ": " + r.error; return; }
+        std::vector<int> kids;
+        for (auto& row : r.head["rows"].arr) kids.push_back(AddNode(row, i));
+        S.nodes[i].kids = std::move(kids);
+        S.rowsDirty = true;
+    });
+}
+
+// ------------------------------------------------------------------ önizleme
+void RequestMesh();
+void RequestTexture();
+int PreferredTab(const Preview& p) {
+    if (p.isMesh) return T_3D;
+    if (!p.textures.empty()) return T_TEXTURES;
+    if (!p.decodedText.empty()) return T_DECODED;
+    if (!p.text.empty()) return T_TEXT;
+    return T_INFO;
+}
+void SelectNode(int i) {
+    if (i < 0 || i >= (int)S.nodes.size()) return;
+    S.sel = i; S.scrollToSel = true;
+    Node& n = S.nodes[i];
+    if (n.bid < 0) { OpenPath(n.path, i); return; }     // arama sonucu: önce köprüde düğüm aç
+    int g = ++S.gen;
+    S.pv = Preview(); S.pv.node = i; S.arrayLimit.clear();
+    S.mesh.Clear(); S.meshFor = -1; S.meshErr.clear(); S.lod = 0;
+    S.tex.Release(); S.texFor = -1; S.texSel = 0; S.texErr.clear(); S.fitNext = true;
+    if (n.kind != K_MEMBER) return;
+    S.pv.loading = true;
+    std::string args = "\"node\":" + std::to_string(n.bid) + ",\"path\":" + json::Quote(n.path) + ",\"label\":" + json::Quote(n.label);
+    S.bridge.Request("preview", args, [g, i](BridgeResponse& r) {
+        if (g != S.gen) return;
+        Preview& p = S.pv; p.loading = false;
+        if (!r.ok) { p.error = r.error; S.forceTab = T_INFO; return; }
+        const auto& h = r.head;
+        p.ready = true; p.info = h["info"].str(); p.type = h["type"].str(); p.text = h["text"].str();
+        p.decodedText = h["decoded"].str(); p.size = h["size"].i64(); p.lods = std::max(1, h["lods"].i32(1));
+        p.isMesh = h["is_mesh"].boolean(); p.isScript = h["is_script"].boolean(); p.displayName = h["display_name"].str();
+        if (!p.displayName.empty() && p.displayName != S.nodes[i].label) S.nodes[i].alias = p.displayName;
+        p.head = std::move(r.bin);
+        for (auto& [k, v] : h["errors"].obj) p.errors[k] = v.str();
+        for (auto& t : h["textures"].arr)
+            p.textures.push_back({t["index"].i32(), t["name"].str(), t["kind"].str(), t["width"].i32(), t["height"].i32(), t["dxgi"].i32(), t["levels"].i32()});
+        if (S.nodes[i].type.empty()) S.nodes[i].type = p.type;
+        int want = S.cmdTab >= 0 ? S.cmdTab : PreferredTab(p);
+        S.cmdTab = -1;
+        S.forceTab = want;
+        if (want == T_3D) { if (S.cmdLod > 0 && S.cmdLod < p.lods) S.lod = S.cmdLod; S.cmdLod = 0; RequestMesh(); }
+        if (want == T_TEXTURES) RequestTexture();
+    }, "preview");
+}
+void OpenPath(const std::string& path, int into) {
+    S.bridge.Request("open_path", "\"path\":" + json::Quote(path), [path, into](BridgeResponse& r) {
+        if (!r.ok) { S.status = "Could not open: " + r.error; return; }
+        int i = into;
+        if (i < 0 || i >= (int)S.nodes.size()) { i = AddNode(r.head["row"], -1); S.nodes[i].depth = 0; }
+        else {
+            const auto& row = r.head["row"];
+            S.nodes[i].bid = row["id"].i32();
+            std::string k = row["kind"].str();
+            S.nodes[i].kind = k == "folder" ? K_FOLDER : k == "archive" ? K_ARCHIVE : K_MEMBER;
+        }
+        S.nodes[i].path = path;
+        if (S.sel == into || into < 0) SelectNode(i);
+    }, "open_path");
+}
+void RequestMesh() {
+    if (S.pv.node < 0 || !S.pv.ready || !S.pv.isMesh) return;
+    if (S.meshFor == S.pv.node * 64 + S.lod || S.meshLoading) return;
+    S.meshLoading = true; S.meshErr.clear();
+    int g = S.gen, key = S.pv.node * 64 + S.lod;
+    S.bridge.Request("mesh", "\"node\":" + std::to_string(S.nodes[S.pv.node].bid) + ",\"lod\":" + std::to_string(S.lod), [g, key](BridgeResponse& r) {
+        S.meshLoading = false;
+        if (g != S.gen) { RequestMesh(); return; }
+        S.meshFor = key;
+        if (!r.ok) { S.meshErr = r.error; S.mesh.Clear(); return; }
+        std::vector<MeshPart> parts;
+        size_t off = 0; const uint8_t* b = r.bin.data(); size_t n = r.bin.size();
+        auto take = [&](std::vector<float>& v, size_t count) {
+            if (off + count * 4 > n) throw std::runtime_error("short data");
+            v.resize(count); memcpy(v.data(), b + off, count * 4); off += count * 4;
+        };
+        try {
+            for (auto& pi : r.head["parts"].arr) {
+                MeshPart p; p.name = pi["name"].str();
+                size_t nv = (size_t)pi["vertices"].i64(), nt = (size_t)pi["triangles"].i64();
+                p.hasUV = pi["uv"].boolean();
+                std::string dh = pi["diffuse"].str();
+                if (!dh.empty()) p.diffuse = strtoull(dh.c_str(), nullptr, 16);
+                take(p.pos, nv * 3); take(p.nrm, nv * 3);
+                if (p.hasUV) take(p.uv, nv * 2);
+                if (off + nt * 12 > n) throw std::runtime_error("short index data");
+                p.idx.resize(nt * 3); memcpy(p.idx.data(), b + off, nt * 12); off += nt * 12;
+                parts.push_back(std::move(p));
+            }
+        } catch (std::exception& e) { S.meshErr = e.what(); }
+        S.mesh.SetParts(std::move(parts));
+    }, "mesh");
+}
+void RequestTexture() {
+    Preview& p = S.pv;
+    if (p.node < 0 || p.textures.empty() || S.texLoading) return;
+    if (S.texFor == p.node * 4096 + S.texSel) return;
+    S.texLoading = true; S.texErr.clear();
+    int g = S.gen, key = p.node * 4096 + S.texSel, idx = p.textures[std::clamp(S.texSel, 0, (int)p.textures.size() - 1)].index;
+    S.bridge.Request("texture", "\"node\":" + std::to_string(S.nodes[p.node].bid) + ",\"index\":" + std::to_string(idx), [g, key](BridgeResponse& r) {
+        S.texLoading = false;
+        if (g != S.gen || key != S.pv.node * 4096 + S.texSel) { RequestTexture(); return; }
+        S.texFor = key;
+        if (!r.ok) { S.texErr = r.error; S.tex.Release(); return; }
+        S.texW = r.head["width"].i32(); S.texH = r.head["height"].i32();
+        S.texRgba = std::move(r.bin);
+        if ((size_t)S.texW * S.texH * 4 == S.texRgba.size()) S.tex.Upload(S.texRgba.data(), S.texW, S.texH);
+        else S.texErr = "unexpected texture size";
+        S.fitNext = true;
+    }, "texture");
+}
+
+// ------------------------------------------------------------------ dialoglar
+std::wstring SaveDialog(const std::wstring& def, const wchar_t* filter, const wchar_t* ext) {
+    wchar_t buf[MAX_PATH]; wcsncpy_s(buf, def.c_str(), _TRUNCATE);
+    for (wchar_t* c = buf; *c; c++) if (wcschr(L"\\/:*?\"<>|#", *c)) *c = L'_';
+    OPENFILENAMEW o = {sizeof o}; o.hwndOwner = g_hwnd; o.lpstrFilter = filter; o.lpstrFile = buf; o.nMaxFile = MAX_PATH;
+    o.lpstrDefExt = ext; o.Flags = OFN_OVERWRITEPROMPT | OFN_NOCHANGEDIR;
+    return GetSaveFileNameW(&o) ? std::wstring(buf) : std::wstring();
+}
+void ExtractRaw() {
+    if (S.pv.node < 0) return;
+    Node& n = S.nodes[S.pv.node];
+    std::wstring out = SaveDialog(Wide(n.label), L"All files\0*.*\0", L"");
+    if (out.empty()) return;
+    S.bridge.Request("extract", "\"node\":" + std::to_string(n.bid) + ",\"out\":" + json::Quote(Utf8(out)), [out](BridgeResponse& r) {
+        S.status = r.ok ? "Extracted: " + Utf8(out) + " (" + FmtBytes(r.head["written"].i64()) + ")" : "Extract failed: " + r.error;
+    });
+}
+void SaveObj() {
+    if (S.pv.node < 0 || S.mesh.empty()) return;
+    std::wstring out = SaveDialog(Wide(S.nodes[S.pv.node].label + "_lod" + std::to_string(S.lod) + ".obj"), L"Wavefront OBJ (*.obj)\0*.obj\0", L"obj");
+    if (out.empty()) return;
+    S.status = S.mesh.SaveObj(out) ? "Saved: " + Utf8(out) : "Could not save OBJ.";
+}
+void SaveTexPng() {
+    if (S.texRgba.empty() || S.pv.textures.empty()) return;
+    std::string name = S.pv.textures[std::clamp(S.texSel, 0, (int)S.pv.textures.size() - 1)].name;
+    std::wstring out = SaveDialog(Wide(name + ".png"), L"PNG image (*.png)\0*.png\0", L"png");
+    if (out.empty()) return;
+    S.status = SavePNG(out, S.texW, S.texH, S.texRgba.data()) ? "Saved: " + Utf8(out) : "Could not save PNG.";
+}
+
+// ------------------------------------------------------------------ sol panel: ağaç
+bool Matches(int i, const std::string& q) { return Lower(S.nodes[i].label).find(q) != std::string::npos; }
+bool SubtreeMatch(int i, const std::string& q, std::vector<int>& out) {
+    // filtre: yüklenmiş düğümler arasında eşleşenler ve ataları
+    size_t mark = out.size();
+    out.push_back(i);
+    bool any = Matches(i, q);
+    if (S.nodes[i].loaded) for (int k : S.nodes[i].kids) any |= SubtreeMatch(k, q, out);
+    if (!any) out.resize(mark);
+    return any;
+}
+void Flatten(int i, std::vector<int>& out) {
+    out.push_back(i);
+    if (S.nodes[i].open && S.nodes[i].loaded) for (int k : S.nodes[i].kids) Flatten(k, out);
+}
+void RebuildRows() {
+    S.rows.clear();
+    std::string q = Lower(S.filter);
+    if (q.empty()) for (int r : S.roots) Flatten(r, S.rows);
+    else for (int r : S.roots) SubtreeMatch(r, q, S.rows);
+    S.rowsDirty = false;
+}
+void Toggle(int i) {
+    Node& n = S.nodes[i];
+    if (n.kind == K_MEMBER) return;
+    n.open = !n.open;
+    if (n.open) LoadChildren(i);
+    S.rowsDirty = true;
+}
+ImU32 KindColor(const Node& n) {
+    switch (n.kind) {
+    case K_ROOT: return IM_COL32(232, 178, 82, 255);
+    case K_FOLDER: return IM_COL32(200, 170, 110, 255);
+    case K_ARCHIVE: return IM_COL32(150, 130, 230, 255);
+    }
+    if (n.version >= 2 && n.version <= 4) return IM_COL32(90, 200, 150, 255);
+    if (n.version == 5) return IM_COL32(90, 170, 255, 255);
+    return IM_COL32(140, 146, 156, 255);
+}
+void DrawRows(const std::vector<int>& rows, bool tree) {
+    std::vector<int> needType;
+    ImGuiTableFlags tf = ImGuiTableFlags_ScrollY | ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerV | ImGuiTableFlags_SizingFixedFit | ImGuiTableFlags_Resizable;
+    if (!ImGui::BeginTable(tree ? "tree" : "results", 4, tf, ImVec2(0, 0))) return;
+    ImGui::TableSetupScrollFreeze(0, 1);
+    ImGui::TableSetupColumn("Name", ImGuiTableColumnFlags_WidthStretch);
+    ImGui::TableSetupColumn("Type", 0, 62);
+    ImGui::TableSetupColumn("Size", 0, 62);
+    ImGui::TableSetupColumn("Ver", 0, 24);
+    ImGui::TableHeadersRow();
+    // klavye
+    int selRow = -1;
+    for (int r = 0; r < (int)rows.size(); r++) if (rows[r] == S.sel) { selRow = r; break; }
+    if (ImGui::IsWindowFocused(ImGuiFocusedFlags_ChildWindows) && !ImGui::GetIO().WantTextInput && !rows.empty()) {
+        int d = ImGui::IsKeyPressed(ImGuiKey_DownArrow) ? 1 : ImGui::IsKeyPressed(ImGuiKey_UpArrow) ? -1 : ImGui::IsKeyPressed(ImGuiKey_PageDown) ? 20 : ImGui::IsKeyPressed(ImGuiKey_PageUp) ? -20 : 0;
+        if (d) { int n = std::clamp(selRow < 0 ? 0 : selRow + d, 0, (int)rows.size() - 1); SelectNode(rows[n]); selRow = n; }
+        if (tree && selRow >= 0) {
+            Node& n = S.nodes[rows[selRow]];
+            if (ImGui::IsKeyPressed(ImGuiKey_RightArrow) && n.kind != K_MEMBER && !n.open) Toggle(rows[selRow]);
+            if (ImGui::IsKeyPressed(ImGuiKey_LeftArrow)) {
+                if (n.open) Toggle(rows[selRow]);
+                else if (n.parent >= 0) SelectNode(n.parent);
+            }
+        }
+    }
+    float rh = ImGui::GetTextLineHeightWithSpacing();
+    if (S.scrollToSel && selRow >= 0) {
+        float y = selRow * rh, top = ImGui::GetScrollY(), hh = ImGui::GetWindowHeight() - rh * 3;
+        if (y < top) ImGui::SetScrollY(y); else if (y > top + hh) ImGui::SetScrollY(y - hh);
+        S.scrollToSel = false;
+    }
+    ImGuiListClipper clip; clip.Begin((int)rows.size());
+    while (clip.Step()) for (int r = clip.DisplayStart; r < clip.DisplayEnd; r++) {
+        int i = rows[r]; Node& n = S.nodes[i];
+        ImGui::TableNextRow(); ImGui::TableNextColumn();
+        ImGui::PushID(i);
+        float x0 = ImGui::GetCursorPosX();
+        float indent = tree ? n.depth * 14.0f : 0;
+        if (ImGui::Selectable("##row", i == S.sel, ImGuiSelectableFlags_SpanAllColumns | ImGuiSelectableFlags_AllowDoubleClick | ImGuiSelectableFlags_AllowOverlap)) {
+            ImVec2 mp = ImGui::GetIO().MousePos; float itemX = ImGui::GetItemRectMin().x;
+            bool onArrow = tree && mp.x < itemX + indent + 16 && mp.x >= itemX + indent - 2;
+            if (onArrow || ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) Toggle(i);
+            if (!onArrow) { SelectNode(i); S.scrollToSel = false; }
+        }
+        if (ImGui::IsItemHovered() && ImGui::GetIO().KeyCtrl) ImGui::SetTooltip("%s", n.path.c_str());
+        if (ImGui::BeginPopupContextItem("ctx")) {
+            if (n.kind == K_MEMBER) {
+                if (ImGui::MenuItem("Preview")) SelectNode(i);
+                if (ImGui::MenuItem("Extract raw...")) { SelectNode(i); ExtractRaw(); }
+            } else if (ImGui::MenuItem(n.open ? "Collapse" : "Expand")) Toggle(i);
+            if (ImGui::MenuItem("Copy path")) ImGui::SetClipboardText(n.path.c_str());
+            ImGui::EndPopup();
+        }
+        ImGui::SameLine(); ImGui::SetCursorPosX(x0 + indent);
+        ImDrawList* dl = ImGui::GetWindowDrawList();
+        ImVec2 p = ImGui::GetCursorScreenPos(); float th = ImGui::GetTextLineHeight();
+        if (tree && n.kind != K_MEMBER) {
+            ImU32 c = IM_COL32(160, 166, 176, 255);
+            float cx = p.x + 6, cy = p.y + th / 2;
+            if (n.open) dl->AddTriangleFilled(ImVec2(cx - 4, cy - 2), ImVec2(cx + 4, cy - 2), ImVec2(cx, cy + 3), c);
+            else dl->AddTriangleFilled(ImVec2(cx - 2, cy - 4), ImVec2(cx - 2, cy + 4), ImVec2(cx + 3, cy), c);
+        }
+        float ix = p.x + (tree ? 16 : 0);
+        dl->AddRectFilled(ImVec2(ix, p.y + th / 2 - 4), ImVec2(ix + 8, p.y + th / 2 + 4), KindColor(n), n.kind == K_MEMBER ? 1.0f : 2.0f);
+        ImGui::SetCursorScreenPos(ImVec2(ix + 13, p.y));
+        if (tree) ImGui::TextUnformatted(n.label.c_str());
+        else ImGui::TextUnformatted(n.path.c_str());
+        if (!n.alias.empty()) { ImGui::SameLine(); ImGui::TextColored(C_ACC, "%s", n.alias.c_str()); }
+        if (n.loading) { ImGui::SameLine(); ImGui::TextColored(C_DIM, "..."); }
+        ImGui::TableNextColumn();
+        if (n.type.empty() && n.kind == K_MEMBER) { if (!n.typeAsked) needType.push_back(i); ImGui::TextColored(C_DIM, "-"); }
+        else ImGui::TextColored(C_DIM, "%s", n.type.c_str());
+        ImGui::TableNextColumn(); if (n.size >= 0) ImGui::TextColored(C_DIM, "%s", FmtBytes(n.size).c_str());
+        ImGui::TableNextColumn(); if (n.version >= 0) ImGui::TextColored(C_DIM, "%d", n.version);
+        ImGui::PopID();
+    }
+    ImGui::EndTable();
+    if (!needType.empty()) {
+        std::string ids;
+        for (int i : needType) { S.nodes[i].typeAsked = true; ids += (ids.empty() ? "" : ",") + std::to_string(S.nodes[i].bid); }
+        std::map<int, int> back; for (int i : needType) back[S.nodes[i].bid] = i;
+        S.bridge.Request("types", "\"nodes\":[" + ids + "]", [back](BridgeResponse& r) {
+            if (!r.ok) return;
+            for (auto& [k, v] : r.head["types"].obj) {
+                auto it = back.find(atoi(k.c_str()));
+                if (it != back.end() && it->second < (int)S.nodes.size()) S.nodes[it->second].type = v.str();
+            }
+        });
+    }
+}
+
+void RunSearch() {
+    if (!S.search[0] || S.searching) return;
+    S.searching = true; S.searchMode = true; S.searchInfo = "Searching... (the first search builds the name index, ~10-30 s)";
+    std::string q = S.search;
+    S.bridge.Request("search", "\"text\":" + json::Quote(q), [q](BridgeResponse& r) {
+        S.searching = false;
+        if (!r.ok) { S.searchInfo = "Search error: " + r.error; return; }
+        S.results.clear();
+        for (auto& row : r.head["rows"].arr) {
+            Node n; n.path = row["path"].str();
+            size_t sl = n.path.rfind('/'); n.label = sl == std::string::npos ? n.path : n.path.substr(sl + 1);
+            n.size = row["size"].isNum() ? row["size"].i64() : -1; n.version = row["version"].isNum() ? row["version"].i32() : -1;
+            n.kind = K_MEMBER; n.typeAsked = true; n.type = n.version >= 0 ? "res.v" + std::to_string(n.version) : "";
+            n.bid = -1;
+            S.nodes.push_back(std::move(n)); S.results.push_back((int)S.nodes.size() - 1);
+        }
+        char b[160]; snprintf(b, sizeof b, "\"%s\": %d results%s (%s names indexed)", q.c_str(), (int)S.results.size(),
+                              S.results.size() >= 5000 ? " (first 5000)" : "", std::to_string(r.head["total_indexed"].i64()).c_str());
+        S.searchInfo = b;
+    }, "search");
+}
+
+void DrawLeft() {
+    auto st = S.bridge.state();
+    if (st == Bridge::Failed) {
+        ImGui::PushTextWrapPos(0); ImGui::TextColored(C_BAD, "The OpenVI bridge is not running:\n%s", S.bridge.error().c_str()); ImGui::PopTextWrapPos();
+        if (ImGui::Button("Settings...")) S.settingsOpen = true;
+        ImGui::SameLine(); if (ImGui::Button("Retry")) StartBridge();
+        return;
+    }
+    if (st == Bridge::Starting || st == Bridge::Off) { ImGui::TextColored(C_DIM, "Starting OpenVI (loading the name table)..."); return; }
+
+    ImGui::SetNextItemWidth(-1);
+    if (ImGui::InputTextWithHint("##q", "Search all archives (Enter): ambulance, vehicles_...", S.search, sizeof S.search, ImGuiInputTextFlags_EnterReturnsTrue)) RunSearch();
+    if (S.searchMode) {
+        if (ImGui::SmallButton("< Back to tree")) S.searchMode = false;
+        ImGui::SameLine(); ImGui::TextColored(S.searching ? C_WARN : C_DIM, "%s", S.searchInfo.c_str());
+        DrawRows(S.results, false);
+        return;
+    }
+    ImGui::SetNextItemWidth(-1);
+    if (ImGui::InputTextWithHint("##f", "Filter expanded folders", S.filter, sizeof S.filter)) S.rowsDirty = true;
+    if (S.rowsDirty) RebuildRows();
+    DrawRows(S.rows, true);
+}
+
+// ------------------------------------------------------------------ orta: sekmeler
+void DrawInfo() {
+    Preview& p = S.pv;
+    if (S.sel < 0) { ImGui::TextColored(C_DIM, "Pick an item on the left."); return; }
+    Node& n = S.nodes[S.sel];
+    if (n.kind != K_MEMBER) {
+        ImGui::Text("%s", n.path.c_str());
+        ImGui::TextColored(C_DIM, "%s%s", n.kind == K_ROOT ? "archive" : n.kind == K_FOLDER ? "folder" : "nested archive (rpf9)",
+                           n.size >= 0 ? (", " + FmtBytes(n.size)).c_str() : "");
+        if (n.loaded) ImGui::TextColored(C_DIM, "%d items", (int)n.kids.size());
+        return;
+    }
+    if (p.loading) { ImGui::TextColored(C_DIM, "Loading..."); return; }
+    if (!p.error.empty()) { ImGui::PushTextWrapPos(0); ImGui::TextColored(C_BAD, "%s", p.error.c_str()); ImGui::PopTextWrapPos(); return; }
+    if (ImGui::BeginTable("inf", 2, ImGuiTableFlags_RowBg | ImGuiTableFlags_SizingFixedFit)) {
+        ImGui::TableSetupColumn("k", 0, 160); ImGui::TableSetupColumn("v", ImGuiTableColumnFlags_WidthStretch);
+        size_t s = 0; bool first = true;
+        while (s < p.info.size()) {
+            size_t e = p.info.find('\n', s); if (e == std::string::npos) e = p.info.size();
+            std::string line = p.info.substr(s, e - s); s = e + 1;
+            if (first) { KV("path", "%s", line.c_str()); first = false; continue; }
+            size_t c = line.find(": ");
+            if (c == std::string::npos) KV("", "%s", line.c_str()); else KV(line.substr(0, c).c_str(), "%s", line.substr(c + 2).c_str());
+        }
+        ImGui::EndTable();
+    }
+    if (!p.errors.empty()) {
+        SectionTitle("DECODER ERRORS");
+        for (auto& [k, v] : p.errors) { ImGui::TextColored(C_WARN, "%s:", k.c_str()); ImGui::SameLine(); ImGui::TextWrapped("%s", v.c_str()); }
+    }
+}
+
+void DrawHex() {
+    Preview& p = S.pv;
+    if (!p.ready) { ImGui::TextColored(C_DIM, p.loading ? "Loading..." : "Pick a member."); return; }
+    ImGui::AlignTextToFramePadding(); ImGui::TextColored(C_DIM, "Go to"); ImGui::SameLine(); ImGui::SetNextItemWidth(110);
+    if (ImGui::InputTextWithHint("##go", "0x1A00", S.hexGo, sizeof S.hexGo, ImGuiInputTextFlags_EnterReturnsTrue)) S.hexJump = (int)(strtoull(S.hexGo, nullptr, 16) / 16);
+    ImGui::SameLine(); ImGui::TextColored(C_DIM, "First %s of the decoded data (total %s)", FmtBytes(p.head.size()).c_str(), FmtBytes(p.size).c_str());
+    ImGui::BeginChild("hex", ImVec2(0, 0), ImGuiChildFlags_Borders, ImGuiWindowFlags_HorizontalScrollbar);
+    PushMono();
+    float lh = ImGui::GetTextLineHeightWithSpacing();
+    if (S.hexJump >= 0) { ImGui::SetScrollY(S.hexJump * lh); S.hexJump = -1; }
+    int lines = (int)((p.head.size() + 15) / 16);
+    ImGuiListClipper clip; clip.Begin(lines, lh);
+    while (clip.Step()) for (int L = clip.DisplayStart; L < clip.DisplayEnd; L++) {
+        size_t o = (size_t)L * 16; char hx[64] = {}, tx[17] = {}; int q = 0;
+        for (int k = 0; k < 16; k++) {
+            if (o + k < p.head.size()) { uint8_t b = p.head[o + k]; q += snprintf(hx + q, sizeof hx - q, "%02X ", b); tx[k] = (b >= 32 && b < 127) ? (char)b : '.'; }
+            else { q += snprintf(hx + q, sizeof hx - q, "   "); tx[k] = ' '; }
+            if (k == 7) hx[q++] = ' ';
+        }
+        ImGui::TextColored(C_DIM, "%08llX", (unsigned long long)o); ImGui::SameLine();
+        ImGui::TextUnformatted(hx); ImGui::SameLine();
+        ImGui::TextColored(ImVec4(.62f, .72f, .83f, 1), "%s", tx);
+    }
+    PopMono();
+    ImGui::EndChild();
+}
+
+std::string Scalar(const json::Value& v) {
+    char b[64];
+    switch (v.type) {
+    case json::Value::Null: return "null";
+    case json::Value::Bool: return v.b ? "true" : "false";
+    case json::Value::Number:
+        if (v.n == floor(v.n) && fabs(v.n) < 1e15) snprintf(b, sizeof b, "%lld", (long long)v.n); else snprintf(b, sizeof b, "%.6g", v.n);
+        return b;
+    case json::Value::String: return "\"" + v.s + "\"";
+    default: return "";
+    }
+}
+bool IsSmallNumberArray(const json::Value& v) {
+    if (!v.isArr() || v.arr.empty() || v.arr.size() > 6) return false;
+    for (auto& x : v.arr) if (!x.isNum()) return false;
+    return true;
+}
+void JsonNode(const char* key, const json::Value& v) {
+    ImGuiTreeNodeFlags leaf = ImGuiTreeNodeFlags_Leaf | ImGuiTreeNodeFlags_NoTreePushOnOpen | ImGuiTreeNodeFlags_SpanAvailWidth;
+    if (v.isObj() || (v.isArr() && !IsSmallNumberArray(v))) {
+        char lbl[64];
+        snprintf(lbl, sizeof lbl, v.isObj() ? "{%d}" : "[%d]", (int)v.size());
+        bool open = ImGui::TreeNodeEx((const void*)&v, ImGuiTreeNodeFlags_SpanAvailWidth, "%s", key);
+        ImGui::SameLine(); ImGui::TextColored(C_DIM, "%s", lbl);
+        if (open) {
+            if (v.isObj()) for (auto& [k, c] : v.obj) JsonNode(k.c_str(), c);
+            else {
+                int& lim = S.arrayLimit.try_emplace(&v, 200).first->second;
+                int n = std::min((int)v.arr.size(), lim);
+                for (int i = 0; i < n; i++) { char k[24]; snprintf(k, sizeof k, "%d", i); ImGui::PushID(i); JsonNode(k, v.arr[i]); ImGui::PopID(); }
+                if (n < (int)v.arr.size()) { ImGui::PushID("more"); if (ImGui::SmallButton(("+" + std::to_string(std::min(1000, (int)v.arr.size() - n)) + " more").c_str())) lim += 1000; ImGui::PopID(); }
+            }
+            ImGui::TreePop();
+        }
+        return;
+    }
+    std::string val;
+    if (v.isArr()) { val = "["; for (size_t i = 0; i < v.arr.size(); i++) val += (i ? ", " : "") + Scalar(v.arr[i]); val += "]"; }
+    else val = Scalar(v);
+    ImGui::TreeNodeEx((const void*)&v, leaf, "%s", key);
+    ImGui::SameLine(); ImGui::TextColored(v.isStr() ? ImVec4(.62f, .82f, .62f, 1) : ImVec4(.62f, .72f, .9f, 1), "%s", val.c_str());
+}
+void DrawDecoded() {
+    Preview& p = S.pv;
+    if (!p.ready) { ImGui::TextColored(C_DIM, p.loading ? "Loading..." : "Pick a member."); return; }
+    if (p.decodedText.empty()) {
+        auto it = p.errors.find("decoded");
+        if (it != p.errors.end()) ImGui::TextColored(C_BAD, "Could not decode: %s", it->second.c_str());
+        else ImGui::TextColored(C_DIM, "No reader for this member.");
+        return;
+    }
+    if (!p.decodedParsed) {
+        p.decodedParsed = true;
+        try { p.decoded = json::Parse(p.decodedText); p.decodedOk = true; } catch (...) { p.decodedOk = false; }   // kesilmiş büyük metin
+    }
+    ImGui::Checkbox("Show as text", &S.decodedAsText);
+    ImGui::SameLine(); if (ImGui::SmallButton("Copy")) ImGui::SetClipboardText(p.decodedText.c_str());
+    if (!p.decodedOk && !S.decodedAsText) { ImGui::SameLine(); ImGui::TextColored(C_WARN, "(output was truncated; showing text instead of a tree)"); }
+    ImGui::BeginChild("dec", ImVec2(0, 0), ImGuiChildFlags_Borders, ImGuiWindowFlags_HorizontalScrollbar);
+    PushMono();
+    if (S.decodedAsText || !p.decodedOk) ImGui::InputTextMultiline("##dt", (char*)p.decodedText.c_str(), p.decodedText.size() + 1, ImVec2(-1, -1), ImGuiInputTextFlags_ReadOnly);
+    else if (p.decoded.isObj()) for (auto& [k, c] : p.decoded.obj) JsonNode(k.c_str(), c);
+    else if (p.decoded.isArr()) JsonNode("root", p.decoded);
+    else ImGui::TextUnformatted(Scalar(p.decoded).c_str());
+    PopMono();
+    ImGui::EndChild();
+}
+
+void DrawText() {
+    Preview& p = S.pv;
+    if (!p.ready) { ImGui::TextColored(C_DIM, p.loading ? "Loading..." : "Pick a member."); return; }
+    if (p.text.empty()) { ImGui::TextColored(C_DIM, "Not text."); return; }
+    PushMono();
+    ImGui::InputTextMultiline("##tx", (char*)p.text.c_str(), p.text.size() + 1, ImVec2(-1, -1), ImGuiInputTextFlags_ReadOnly);
+    PopMono();
+}
+
+void DrawTextures() {
+    Preview& p = S.pv;
+    if (!p.ready) { ImGui::TextColored(C_DIM, p.loading ? "Loading..." : "Pick a member."); return; }
+    if (p.textures.empty()) { auto it = p.errors.find("textures"); ImGui::TextColored(it != p.errors.end() ? C_BAD : C_DIM, "%s", it != p.errors.end() ? it->second.c_str() : "This member is not a texture dictionary."); return; }
+    RequestTexture();
+    float listW = 250;
+    ImGui::BeginChild("tl", ImVec2(listW, 0), ImGuiChildFlags_Borders);
+    for (int i = 0; i < (int)p.textures.size(); i++) {
+        auto& t = p.textures[i];
+        char b[256]; snprintf(b, sizeof b, "%s##t%d", t.name.c_str(), i);
+        if (ImGui::Selectable(b, i == S.texSel)) { S.texSel = i; RequestTexture(); }
+        ImGui::SameLine(listW - 90); ImGui::TextColored(C_DIM, "%dx%d", t.w, t.h);
+    }
+    if (ImGui::IsWindowFocused() && !ImGui::GetIO().WantTextInput) {
+        int d = ImGui::IsKeyPressed(ImGuiKey_DownArrow) ? 1 : ImGui::IsKeyPressed(ImGuiKey_UpArrow) ? -1 : 0;
+        if (d) { S.texSel = std::clamp(S.texSel + d, 0, (int)p.textures.size() - 1); RequestTexture(); }
+    }
+    ImGui::EndChild();
+    ImGui::SameLine();
+    ImGui::BeginChild("tv", ImVec2(0, 0));
+    ImGui::SetNextItemWidth(85); ImGui::Combo("##bg", &S.texBg, "Checker\0Black\0Gray\0White\0");
+    ImGui::SameLine(); if (ImGui::Button("Fit")) S.fitNext = true;
+    ImGui::SameLine(); bool one = ImGui::Button("1:1");
+    ImGui::SameLine(); ImGui::BeginDisabled(S.texRgba.empty()); if (ImGui::Button("Save PNG")) SaveTexPng(); ImGui::EndDisabled();
+    ImGui::SameLine(); ImGui::TextColored(C_DIM, "%d%%", (int)std::lround(S.zoom * 100));
+    ImVec2 p0 = ImGui::GetCursorScreenPos(), sz = ImGui::GetContentRegionAvail();
+    if (sz.x < 10 || sz.y < 10) { ImGui::EndChild(); return; }
+    ImGui::InvisibleButton("##tvp", sz, ImGuiButtonFlags_MouseButtonLeft | ImGuiButtonFlags_MouseButtonMiddle);
+    bool hovered = ImGui::IsItemHovered();
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    dl->PushClipRect(p0, ImVec2(p0.x + sz.x, p0.y + sz.y), true);
+    if (S.texBg == 0) {
+        dl->AddRectFilled(p0, ImVec2(p0.x + sz.x, p0.y + sz.y), IM_COL32(31, 34, 39, 255));
+        const float s = 10;
+        for (float y = 0; y < sz.y; y += s) for (float x = (fmodf(y / s, 2) < 1 ? 0 : s); x < sz.x; x += 2 * s)
+            dl->AddRectFilled(ImVec2(p0.x + x, p0.y + y), ImVec2(p0.x + x + s, p0.y + y + s), IM_COL32(42, 45, 51, 255));
+    } else dl->AddRectFilled(p0, ImVec2(p0.x + sz.x, p0.y + sz.y), S.texBg == 1 ? IM_COL32(0, 0, 0, 255) : S.texBg == 2 ? IM_COL32(128, 128, 128, 255) : IM_COL32_WHITE);
+    if (S.tex.srv) {
+        float dw = (float)S.texW, dh = (float)S.texH;
+        if (S.fitNext) {
+            S.zoom = std::min(1.0f, std::min((sz.x - 20) / dw, (sz.y - 20) / dh)); if (S.zoom <= 0) S.zoom = 1;
+            S.panX = (sz.x - dw * S.zoom) / 2; S.panY = (sz.y - dh * S.zoom) / 2; S.fitNext = false;
+        }
+        if (one) { S.zoom = 1; S.panX = (sz.x - dw) / 2; S.panY = (sz.y - dh) / 2; }
+        ImVec2 m = ImGui::GetIO().MousePos;
+        if (hovered && ImGui::GetIO().MouseWheel != 0) {
+            float f = ImGui::GetIO().MouseWheel > 0 ? 1.15f : 1 / 1.15f, nz = std::clamp(S.zoom * f, 0.05f, 64.0f);
+            float cx = m.x - p0.x, cy = m.y - p0.y;
+            S.panX = cx - (cx - S.panX) * nz / S.zoom; S.panY = cy - (cy - S.panY) * nz / S.zoom; S.zoom = nz;
+        }
+        if (ImGui::IsItemActive() && ImGui::IsMouseDragging(ImGuiMouseButton_Left, 0)) { S.panX += ImGui::GetIO().MouseDelta.x; S.panY += ImGui::GetIO().MouseDelta.y; }
+        if (hovered && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) S.fitNext = true;
+        ImVec2 a(p0.x + S.panX, p0.y + S.panY), b(a.x + dw * S.zoom, a.y + dh * S.zoom);
+        dl->AddImage(S.tex.Ref(), a, b);
+        dl->AddRect(ImVec2(a.x - 1, a.y - 1), ImVec2(b.x + 1, b.y + 1), IM_COL32(0, 0, 0, 120));
+        if (hovered) {
+            int u = (int)floorf((m.x - a.x) / S.zoom), v = (int)floorf((m.y - a.y) / S.zoom);
+            if (u >= 0 && v >= 0 && u < S.texW && v < S.texH) {
+                const uint8_t* px = &S.texRgba[((size_t)v * S.texW + u) * 4];
+                char t[96]; snprintf(t, sizeof t, "x %d  y %d   R %d  G %d  B %d  A %d", u, v, px[0], px[1], px[2], px[3]);
+                ImVec2 ts = ImGui::CalcTextSize(t), q(p0.x + sz.x - ts.x - 14, p0.y + sz.y - ts.y - 12);
+                dl->AddRectFilled(ImVec2(q.x - 6, q.y - 4), ImVec2(q.x + ts.x + 6, q.y + ts.y + 4), IM_COL32(0, 0, 0, 190), 4);
+                dl->AddText(q, IM_COL32(230, 230, 230, 255), t);
+            }
+        }
+    }
+    if (S.texLoading) CenterMessage(dl, p0, sz, "Decoding texture...", IM_COL32(200, 205, 215, 255));
+    else if (!S.texErr.empty()) CenterMessage(dl, p0, sz, S.texErr, IM_COL32(230, 100, 107, 255));
+    dl->PopClipRect();
+    ImGui::EndChild();
+}
+
+// ------------------------------------------------------------------ world
+// Batch LODs ("x_batchlod", "y_batch_slod" instances) stand in for many small props at a distance; their records
+// carry only an outer lodDist, so without a near limit they draw on top of the props themselves. A batchlod starts
+// where its prop ("x") ends, a batch_slod where the batchlods whose names it begins ("y...") end. Batch LODs with no
+// such match (generic "prop_box_regiontint_batch_slod" stand-ins, ~250k instances) start at 0.3 of their own
+// lodDist, the median ratio of the matched ones (0.26 batchlod, 0.30 batch_slod).
+// The names come in several spellings, so the kind (1 batchlod, 2 batch_slod, 0 neither) and x / y are read here.
+static int BatchKind(const std::string& nm, std::string& stem) {
+    static const struct { const char* t; int kind; } kEnds[] = {
+        {"_batchlod", 1}, {"_batch_lod", 1}, {"_batch_slod", 2}, {"_batchslod", 2}, {"_bathchslod", 2}, {"_batch_sslod", 2}, {"_batch_slo", 2}};
+    for (auto& e : kEnds) {
+        size_t n = strlen(e.t);
+        if (nm.size() > n && nm.compare(nm.size() - n, n, e.t) == 0) { stem = nm.substr(0, nm.size() - n); return e.kind; }
+    }
+    if (nm.compare(0, 11, "batch_slod_") == 0) { stem = nm.substr(11); return 2; }
+    if (nm.compare(0, 5, "prop_") == 0 && nm.size() > 10 && nm.compare(nm.size() - 5, 5, "_slod") == 0) { stem = nm.substr(0, nm.size() - 5); return 2; }
+    return 0;
+}
+static void BatchLodBands(std::vector<WorldEntity>& ents, std::vector<WorldModel>& models) {
+    auto base = [](const std::string& p) { size_t s = p.find_last_of('/'); return s == std::string::npos ? p : p.substr(s + 1); };
+    auto ends = [](const std::string& s, const char* t) { size_t n = strlen(t); return s.size() > n && s.compare(s.size() - n, n, t) == 0; };
+    std::vector<std::string> names(models.size());
+    for (size_t i = 0; i < models.size(); i++) names[i] = base(models[i].path);
+    std::vector<int> kind(models.size()); std::vector<std::string> stem(models.size());
+    for (size_t i = 0; i < models.size(); i++) kind[i] = BatchKind(names[i], stem[i]);
+    std::unordered_map<std::string, float> reach, batchReach;     // model name -> largest lodDist of its users
+    std::vector<float> most(models.size(), -1.0f);
+    std::mutex join;
+    ParallelRanges(ents.size(), [&](size_t from, size_t to) {
+        std::vector<float> mine(models.size(), -1.0f);
+        for (size_t i = from; i < to; i++) if (ents[i].model >= 0) mine[ents[i].model] = std::max(mine[ents[i].model], ents[i].lodDist);
+        std::lock_guard<std::mutex> l(join);
+        for (size_t i = 0; i < mine.size(); i++) most[i] = std::max(most[i], mine[i]);
+    });
+    for (size_t i = 0; i < models.size(); i++) {
+        if (most[i] < 0) continue;
+        float& r = kind[i] == 1 ? batchReach[stem[i]] : reach[names[i]];
+        r = std::max(r, most[i]);
+    }
+    std::vector<float> nearOf(models.size(), 0.0f);
+    for (size_t i = 0; i < models.size(); i++) {
+        const std::string& pre = stem[i];
+        if (kind[i] == 1) {
+            auto it = reach.find(pre);
+            if (it != reach.end()) nearOf[i] = it->second;
+        } else if (kind[i] == 2) {
+            for (auto& [b, r] : batchReach) if (b.compare(0, pre.size(), pre) == 0) nearOf[i] = std::max(nearOf[i], r);
+            if (nearOf[i] <= 0) {                                  // no batchlod between it and the prop
+                auto it = reach.find(pre);
+                if (it != reach.end()) nearOf[i] = it->second;
+            }
+        }
+    }
+    // x_imposter: a few flat cards standing in for the plant x far away. Each instance sits where an instance of x
+    // does and only carries its outer lodDist (e.g. 275 against x's 80): it starts where x ends, so its near limit
+    // is its own lodDist scaled by x's / its own (instance scale changes both alike).
+    std::vector<float> impRatio(models.size(), 0.0f);
+    for (size_t i = 0; i < models.size(); i++) {
+        const std::string& nm = names[i];
+        if (!ends(nm, "_imposter")) continue;
+        auto b = reach.find(nm.substr(0, nm.size() - 9)), me = reach.find(nm);
+        if (b != reach.end() && me != reach.end() && me->second > 0) impRatio[i] = b->second / me->second;
+    }
+    for (auto& e : ents) {
+        if (!e.hasM || e.model < 0 || impRatio[e.model] <= 0) continue;
+        float nearD = e.lodDist * impRatio[e.model];
+        if (nearD < e.lodDist) e.nearDist = nearD;
+    }
+    for (size_t i = 0; i < models.size(); i++) models[i].batch = kind[i] != 0;
+    // invisible helpers of the game: untextured shells for its global illumination, rain, effects, shadows and
+    // collision (x_gi_proxy ...). Drawn, they cover the building they stand for. Other "proxy" models are real ones.
+    static const char* kHelpers[] = {"gi_proxy", "giproxy", "gi_occ_proxy", "rainfall_proxy", "rainfallproxy", "vfx_proxy", "vfx_drip_proxy",
+                                     "shadow_proxy", "_col_proxy", "fire_proxy", "fire_burning_proxy"};
+    std::vector<char> helper(models.size(), 0);
+    for (size_t i = 0; i < models.size(); i++)
+        for (const char* h : kHelpers) if (names[i].find(h) != std::string::npos) { helper[i] = 1; break; }
+    for (auto& e : ents) if (e.model >= 0 && (size_t)e.model < helper.size() && helper[e.model]) e.model = -1;
+    for (auto& e : ents) {
+        if (!e.hasM || e.model < 0 || !models[e.model].batch) continue;
+        float nearD = nearOf[e.model] > 0 ? nearOf[e.model] : 0.3f * e.lodDist;
+        if (nearD < e.lodDist) e.nearDist = nearD;
+    }
+}
+
+// testing aid: TTPF_START_LOG=<file> gets the seconds since the program's start at which each step of opening the map was done
+static void StartLog(const char* what) {
+    static FILE* f = [] { const char* v = getenv("TTPF_START_LOG"); return v ? fopen(v, "w") : nullptr; }();
+    if (!f) return;
+    FILETIME a, b, c, d, n; GetProcessTimes(GetCurrentProcess(), &a, &b, &c, &d); GetSystemTimeAsFileTime(&n);
+    auto t = [](FILETIME x) { return ((uint64_t)x.dwHighDateTime << 32 | x.dwLowDateTime) / 1e7; };
+    fprintf(f, "%6.2f  %s\n", t(n) - t(a), what); fflush(f);
+}
+
+void LoadWorld(bool rebuild) {
+    StartLog("bridge ready");
+    if (S.worldLoading) return;
+    if (!S.worldTile[0]) snprintf(S.worldTile, sizeof S.worldTile, "%s", kDefaultTile);
+    S.worldLoading = true; S.worldErr.clear(); S.worldGen++; S.worldInflight = 0;
+    for (auto& v : S.loaderModels) v.clear();
+    int g = S.worldGen;
+    std::string args = "\"tile\":" + json::Quote(S.worldTile) + (rebuild ? ",\"rebuild\":true" : "");
+    auto later = [] {       // what the map can do without for a moment: asked for after it
+    if (!S.world.HasWaterMap()) S.bridge.Request("world_water", "", [](BridgeResponse& r) {
+        if (r.ok) S.world.SetWaterMap(r.bin.data(), r.bin.size(), (int)r.head["width"].i64(), (int)r.head["height"].i64());
+    });
+    if (S.world.lamps.empty()) S.bridge.Request("lights", "", [](BridgeResponse& r) {      // (searched for once: about 6 minutes)
+        if (r.ok) S.world.lamps.Set(r.bin.data(), r.bin.size(), (size_t)r.head["lights"].i64(), (size_t)r.head["cuts"].i64());
+    });
+    if (S.world.rooms.empty()) S.bridge.Request("rooms", "", [](BridgeResponse& r) {      // (searched for once: about 40 s)
+        if (!r.ok) return;
+        auto& w = S.world; w.timecycle.modifiers.clear();
+        for (auto& m : r.head["mods"].arr) {
+            Sky::Modifier x; x.name = m["name"].str();
+            for (auto& [k, v] : m["v"].obj) x.v[k] = (float)v.num();
+            w.timecycle.modifiers.push_back(std::move(x));
+        }
+        w.rooms.resize(r.bin.size() / sizeof(WorldView::Room));
+        if (!w.rooms.empty()) memcpy(w.rooms.data(), r.bin.data(), w.rooms.size() * sizeof(WorldView::Room));
+    });
+    };
+    if (S.world.timecycle.names().empty()) S.bridge.Request("timecycle", "", [](BridgeResponse& r) {
+        if (!r.ok) return;
+        auto& w = S.world; w.timecycle.Load(r.head);
+        char want[64] = "Sunny", t[16] = "";
+        GetEnvironmentVariableA("TTPF_WEATHER", want, sizeof want);          // testing aids
+        if (GetEnvironmentVariableA("TTPF_HOUR", t, sizeof t)) w.hour = (float)atof(t);
+        if (GetEnvironmentVariableA("TTPF_LOD", t, sizeof t)) w.lodScale = (float)atof(t);
+        for (size_t i = 0; i < w.timecycle.names().size(); i++) if (!_stricmp(w.timecycle.names()[i].c_str(), want)) w.weather = (int)i;
+    });
+    S.bridge.Request("world_tile", args, [g](BridgeResponse& reply) {
+        if (g != S.worldGen) return;
+        if (!reply.ok) { S.worldLoading = false; S.worldErr = reply.error; return; }
+        // 27 million records: put together on threads, the window stays alive
+        auto kept = std::make_shared<BridgeResponse>(std::move(reply));
+        const bool turned = S.world.invertRot;
+        S.worldBuild = std::async(std::launch::async, [kept, g, turned]() -> std::function<void()> {
+        BridgeResponse& r = *kept;
+        StartLog("map's index came");
+        std::vector<WorldModel> models;
+        for (auto& m : r.head["models"].arr) {
+            WorldModel wm; wm.path = m["path"].str(); wm.name = m["name"].str(); wm.drawable = (int)m["drawable"].i64(); wm.sign = m["sign"].str();
+            models.push_back(std::move(wm));
+        }
+        const size_t rec = 84;     // openvi_world.ENTITY: 17 floats + 4 ints
+        const size_t irec = 80;    // openvi_world.INSTANCE: 12 + 1 + 6 floats + 1 int
+        size_t n = (size_t)r.head["entities"].i64(), ni = (size_t)r.head["instances"].i64();
+        // the index comes as its cache file (mapped, read once) or, from older bridges, as the reply's data
+        struct Mapped {
+            HANDLE fh = INVALID_HANDLE_VALUE, mh = nullptr; void* view = nullptr; size_t size = 0;
+            void Open(const std::string& file) {
+                if (file.empty()) return;
+                fh = CreateFileW(Wide(file).c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+                LARGE_INTEGER fsz{};
+                if (fh != INVALID_HANDLE_VALUE && GetFileSizeEx(fh, &fsz) && fsz.QuadPart > 0) {
+                    mh = CreateFileMappingW(fh, nullptr, PAGE_READONLY, 0, 0, nullptr);
+                    if (mh) view = MapViewOfFile(mh, FILE_MAP_READ, 0, 0, 0);
+                    if (view) size = (size_t)fsz.QuadPart;
+                }
+            }
+            void Close() { if (view) UnmapViewOfFile(view); if (mh) CloseHandle(mh); if (fh != INVALID_HANDLE_VALUE) CloseHandle(fh); view = nullptr; mh = nullptr; fh = INVALID_HANDLE_VALUE; }
+        } index, inner, bulbs;
+        std::string file = r.head["file"].str();
+        const uint8_t* data = r.bin.data(); size_t size = r.bin.size();
+        if (!file.empty()) { index.Open(file); data = (const uint8_t*)index.view; size = index.size; }
+        // the interiors' entities, a file of their own: placed after the map's, before the instances
+        inner.Open(r.head["interiors"]["file"].str());
+        size_t nx = inner.view ? std::min((size_t)r.head["interiors"]["entities"].i64(), inner.size / rec) : 0;
+        // ... and the lamps' bulbs (openvi_lights.BULB): matrix, lodDist, box, model, colour, inside
+        const size_t brec = 88;
+        bulbs.Open(r.head["bulbs"]["file"].str());
+        size_t nb = bulbs.view ? std::min((size_t)r.head["bulbs"]["count"].i64(), bulbs.size / brec) : 0;
+        const size_t nmap = n, nrec = n + nx; n += nx + nb;
+        std::vector<uint32_t> bulbColour(nb);
+        auto unmap = [&] { index.Close(); inner.Close(); bulbs.Close(); };
+        if (!data || nmap * rec + ni * irec > size) { unmap(); return [file] { S.worldErr = file.empty() ? "short world data" : "could not read " + file; }; }
+        std::vector<WorldEntity> ents(n + ni);
+        std::vector<WorldEntitySrc> src(n);
+        ParallelRanges(nb, [&](size_t from, size_t to) { for (size_t i = from; i < to; i++) {
+            const uint8_t* b = (const uint8_t*)bulbs.view + i * brec;
+            WorldEntity& e = ents[nrec + i];
+            float f[19]; int32_t k[3];
+            memcpy(f, b, 76); memcpy(k, b + 76, 12);
+            memcpy(e.m, f, 48); e.hasM = true; e.inside = k[2] != 0;
+            e.lodDist = f[12]; e.childLod = 0; WorldInstanceBounds(e, f + 13, f + 16);
+            e.model = k[0] < (int)models.size() ? k[0] : -1; e.children = 0; e.lodLevel = 0; e.parent = -1;
+            bulbColour[i] = ((uint32_t)k[1] & 0xFFFFFFu) | (k[2] ? 2u : 1u) << 24;
+        } });
+        ParallelRanges(nrec, [&](size_t from, size_t to) { for (size_t i = from; i < to; i++) {
+            const uint8_t* b = i < nmap ? data + i * rec : (const uint8_t*)inner.view + (i - nmap) * rec;
+            WorldEntity& e = ents[i]; WorldEntitySrc& q = src[i];
+            float f[17]; int32_t k[4];
+            memcpy(f, b, 68); memcpy(k, b + 68, 16);
+            memcpy(q.pos, f, 12); memcpy(q.rot, f + 3, 16); q.sxy = f[7]; q.sz = f[8]; e.lodDist = f[9]; e.childLod = f[10];
+            memcpy(q.bmin, f + 11, 12); memcpy(q.bmax, f + 14, 12);
+            e.m[3] = f[0]; e.m[7] = f[1]; e.m[11] = f[2];       // the rest of m: Derive
+            e.model = k[0] < (int)models.size() ? k[0] : -1; e.children = k[1]; e.lodLevel = (int16_t)k[2]; e.parent = k[3];
+            e.inside = i >= nmap;
+        } });
+        ParallelRanges(ni, [&](size_t from, size_t to) { for (size_t i = from; i < to; i++) {
+            const uint8_t* b = data + nmap * rec + i * irec;
+            WorldEntity& e = ents[n + i];
+            float f[19]; int32_t mi;
+            memcpy(f, b, 76); memcpy(&mi, b + 76, 4);
+            // the 3x3 is stored transposed (inverted, like the entities' rotations): batch LODs of fences showed it
+            for (int rr = 0; rr < 3; rr++) { for (int c = 0; c < 3; c++) e.m[rr * 4 + c] = f[c * 4 + rr]; e.m[rr * 4 + 3] = f[rr * 4 + 3]; }
+            e.hasM = true;
+            e.lodDist = f[12]; e.childLod = 0;
+            WorldInstanceBounds(e, f + 13, f + 16);
+            e.model = mi < (int)models.size() ? mi : -1; e.children = 0; e.lodLevel = 6; e.parent = -1;
+        } });
+        unmap();
+        std::vector<uint8_t>().swap(r.bin);
+        for (auto& q : r.head["signs"].arr) {        // entities with texts of their own: a model each
+            size_t e = (size_t)q[0].i64(); int m = (int)q[1].i64();
+            if (e < n && m >= 0 && m < (int)models.size()) ents[e].model = m;
+        }
+        StartLog("records read");
+        BatchLodBands(ents, models);
+        StartLog("distance bands");
+        float mn[3], mx[3];
+        for (int a = 0; a < 3; a++) { mn[a] = (float)r.head["min"][a].num(); mx[a] = (float)r.head["max"][a].num(); }
+        if (r.head["area"].arr.size() == 2)          // home / outline: the tile itself, not every district map around it
+            for (int a = 0; a < 2; a++) { mn[a] = (float)r.head["area"][0][a].num(); mx[a] = (float)r.head["area"][1][a].num(); }
+        auto built = std::make_shared<WorldView>();
+        built->invertRot = turned;
+        built->SetWorld(std::move(ents), std::move(src), std::move(models), mn, mx);
+        built->bulbFirst = nrec; built->bulbs = std::move(bulbColour);
+        StartLog("tree and grid");
+        return [kept, built, g, n, ni, nx] {
+        if (g != S.worldGen) return;
+        BridgeResponse& r = *kept;
+        S.world.Adopt(*built);
+        StartLog("map there");
+        if (S.worldCamSet) S.world.SetCamera(S.worldCam[0], S.worldCam[1], S.worldCam[2], S.worldCam[3], S.worldCam[4]);
+        std::string gfile = r.head["grass_file"].str();
+        if (!gfile.empty()) S.world.SetGrassFile(Wide(gfile));
+        char t[160]; snprintf(t, sizeof t, "%zu entities, %zu instances, %zu models, %d maps%s", n, ni, S.world.models().size(),
+                              (int)r.head["maps"].i64(), r.head["cached"].boolean() ? " (index from cache)" : "");
+        S.worldInfo = t;
+        if (nx) S.worldInfo += ", " + std::to_string(r.head["interiors"]["count"].i64()) + " interiors";
+        if (S.world.grassBatches()) S.worldInfo += ", " + std::to_string(S.world.grassBatches()) + " grass batches";
+        std::string ds;
+        for (auto& d : r.head["districts"].arr) ds += (ds.empty() ? "" : ", ") + d.str();
+        if (!ds.empty()) S.worldInfo += "\ndistricts: " + ds;
+        };
+        });
+    }, "world_tile");
+    later();
+}
+
+int LoadThreads() { return g_loadThreadsArg > 0 ? g_loadThreadsArg : S.cfg.loadThreads > 0 ? S.cfg.loadThreads : DefaultLoadThreads(); }
+
+// Starts or stops extra loader processes so that main bridge + extras = the chosen number of threads.
+// A stopped loader's unanswered models are asked again (by another loader).
+void SyncLoaders() {
+    size_t want = (size_t)std::max(0, LoadThreads() - 1);
+    if (S.bridge.state() != Bridge::Ready) return;
+    S.loaderModels.resize(1 + std::max(want, S.loaders.size()));
+    while (S.loaders.size() > want) {
+        size_t k = S.loaders.size();          // loader k is S.loaders[k - 1]
+        S.loaders.back()->Stop(); S.loaders.pop_back();
+        for (int m : S.loaderModels[k]) { S.world.Unrequest(m); S.worldInflight--; }
+        S.loaderModels[k].clear();
+    }
+    // starting a process takes a third of a second: on threads of their own, four at a time (and only four until the map is
+    // there, as making its index needs the memory)
+    auto& starting = S.loadersStarting;
+    for (size_t i = 0; i < starting.size();) {
+        if (starting[i].wait_for(std::chrono::seconds(0)) != std::future_status::ready) { i++; continue; }
+        S.loaders.push_back(starting[i].get());
+        starting.erase(starting.begin() + (std::ptrdiff_t)i);
+    }
+    if (S.worldLoading) want = std::min(want, (size_t)4);
+    static int serial = 0;
+    while (S.loaders.size() + starting.size() < want && starting.size() < 4)
+        starting.push_back(std::async(std::launch::async, [s = S.cfg.b, log = (fs::path(S.exeDir) / (L"openvi_loader_" + std::to_wstring(serial++ % 64 + 1) + L".log")).wstring()] {
+            auto b = std::make_unique<Bridge>();
+            b->Start(s, log);
+            return b;
+        }));
+    S.loaderModels.resize(1 + std::max(want, S.loaders.size()));
+}
+
+static void WearSlider(WorldView& w) {
+    ImGui::SetNextItemWidth(130);
+    ImGui::SliderFloat("##wear", &w.wear, 0, 1, "Vehicle wear %.2f");
+    if (ImGui::IsItemHovered()) ImGui::SetTooltip("How worn boats, wrecks and car parts look.\nThe game rolls this for each vehicle; the map files do not store it.");
+}
+
+// the parts of a world_mesh reply; throws when the data does not match its description
+static std::vector<WorldPart> ParseParts(BridgeResponse& r) {
+    std::vector<WorldPart> parts;
+    size_t off = 0; const uint8_t* b = r.bin.data(); size_t n = r.bin.size();
+    auto take = [&](std::vector<float>& v, size_t count) {
+        if (off + count * 4 > n) throw std::runtime_error("short data");
+        v.resize(count); memcpy(v.data(), b + off, count * 4); off += count * 4;
+    };
+    for (auto& pi : r.head["parts"].arr) {
+        WorldPart p;
+        size_t nv = (size_t)pi["vertices"].i64(), nt = (size_t)pi["triangles"].i64();
+        p.hasUV = pi["uv"].boolean();
+        std::string dh = pi["diffuse"].str();
+        if (!dh.empty()) p.diffuse = strtoull(dh.c_str(), nullptr, 16);
+        std::string oh = pi["overlay"].str();
+        if (!oh.empty()) p.overlay = strtoull(oh.c_str(), nullptr, 16);
+        p.overlayMode = pi["overlaymode"].num() != 0;
+        auto& tm = pi["tintmask"].arr;
+        if (tm.size() == 2) { p.tintMasked = (float)tm[0].num(); p.tintSharpen = (float)tm[1].num(); }
+        auto& mo = pi["material"].arr;
+
+        if (mo.size() == 16) for (int l = 0; l < 16; l++) p.one[l] = (float)mo[l].num();
+
+        auto& de = pi["detail"].arr;
+        if (de.size() == 48) {
+            p.detail = true;
+            for (int l = 0; l < 32; l++) p.detailK[l] = (float)de[l].num();
+            for (int l = 0; l < 16; l++) p.detailTable[l] = (uint32_t)de[32 + l].i64();
+        }
+        auto& gl = pi["glow"].arr;
+        if (gl.size() == 12) { p.glowMap = strtoull(pi["glowmap"].str().c_str(), nullptr, 16); for (int l = 0; l < 12; l++) p.glow[l] = (float)gl[l].num(); }
+        std::string me = pi["metalmap"].str();
+        if (!me.empty()) p.metalMap = strtoull(me.c_str(), nullptr, 16);
+        std::string m1 = pi["metalmap1"].str();
+        if (!m1.empty()) p.metalMap1 = strtoull(m1.c_str(), nullptr, 16);
+        std::string mh = pi["masktex"].str();
+        if (!mh.empty()) p.maskTex = strtoull(mh.c_str(), nullptr, 16);
+        std::string gh = pi["sdf"].str();
+        if (!gh.empty()) p.sdf = strtoull(gh.c_str(), nullptr, 16);
+        std::string nh = pi["noise"].str();
+        if (!nh.empty()) p.noise = strtoull(nh.c_str(), nullptr, 16);
+        size_t start = off;
+        auto& ls = pi["layers"].arr;
+        auto& ma = pi["mats"].arr;
+        for (size_t l = 0; l < ma.size() && l < 4; l++) p.mats[l] = strtoull(ma[l].str().c_str(), nullptr, 16);
+        auto& tc = pi["terrain"].arr;
+        if (tc.size() == 64) for (int l = 0; l < 64; l++) p.terrain[l] = (float)tc[l].num();
+        auto& tw = pi["twolayer"].arr;
+        if (tw.size() == 32 || tw.size() == 64) { p.twoLayer = true; for (size_t l = 0; l < tw.size(); l++) p.terrain[l] = (float)tw[l].num(); }
+        auto& mm = pi["matmaps"].arr;
+        for (size_t l = 0; l < mm.size() && l < 2; l++) p.matMaps[l] = strtoull(mm[l].str().c_str(), nullptr, 16);
+        std::string th = pi["tinttex"].str();
+        if (!th.empty()) p.tintTex = strtoull(th.c_str(), nullptr, 16);
+        for (size_t l = 0; l < ls.size() && l < 4; l++) p.layers[l] = strtoull(ls[l].str().c_str(), nullptr, 16);
+        take(p.pos, nv * 3); take(p.nrm, nv * 3);
+        if (p.hasUV) take(p.uv, nv * 2);
+        if (pi["uv1"].boolean()) take(p.uv1, nv * 2);
+        if (pi["uv2"].boolean()) take(p.uv2, nv * 2);
+        p.paint = pi["paint"].boolean();
+        p.fade = pi["fade"].boolean();
+        p.valpha = pi["valpha"].boolean();
+        p.adecal = pi["adecal"].boolean();
+        p.water = pi["water"].boolean();
+        p.cable = pi["cable"].boolean();
+        p.imposter = pi["imposter"].boolean();
+        p.plain = pi["plain"].boolean();
+        for (auto& x : pi["vehicle"].arr) p.vehicle.push_back((float)x.num());
+        auto& vm = pi["vehiclemaps"].arr;
+        for (size_t l = 0; l < vm.size() && l < 4; l++) p.vehicleMaps[l] = strtoull(vm[l].str().c_str(), nullptr, 16);
+        auto& fw = pi["flow"].arr;
+        if (fw.size() == 64) { for (int l = 0; l < 64; l++) p.terrain[l] = (float)fw[l].num(); p.flow = (int)p.terrain[63]; }
+        auto& nm = pi["normals"].arr;
+        for (size_t l = 0; l < nm.size() && l < 4; l++) p.normals[l] = strtoull(nm[l].str().c_str(), nullptr, 16);
+        if (pi["weights"].boolean()) {
+            if (off + nv * 4 > n) throw std::runtime_error("short weight data");
+            p.weights.assign(b + off, b + off + nv * 4); off += nv * 4;
+        }
+        if (pi["tangent"].boolean()) {
+            if (off + nv * 4 > n) throw std::runtime_error("short tangent data");
+            p.tangents.assign((const int8_t*)b + off, (const int8_t*)b + off + nv * 4); off += nv * 4;
+        }
+        if (pi["tint"].boolean()) {
+            if (off + nv * 4 > n) throw std::runtime_error("short tint data");
+            p.tint.assign(b + off, b + off + nv * 4); off += nv * 4;
+        }
+        if (pi["tintoff"].boolean()) {
+            size_t padded = (nv + 3) & ~(size_t)3;
+            if (off + padded > n) throw std::runtime_error("short tint data");
+            p.tintOff.assign(b + off, b + off + nv); off += padded;
+        }
+        if (off + nt * 12 > n) throw std::runtime_error("short index data");
+        p.idx.resize(nt * 3); memcpy(p.idx.data(), b + off, nt * 12); off += nt * 12;
+        // the bridge says how many bytes it wrote: a mismatch means it sends fields this build does
+        // not know (scripts newer than the exe), and reading on would turn the mesh into garbage
+        if (pi["bytes"].i64() && (size_t)pi["bytes"].i64() != off - start)
+            throw std::runtime_error("mesh layout mismatch: rebuild the viewer");
+        parts.push_back(std::move(p));
+    }
+    return parts;
+}
+
+void PumpWorld() {
+    SyncLoaders();
+    const int perLoader = 2;                  // requests waiting at each loader (one decoding, one queued)
+    for (;;) {
+        // the least busy ready loader
+        int best = -1; size_t bestN = perLoader;
+        for (size_t k = 0; k <= S.loaders.size(); k++) {
+            Bridge& b = k ? *S.loaders[k - 1] : S.bridge;
+            if (b.state() != Bridge::Ready || S.loaderModels[k].size() >= bestN) continue;
+            best = (int)k; bestN = S.loaderModels[k].size();
+        }
+        if (best < 0) break;
+        int m = S.world.NextRequest();
+        if (m < 0) break;
+        auto& wm = S.world.models()[m];
+        S.worldInflight++;
+        S.loaderModels[best].push_back(m);
+        int g = S.worldGen;
+        std::string args = "\"path\":" + json::Quote(wm.path) + ",\"drawable\":" + std::to_string(wm.drawable) + ",\"lod\":0" + (wm.sign.empty() ? "" : ",\"sign\":" + json::Quote(wm.sign));
+        Bridge& b = best ? *S.loaders[best - 1] : S.bridge;
+        b.Request("world_mesh", args, [g, m, best](BridgeResponse& r) {
+            if (g != S.worldGen) return;
+            S.worldInflight--;
+            if (best < (int)S.loaderModels.size()) {
+                auto& v = S.loaderModels[best];
+                v.erase(std::remove(v.begin(), v.end(), m), v.end());
+            }
+            if (!r.ok) { S.world.OnFailed(m); return; }
+            std::vector<WorldPart> parts;
+            try { parts = ParseParts(r); } catch (...) { S.world.OnFailed(m); return; }
+            S.world.OnMesh(m, std::move(parts), (int)r.head["lod"].i64());
+        });
+    }
+}
+
+// A map of the terrain tiles: click to choose which ones the world index covers.
+void DrawTilePicker() {
+    if (S.tilesOpen) { ImGui::OpenPopup("Tiles"); S.tilesOpen = false; }
+    ImGui::SetNextWindowSize(ImVec2(620, 640), ImGuiCond_Appearing);
+    if (!ImGui::BeginPopupModal("Tiles", nullptr, ImGuiWindowFlags_NoSavedSettings)) return;
+    if (S.tiles.empty()) {
+        ImGui::TextColored(C_DIM, S.tilesAsked ? "Reading the tile list..." : "No tiles");
+    } else {
+        // mark the tiles of the current field
+        std::string cur = S.worldTile;
+        float lo[2] = {1e30f, 1e30f}, hi[2] = {-1e30f, -1e30f};
+        for (auto& t : S.tiles) for (int a = 0; a < 2; a++) { lo[a] = std::min(lo[a], t.mn[a]); hi[a] = std::max(hi[a], t.mx[a]); }
+        ImVec2 avail = ImGui::GetContentRegionAvail(); avail.y = std::max(100.0f, avail.y - 130);
+        float sc = std::min(avail.x / (hi[0] - lo[0]), avail.y / (hi[1] - lo[1]));
+        ImVec2 p0 = ImGui::GetCursorScreenPos();
+        ImDrawList* dl = ImGui::GetWindowDrawList();
+        int maxMaps = 1; for (auto& t : S.tiles) maxMaps = std::max(maxMaps, t.maps);
+        int selMaps = 0, selCount = 0;
+        float bottom = p0.y;
+        for (size_t i = 0; i < S.tiles.size(); i++) {
+            auto& t = S.tiles[i];
+            ImVec2 a(p0.x + (t.mn[0] - lo[0]) * sc + 1, p0.y + (hi[1] - t.mx[1]) * sc + 1), b(p0.x + (t.mx[0] - lo[0]) * sc - 1, p0.y + (hi[1] - t.mn[1]) * sc - 1);
+            ImGui::SetCursorScreenPos(a);
+            ImGui::PushID((int)i);
+            if (ImGui::InvisibleButton("t", ImVec2(b.x - a.x, b.y - a.y))) t.sel = !t.sel;
+            bool hov = ImGui::IsItemHovered();
+            if (hov) ImGui::SetTooltip("%s\n%d maps\nx %.0f..%.0f  y %.0f..%.0f", t.name.c_str() + t.name.rfind('/') + 1, t.maps, t.mn[0], t.mx[0], t.mn[1], t.mx[1]);
+            ImGui::PopID();
+            float k = 0.25f + 0.75f * t.maps / (float)maxMaps;
+            ImU32 fill = t.sel ? IM_COL32(70, 150, 230, 255) : IM_COL32((int)(40 + 50 * k), (int)(60 + 90 * k), (int)(50 + 40 * k), 255);
+            dl->AddRectFilled(a, b, fill);
+            if (hov) dl->AddRect(a, b, IM_COL32(255, 255, 255, 200), 0.0f, 0, 2.0f);
+            if (t.sel) { selMaps += t.maps; selCount++; }
+            bottom = std::max(bottom, b.y);
+        }
+        // origin cross: the city is around (0, 0)
+        ImVec2 o(p0.x + (0 - lo[0]) * sc, p0.y + (hi[1] - 0) * sc);
+        dl->AddLine(ImVec2(o.x - 6, o.y), ImVec2(o.x + 6, o.y), IM_COL32(255, 200, 80, 255), 2.0f);
+        dl->AddLine(ImVec2(o.x, o.y - 6), ImVec2(o.x, o.y + 6), IM_COL32(255, 200, 80, 255), 2.0f);
+        ImGui::SetCursorScreenPos(ImVec2(p0.x, bottom + 10));
+        ImGui::Text("%d tiles selected, %d terrain maps (the city districts over them are added too)", selCount, selMaps);
+        ImGui::TextColored(C_DIM, "Building an index reads every map once: 4 central tiles take about 3 minutes and 5 GB of memory.");
+        ImGui::BeginDisabled(selCount == 0);
+        if (ImGui::Button("Load selected", ImVec2(140, 0))) {
+            std::string list;
+            for (auto& t : S.tiles) if (t.sel) list += (list.empty() ? "" : ";") + t.name;
+            snprintf(S.worldTile, sizeof S.worldTile, "%s", list.c_str());
+            ImGui::CloseCurrentPopup();
+            LoadWorld(false);
+        }
+        ImGui::EndDisabled();
+        ImGui::SameLine();
+        if (ImGui::Button("Load all tiles", ImVec2(140, 0))) {
+            snprintf(S.worldTile, sizeof S.worldTile, "all");
+            ImGui::CloseCurrentPopup();
+            LoadWorld(false);
+        }
+        if (ImGui::IsItemHovered())
+            ImGui::SetTooltip("Every terrain tile and city district. The first build takes about 20 minutes and\n"
+                              "about 3 GB of memory; then it loads from the cache. The viewer holds ~2 GB for it.");
+        ImGui::SameLine();
+        if (ImGui::Button("Clear")) for (auto& t : S.tiles) t.sel = false;
+        ImGui::SameLine();
+    }
+    if (ImGui::Button("Close")) ImGui::CloseCurrentPopup();
+    ImGui::EndPopup();
+}
+
+void OpenTilePicker() {
+    S.tilesOpen = true;
+    auto mark = [] {
+        std::string cur = std::string(";") + S.worldTile + ";";
+        bool all = cur == ";all;";
+        for (auto& t : S.tiles) t.sel = all || cur.find(";" + t.name + ";") != std::string::npos;
+    };
+    if (!S.tiles.empty()) { mark(); return; }
+    if (S.tilesAsked) return;
+    S.tilesAsked = true;
+    S.bridge.Request("world_tiles", "", [mark](BridgeResponse& r) {
+        S.tilesAsked = false;
+        if (!r.ok) return;
+        for (auto& t : r.head["tiles"].arr) {
+            State::TileInfo ti;
+            ti.name = t["name"].str(); ti.maps = (int)t["maps"].i64(); ti.sel = false;
+            for (int a = 0; a < 2; a++) { ti.mn[a] = (float)t["min"][a].num(); ti.mx[a] = (float)t["max"][a].num(); }
+            S.tiles.push_back(ti);
+        }
+        mark();
+    });
+}
+
+void DrawWorld() {
+    WorldView& w = S.world;
+    if (!S.worldTile[0]) snprintf(S.worldTile, sizeof S.worldTile, "%s", kDefaultTile);
+    ImGui::AlignTextToFramePadding(); ImGui::TextColored(C_DIM, "Tile"); ImGui::SameLine();
+    ImGui::SetNextItemWidth(380); ImGui::InputText("##tile", S.worldTile, sizeof S.worldTile);
+    ImGui::SameLine(); ImGui::BeginDisabled(S.worldLoading || S.bridge.state() != Bridge::Ready);
+    if (ImGui::Button("Tiles...")) OpenTilePicker();
+    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Choose the terrain tiles to load on a map");
+    ImGui::SameLine();
+    if (ImGui::Button(w.empty() ? "Load" : "Reload")) LoadWorld(false);
+    ImGui::SameLine(); if (ImGui::Button("Rebuild index")) LoadWorld(true);
+    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Reads the tile's map data again instead of the cached index");
+    ImGui::EndDisabled();
+    static bool pickerEnv = GetEnvironmentVariableW(L"TTPF_OPEN_TILES", nullptr, 0) > 0;   // testing aid
+    if (pickerEnv && S.bridge.state() == Bridge::Ready && !w.empty()) { pickerEnv = false; OpenTilePicker(); }
+    DrawTilePicker();
+    ImGui::SameLine(); ImGui::TextColored(C_DIM, "LOD distance"); ImGui::SameLine(); ImGui::SetNextItemWidth(110);
+    ImGui::SliderFloat("##lods", &w.lodScale, 0.25f, 4.0f, "x%.2f", ImGuiSliderFlags_Logarithmic);
+    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Multiplies every lodDist / childLodDist: higher = more detail further away");
+    ImGui::SameLine(); ImGui::TextColored(C_DIM, "Finest"); ImGui::SameLine(); ImGui::SetNextItemWidth(80);
+    ImGui::Combo("##finest", &w.finestLevel, "HD\0LOD\0SLOD1\0SLOD2\0SLOD3\0");
+    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Most detailed LOD level to switch to (coarser levels stay in place of finer ones)");
+    ImGui::SameLine(); ImGui::TextColored(C_DIM, "Time"); ImGui::SameLine(); ImGui::SetNextItemWidth(220);
+    {
+        char clock[16]; int mins = std::clamp((int)(w.hour * 60 + 0.5f), 0, 1439); snprintf(clock, sizeof clock, "%02d:%02d", mins / 60, mins % 60);
+        ImGui::SliderFloat("##hour", &w.hour, 0, 23.99f, clock);
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Time of day: the game's own sky, sun and haze settings for this hour");
+        auto& names = w.timecycle.names();
+        ImGui::SameLine(); ImGui::TextColored(C_DIM, "Weather"); ImGui::SameLine(); ImGui::SetNextItemWidth(200);
+        ImGui::BeginDisabled(names.empty());
+        if (ImGui::BeginCombo("##weather", w.weather < (int)names.size() ? names[w.weather].c_str() : "-")) {
+            for (int i = 0; i < (int)names.size(); i++) if (ImGui::Selectable(names[i].c_str(), i == w.weather)) w.weather = i;
+            ImGui::EndCombo();
+        }
+        ImGui::EndDisabled();
+        if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) ImGui::SetTooltip("Light, sky colour and haze of one of the game's weathers (no clouds or rain are drawn)");
+    }
+    ImGui::Checkbox("Textured", &w.textured);
+    ImGui::SameLine(); ImGui::Checkbox("Wireframe", &w.wire);
+    ImGui::SameLine(); ImGui::Checkbox("Instances", &w.instances);
+    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Instanced rocks and plants from the tile's instance placement maps");
+    ImGui::SameLine(); ImGui::Checkbox("Interiors", &w.interiors);
+    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Rooms and furniture inside buildings, loaded as you get near");
+    ImGui::SameLine(); ImGui::Checkbox("Lamps", &w.lampsOn);
+    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Street lamps, room lamps and lit signs. They matter after sunset and indoors");
+    ImGui::SameLine(); ImGui::Checkbox("Fog", &w.fog);
+    ImGui::SameLine(); ImGui::Checkbox("Water", &w.water);
+    ImGui::SameLine(); ImGui::Checkbox("Decals", &w.decals);
+    ImGui::SameLine(); ImGui::Checkbox("Grass", &w.grass);
+    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Grass, weeds and ground litter from the maps' grass batches,\nfaded out at the batches' own distances");
+    ImGui::SameLine(); ImGui::Checkbox("Normal maps", &w.normalMaps); ImGui::SameLine(); ImGui::Checkbox("Detail", &w.detail);
+    ImGui::SameLine(); WearSlider(w);
+    ImGui::SameLine();
+    ImGui::BeginDisabled(!rt::Available());
+    ImGui::Checkbox("RT shadows", &w.rtShadows);
+    ImGui::EndDisabled();
+    if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) ImGui::SetTooltip("Ray traced sun shadows (Direct3D 12, DXR 1.1): %s", rt::Status());
+    ImGui::SameLine();
+    {
+        int lt = LoadThreads(), maxT = std::max(2, (int)std::thread::hardware_concurrency());
+        ImGui::SetNextItemWidth(130);
+        if (ImGui::SliderInt("##loadthreads", &lt, 1, maxT, "Load threads %d")) { S.cfg.loadThreads = lt; g_loadThreadsArg = 0; }
+        if (ImGui::IsItemDeactivatedAfterEdit()) SaveSettings();
+        if (ImGui::IsItemHovered()) {
+            int ready = S.bridge.state() == Bridge::Ready;
+            for (auto& b : S.loaders) ready += b->state() == Bridge::Ready;
+            ImGui::SetTooltip("Models are decoded by this many Python processes at once (%d ready, %d CPU threads).\n"
+                              "Each one past the first is a separate process and needs its own memory (about 300-500 MB).", ready, (int)std::thread::hardware_concurrency());
+        }
+    }
+    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Blend soft-alpha parts (stains, puddles, tyre marks) over the ground instead of cutting them");
+    ImGui::SameLine(); ImGui::Checkbox("Boxes for missing", &w.showMissing);
+    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Draws the archetype box of entities whose model is still loading (gray) or was not found (red)");
+    ImGui::SameLine(); if (ImGui::Checkbox("Invert rotations", &w.invertRot)) w.Derive();
+    ImGui::SameLine(); if (ImGui::Button("Home (H)")) w.Home();
+
+    ImVec2 p0 = ImGui::GetCursorScreenPos(), sz = ImGui::GetContentRegionAvail();
+    if (sz.x < 20 || sz.y < 20) return;
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    if (w.empty()) {
+        ImGui::Dummy(sz);
+        std::string msg = S.worldLoading ? "Indexing the tile and the city districts over it... (the first time takes several minutes; later loads use the cache)"
+                        : !S.worldErr.empty() ? "Could not load the tile: " + S.worldErr
+                        : "Press Load to stream this tile's map. Models are placed from the tile's map data (pres.v73).";
+        CenterMessage(dl, p0, sz, msg, S.worldErr.empty() ? IM_COL32(200, 205, 215, 255) : IM_COL32(230, 100, 107, 255));
+        return;
+    }
+    w.Draw(sz.x, sz.y);
+    char st[256];
+    snprintf(st, sizeof st, "%d visible   %d drawn   %d loading   %d draw calls   models %d / %zu loaded (%d failed)   %.0f MB",
+             w.visible, w.drawn, w.waiting, w.draws, w.loaded, w.models().size(), w.failed, w.gpuBytes / 1048576.0);
+    auto shadowText = [&](ImVec2 at, ImU32 c, const char* t) { dl->AddText(ImVec2(at.x + 1, at.y + 1), IM_COL32(0, 0, 0, 160), t); dl->AddText(at, c, t); };
+    shadowText(ImVec2(p0.x + 10, p0.y + 8), IM_COL32(235, 238, 242, 255), st);
+    {   // yaw / pitch as --world-cam takes them; compass heading clockwise from north (+y)
+        float yd = w.yaw * 57.29578f, pd = w.pitch * 57.29578f;
+        yd = fmodf(fmodf(yd, 360.0f) + 360.0f, 360.0f);
+        float hd = fmodf(450.0f - yd, 360.0f);
+        static const char* dirs[8] = {"N", "NE", "E", "SE", "S", "SW", "W", "NW"};
+        snprintf(st, sizeof st, "camera %.0f, %.0f, %.0f   heading %.0f\xC2\xB0 %s   pitch %.0f\xC2\xB0   speed %.0f m/s   LOD x%.2f   %.0f fps   (--world-cam %.0f,%.0f,%.0f,%.0f,%.0f)",
+                 w.cam[0], w.cam[1], w.cam[2], hd, dirs[(int)((hd + 22.5f) / 45.0f) % 8], pd, w.speed, w.lodScale, ImGui::GetIO().Framerate,
+                 w.cam[0], w.cam[1], w.cam[2], yd, pd);
+    }
+    shadowText(ImVec2(p0.x + 10, p0.y + 26), IM_COL32(220, 225, 232, 230), st);
+    shadowText(ImVec2(p0.x + 10, p0.y + sz.y - 24), IM_COL32(225, 230, 236, 220),
+               "Drag: look   Right click: what is this   WASD / arrows: move   E/Space, Q: up, down   Shift: fast   Ctrl: slow   Wheel: speed   H: home");
+}
+
+void ModelOpenPath(const std::string& path);
+void Draw3D() {
+    Preview& p = S.pv;
+    if (!p.ready) { ImGui::TextColored(C_DIM, p.loading ? "Loading..." : "Pick a model, collision bounds (v6) or navmesh (v79)."); return; }
+    if (!p.isMesh) { ImGui::TextColored(C_DIM, "This member cannot be shown in 3D (version %d).", S.nodes[p.node].version); return; }
+    RequestMesh();
+    static bool toModel = GetEnvironmentVariableW(L"TTPF_TO_MODEL", nullptr, 0) > 0;     // testing aid: presses the button
+    if (toModel) { toModel = false; ModelOpenPath(S.nodes[p.node].path); }
+    // araç çubuğu
+    ImGui::AlignTextToFramePadding(); ImGui::TextColored(C_DIM, "LOD"); ImGui::SameLine(); ImGui::SetNextItemWidth(70);
+    char lodName[16]; snprintf(lodName, sizeof lodName, "%d / %d", S.lod, p.lods);
+    if (ImGui::BeginCombo("##lod", lodName)) {
+        for (int i = 0; i < p.lods; i++) { char b[16]; snprintf(b, sizeof b, "%d", i); if (ImGui::Selectable(b, i == S.lod)) { S.lod = i; RequestMesh(); } }
+        ImGui::EndCombo();
+    }
+    ImGui::SameLine(); ImGui::TextColored(C_DIM, "Shading"); ImGui::SameLine(); ImGui::SetNextItemWidth(120);
+    ImGui::Combo("##sh", &S.mesh.shade, "Textured\0Plain gray\0Part colors\0Normals\0UV checker\0");
+    if (S.mesh.shade == SHADE_TEXTURED) {
+        ImGui::SameLine(); ImGui::Checkbox("Alpha test", &S.mesh.alphaTest);
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Hide pixels whose diffuse alpha is below 0.3 (decals, grilles, glass edges)");
+    }
+    ImGui::SameLine(); ImGui::Checkbox("Wireframe", &S.mesh.wire);
+    ImGui::SameLine(); ImGui::Checkbox("Grid", &S.mesh.grid);
+    ImGui::SameLine(); ImGui::Checkbox("Bounding box", &S.mesh.showBounds);
+    ImGui::SameLine(); ImGui::Checkbox("Cull back faces", &S.mesh.backfaceCull);
+    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Hide back faces (to check face orientation)");
+    ImGui::SameLine(); if (ImGui::Button("Fit")) S.mesh.Fit();
+    if (int v = S.nodes[p.node].version; v == 2 || v == 3 || v == 4) {
+        ImGui::SameLine(); if (ImGui::Button("Open in Model viewer")) ModelOpenPath(S.nodes[p.node].path);
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("With the materials the World view uses");
+    }
+    ImGui::SameLine(); ImGui::BeginDisabled(S.mesh.empty()); if (ImGui::Button("Save OBJ")) SaveObj(); ImGui::EndDisabled();
+
+    ImVec2 p0 = ImGui::GetCursorScreenPos(), sz = ImGui::GetContentRegionAvail();
+    if (sz.x < 20 || sz.y < 20) return;
+    // diffuse textures from the ttdb atlases
+    int withTex = 0, loaded = 0, missing = 0;
+    for (auto& q : S.mesh.parts()) {
+        if (!q.diffuse) continue;
+        withTex++;
+        q.tex = nullptr;     // asked again every frame: the atlas cache may evict textures nobody draws
+        if (!q.texFailed && S.mesh.shade == SHADE_TEXTURED) q.tex = atlas::Get(q.diffuse, &q.texFailed);
+        loaded += q.tex != nullptr; missing += q.texFailed;
+    }
+    S.mesh.Draw(sz.x, sz.y);
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    char st[160];
+    snprintf(st, sizeof st, "%d parts   %zu vertices   %zu triangles", (int)S.mesh.parts().size(), S.mesh.totalVerts(), S.mesh.totalTris());
+    dl->AddText(ImVec2(p0.x + 10, p0.y + 8), IM_COL32(200, 205, 215, 220), st);
+    if (S.mesh.shade == SHADE_TEXTURED && !S.mesh.empty()) {
+        auto as = atlas::state();
+        if (as == atlas::Scanning) snprintf(st, sizeof st, "Indexing texture atlases (data\\ttdb)...");
+        else if (as == atlas::Failed) snprintf(st, sizeof st, "Texture atlases unavailable: %s", atlas::error().c_str());
+        else if (!withTex) snprintf(st, sizeof st, "No diffuse texture references in this model");
+        else snprintf(st, sizeof st, "Diffuse textures: %d of %d parts%s%s", loaded, withTex,
+                      missing ? "   (" : "", missing ? (std::to_string(missing) + " not in the atlases; drawn gray)").c_str() : "");
+        dl->AddText(ImVec2(p0.x + 10, p0.y + 26), as == atlas::Failed ? IM_COL32(230, 100, 107, 230) : IM_COL32(150, 156, 166, 220), st);
+    }
+    dl->AddText(ImVec2(p0.x + 10, p0.y + sz.y - 24), IM_COL32(140, 146, 156, 200), "Left drag: orbit   Right/middle (or Shift+left): pan   Wheel: zoom   Double-click / F: fit");
+    if (S.meshLoading) CenterMessage(dl, p0, sz, "Reading model...", IM_COL32(200, 205, 215, 255));
+    else if (!S.meshErr.empty()) CenterMessage(dl, p0, sz, "Could not read model: " + S.meshErr, IM_COL32(230, 100, 107, 255));
+    else if (S.mesh.empty() && S.meshFor >= 0) CenterMessage(dl, p0, sz, "No geometry at this LOD.", IM_COL32(200, 205, 215, 255));
+}
+
+// ------------------------------------------------------------------ model viewer
+static std::string ModelLabel(const WorldModel& m) {
+    std::string file = m.path.substr(m.path.rfind('/') + 1);      // npos + 1 = 0: the whole path
+    return m.drawable >= 0 && !m.name.empty() && m.name != file ? file + ":" + m.name : file;
+}
+static void ModelFrame() {
+    S.mv.Frame(S.mvMin, S.mvMax, S.mvCam[0], S.mvCam[1]);
+    if (S.mvCam[2] > 0) S.mv.orbitDist = S.mvCam[2];
+    if (S.mvCamSet) memcpy(S.mv.target, S.mvCam + 3, 12);
+}
+// (re)loads the chosen model with the chosen LOD and text; reframe: point the camera at it
+static void ModelLoad(bool reframe) {
+    if (S.mvModel.path.empty()) return;
+    int g = ++S.mvGen;
+    S.mvLoading++; S.mvErr.clear();
+    std::string args = "\"path\":" + json::Quote(S.mvModel.path) + ",\"drawable\":" + std::to_string(S.mvModel.drawable) + ",\"lod\":" + std::to_string(S.mvLod) +
+                       (S.mvSign.empty() ? "" : ",\"sign\":" + json::Quote(S.mvSign)) + ",\"sample\":" + std::to_string(S.mvSample) + ",\"text\":" + json::Quote(S.mvText) + (S.mvStandins ? ",\"standins\":true" : "");
+    S.bridge.Request("model_mesh", args, [g, reframe](BridgeResponse& r) {
+        S.mvLoading--;
+        if (g != S.mvGen) return;
+        S.mvParts.clear(); S.mvLods.clear(); S.mvDrawables.clear(); S.mvTexts.clear(); S.mvVerts = S.mvTris = 0;
+        std::vector<WorldPart> parts;
+        try { if (r.ok) parts = ParseParts(r); else S.mvErr = r.error; } catch (std::exception& e) { S.mvErr = e.what(); }
+        for (auto& v : r.head["lods"].arr) S.mvLods.push_back(v.i32());
+        for (auto& v : r.head["drawables"].arr) S.mvDrawables.push_back(v.str());
+        for (auto& v : r.head["texts"].arr) S.mvTexts.push_back(v.str());
+        if (!S.mvSign.empty()) { S.mvSign.clear(); S.mvSample = r.head["sample"].i32(); }
+        S.mvLodShown = r.head["lod"].i32(); S.mvBoards = r.head["boards"].i32(); S.mvHidden = r.head["hidden"].i32();
+        if (parts.empty()) { S.mv.Clear(); if (S.mvErr.empty()) S.mvErr = "No geometry in this model."; return; }
+        float mn[3] = {1e30f, 1e30f, 1e30f}, mx[3] = {-1e30f, -1e30f, -1e30f};
+        for (size_t i = 0; i < parts.size(); i++) {
+            auto& p = parts[i]; auto& pi = r.head["parts"].arr[i];
+            for (size_t v = 0; v < p.pos.size(); v++) if (std::isfinite(p.pos[v])) { mn[v % 3] = std::min(mn[v % 3], p.pos[v]); mx[v % 3] = std::max(mx[v % 3], p.pos[v]); }
+            State::ModelPart q;
+            q.shader = pi["shader"].str(); q.verts = pi["vertices"].i32(); q.tris = pi["triangles"].i32(); q.mask = pi["mask"].i32(0xFF);
+            std::string txt = pi["text"].str();
+            q.what = !txt.empty() ? "text \"" + txt + "\"" : p.layers[0] ? (p.paint ? "paint layers" : "terrain layers") : p.sdf ? "lettering" : p.diffuse ? "diffuse" : "no texture";
+            if (p.overlay) q.what += p.overlayMode ? " + overlay blend" : " + overlay";
+            if (p.valpha) q.what += " + vertex alpha";
+            if (p.tintMasked > 0) q.what += " + masked palette"; else if (pi["palette"].boolean()) q.what += " + palette";
+            auto tex = [&](const char* n, uint64_t h) { if (h) { char b[64]; snprintf(b, sizeof b, "%s%-8s %016llx", q.textures.empty() ? "" : "\n", n, (unsigned long long)h); q.textures += b; } };
+            tex("diffuse", p.diffuse); for (int l = 0; l < 4; l++) tex("layer", p.layers[l]);
+            if (p.twoLayer) for (int l = 0; l < 4; l++) tex(l & 1 ? "mask" : "layer", p.mats[l]);
+            tex("overlay", p.overlay); tex("glyphs", p.sdf); tex("mask", p.maskTex); tex("metal", p.metalMap); tex("lookup", p.noise); tex("tint", p.tintTex);
+            for (int l = 0; l < 4; l++) tex("normal", p.normals[l]);
+            S.mvVerts += q.verts; S.mvTris += q.tris;
+            S.mvParts.push_back(std::move(q));
+        }
+        for (int a = 0; a < 3; a++) if (mn[a] > mx[a]) mn[a] = mx[a] = 0;
+        memcpy(S.mvMin, mn, 12); memcpy(S.mvMax, mx, 12);
+        std::vector<WorldEntity> ents(1); std::vector<WorldEntitySrc> src(1); std::vector<WorldModel> models(1);
+        WorldEntity& e = ents[0]; e = WorldEntity{};
+        e.lodDist = 1e9f; e.childLod = 0; e.model = 0; e.parent = -1; e.children = 0; e.lodLevel = 0;
+        WorldEntitySrc& q = src[0]; q = WorldEntitySrc{}; q.rot[3] = 1; q.sxy = q.sz = 1; memcpy(q.bmin, mn, 12); memcpy(q.bmax, mx, 12);
+        models[0].path = S.mvModel.path; models[0].name = S.mvModel.name; models[0].drawable = S.mvModel.drawable;
+        float keep[3] = {S.mv.yaw, S.mv.pitch, 0};
+        S.mv.SetWorld(std::move(ents), std::move(src), std::move(models), mn, mx);
+        S.mv.yaw = keep[0]; S.mv.pitch = keep[1];
+        S.mv.OnMesh(0, std::move(parts), S.mvLodShown);
+        if (reframe) ModelFrame();
+    }, "model_mesh");
+}
+static void ModelOpen(const State::ModelRow& row, const std::string& sign = "") {
+    S.mvModel = row; S.mvSign = sign; S.mvLod = 0; S.mvSample = 0; S.mvText[0] = 0;
+    S.mvCamSet = false; S.mvCam[2] = 0;                    // the command line's camera was for its own model
+    ModelLoad(true);
+}
+static void ModelFind(bool openFirst) {
+    if (!S.mvFind[0] || S.mvFinding) return;
+    S.mvFinding = true; S.mvOpenFirst = openFirst; S.mvFound = "Searching...";
+    S.bridge.Request("model_find", "\"text\":" + json::Quote(S.mvFind) + (S.mvAll ? ",\"all\":true" : ""), [](BridgeResponse& r) {
+        S.mvFinding = false; S.mvRows.clear();
+        if (!r.ok) { S.mvFound = "Search error: " + r.error; return; }
+        for (auto& row : r.head["rows"].arr) S.mvRows.push_back({row["name"].str(), row["path"].str(), row["drawable"].i32(-1)});
+        S.mvFound = S.mvRows.empty() ? "No model with this name." : std::to_string(S.mvRows.size()) + (r.head["more"].boolean() ? "+ models (first shown)" : " models");
+        if (S.mvOpenFirst && !S.mvRows.empty()) {
+            State::ModelRow row = S.mvRows[0];
+            S.mvModel = row; ModelLoad(true);          // keeps the LOD and text the command line asked for
+        }
+    }, "model_find");
+}
+void ModelOpenPath(const std::string& path) {
+    size_t sl = path.rfind('/');
+    snprintf(S.mvFind, sizeof S.mvFind, "%s", path.substr(sl == std::string::npos ? 0 : sl + 1).c_str());
+    ModelOpen({S.mvFind, path, -1});
+    S.world.pickNew = false;                // asked for by name: the world view's choice waits for its next click
+    g_modelRequest = true;
+}
+// the object chosen in the world view, alone in the list
+static void ModelOpenPicked() {
+    WorldView& w = S.world;
+    w.pickNew = false;
+    if (w.hitSel < 0 || w.hitSel >= (int)w.hits.size()) return;
+    const WorldModel& m = w.models()[w.hits[w.hitSel].model];
+    State::ModelRow row{ModelLabel(m), m.path, m.drawable};
+    snprintf(S.mvFind, sizeof S.mvFind, "%s", row.name.c_str());
+    S.mvRows.assign(1, row); S.mvFound = "Picked in the World view";
+    ModelOpen(row, m.sign);
+}
+static void DrawPicked() {
+    WorldView& w = S.world;
+    SectionTitle("SELECTED OBJECT");
+    if (w.hitSel < 0 || w.hitSel >= (int)w.hits.size()) {
+        ImGui::PushTextWrapPos(0); ImGui::TextColored(C_DIM, "Right click an object to see what it is."); ImGui::PopTextWrapPos();
+        return;
+    }
+    const WorldHit& q = w.hits[w.hitSel];
+    const WorldModel& m = w.models()[q.model];
+    std::string name = ModelLabel(m);
+    ImGui::PushTextWrapPos(0);
+    ImGui::TextColored(C_ACC, "%s", name.c_str());
+    ImGui::TextColored(C_DIM, "%s", m.path.c_str());
+    ImGui::PopTextWrapPos();
+    if (ImGui::Button("Open in Model viewer")) { w.pickNew = true; g_modelRequest = true; }
+    if (ImGui::IsItemHovered()) ImGui::SetTooltip("The Model tab shows it too");
+    ImGui::SameLine(); if (ImGui::Button("Copy name")) ImGui::SetClipboardText(name.c_str());
+    ImGui::SameLine(); bool clear = ImGui::Button("Clear");
+    float sc[3];
+    for (int c = 0; c < 3; c++) sc[c] = sqrtf(q.m[c] * q.m[c] + q.m[4 + c] * q.m[4 + c] + q.m[8 + c] * q.m[8 + c]);
+    const WorldEntity* e = q.entity >= 0 && q.entity < (int)w.entities().size() ? &w.entities()[q.entity] : nullptr;
+    if (ImGui::BeginTable("picked", 2)) {
+        ImGui::TableSetupColumn("k", ImGuiTableColumnFlags_WidthFixed, 80); ImGui::TableSetupColumn("v");
+        KV("Type", "%s", !e ? "grass batch plant" : e->hasM && e->lodLevel == 0 ? "a lamp's bulb" : e->hasM ? m.batch ? "instance, batch LOD" : "instance" : e->inside ? "interior" : "map entity");
+        if (e) KV("LOD level", "%s", kLodLevelNames[std::clamp((int)e->lodLevel, 0, 6)]);
+        KV("Position", "%.2f, %.2f, %.2f", q.m[3], q.m[7], q.m[11]);
+        KV("Rotation", "%.1f\xC2\xB0 about z", atan2f(q.m[4], q.m[0]) * 57.29578f);
+        if (fabsf(sc[0] - 1) > 0.005f || fabsf(sc[1] - 1) > 0.005f || fabsf(sc[2] - 1) > 0.005f) KV("Scale", "%.2f, %.2f, %.2f", sc[0], sc[1], sc[2]);
+        KV("Size", "%.2f x %.2f x %.2f m", (q.mx[0] - q.mn[0]) * sc[0], (q.mx[1] - q.mn[1]) * sc[1], (q.mx[2] - q.mn[2]) * sc[2]);
+        KV("Distance", "%.1f m", q.dist);
+        if (e) {
+            KV("Drawn", "%.0f to %.0f m", e->nearDist, e->lodDist);
+            if (e->children > 0) KV("Children", "%d, within %.0f m", e->children, e->childLod);
+            if (e->parent >= 0 && e->parent < (int)w.entities().size() && w.entities()[e->parent].model >= 0) {
+                KV("Parent", "%s", ModelLabel(w.models()[w.entities()[e->parent].model]).c_str());
+            }
+        }
+        KV("Mesh", "LOD %d, %d parts, %.0f KB", q.lod, q.subs, q.bytes / 1024.0);
+        KV("", "%d triangles, %d vertices", q.tris, q.verts);
+        KV("Clicked", "part %d (%s)", q.sub, q.blend == 1 ? "terrain layers" : q.blend == 2 ? "paint layers" : "one texture");
+        if (q.tex) {
+            KV("Texture", "%016llx", (unsigned long long)q.tex);
+            if (ImGui::IsItemHovered()) ImGui::SetTooltip("Click to copy");
+            if (ImGui::IsItemClicked()) { char b[24]; snprintf(b, sizeof b, "%016llx", (unsigned long long)q.tex); ImGui::SetClipboardText(b); }
+        }
+        ImGui::EndTable();
+    }
+    if (w.hits.size() > 1) {
+        ImGui::TextColored(C_DIM, "Also under the cursor:");
+        for (int i = 0; i < (int)w.hits.size(); i++) {
+            const WorldHit& o = w.hits[i];
+            char t[200]; snprintf(t, sizeof t, "%.1f m  %s%s##hit%d", o.dist, ModelLabel(w.models()[o.model]).c_str(), o.soft ? "  (see-through)" : "", i);
+            if (ImGui::Selectable(t, i == w.hitSel)) { w.hitSel = i; w.pickNew = true; }
+        }
+    }
+    if (clear) { w.hits.clear(); w.hitSel = -1; w.pickNew = false; }
+}
+static void DrawModelList() {
+    SectionTitle("MODEL");
+    ImGui::SetNextItemWidth(-60);
+    bool go = ImGui::InputTextWithHint("##mfind", "name or full path", S.mvFind, sizeof S.mvFind, ImGuiInputTextFlags_EnterReturnsTrue);
+    ImGui::SameLine();
+    ImGui::BeginDisabled(S.bridge.state() != Bridge::Ready || S.mvFinding);
+    if (ImGui::Button("Find") || go) { bool path = strchr(S.mvFind, '/') != nullptr; if (path) { S.mvLod = S.mvSample = 0; S.mvText[0] = 0; } ModelFind(path); }
+    ImGui::EndDisabled();
+    ImGui::Checkbox("Search every archive", &S.mvAll);
+    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Off: only models placed on the map (quick).\nOn: every model of the game; the first search reads all the names (10-30 s).");
+    if (!S.mvFound.empty()) ImGui::TextColored(C_DIM, "%s", S.mvFound.c_str());
+    ImGui::BeginChild("mrows");
+    ImGuiListClipper clip; clip.Begin((int)S.mvRows.size());
+    int open = -1;
+    while (clip.Step()) for (int i = clip.DisplayStart; i < clip.DisplayEnd; i++) {
+        auto& q = S.mvRows[i];
+        ImGui::PushID(i);
+        if (ImGui::Selectable(q.name.c_str(), q.path == S.mvModel.path && q.drawable == S.mvModel.drawable)) open = i;
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", q.path.c_str());
+        ImGui::PopID();
+    }
+    if (open >= 0) { State::ModelRow row = S.mvRows[open]; ModelOpen(row); }
+    ImGui::EndChild();
+}
+static void DrawModelView() {
+    WorldView& w = S.mv;
+    ImGui::AlignTextToFramePadding(); ImGui::TextColored(C_DIM, "LOD"); ImGui::SameLine(); ImGui::SetNextItemWidth(60);
+    char b[64]; snprintf(b, sizeof b, "%d", S.mvLodShown);
+    if (ImGui::BeginCombo("##mlod", b)) {
+        for (int l : S.mvLods) { snprintf(b, sizeof b, "%d", l); if (ImGui::Selectable(b, l == S.mvLodShown)) { S.mvLod = l; ModelLoad(false); } }
+        ImGui::EndCombo();
+    }
+    if (S.mvDrawables.size() > 1) {
+        int cur = std::clamp(S.mvModel.drawable, 0, (int)S.mvDrawables.size() - 1);
+        ImGui::SameLine(); ImGui::TextColored(C_DIM, "Drawable"); ImGui::SameLine(); ImGui::SetNextItemWidth(140);
+        snprintf(b, sizeof b, "%d  %s", cur, S.mvDrawables[cur].c_str());
+        if (ImGui::BeginCombo("##mdraw", b)) {
+            for (int i = 0; i < (int)S.mvDrawables.size(); i++) {
+                snprintf(b, sizeof b, "%d  %s", i, S.mvDrawables[i].c_str());
+                if (ImGui::Selectable(b, i == cur)) { S.mvModel.drawable = i; ModelLoad(true); }
+            }
+            ImGui::EndCombo();
+        }
+    }
+    ImGui::SameLine(); ImGui::Checkbox("Textured", &w.textured);
+    ImGui::SameLine(); ImGui::Checkbox("Wireframe", &w.wire);
+    ImGui::SameLine(); ImGui::Checkbox("Decals", &w.decals);
+    ImGui::SameLine(); ImGui::Checkbox("Normal maps", &w.normalMaps); ImGui::SameLine(); ImGui::Checkbox("Detail", &w.detail);
+    ImGui::SameLine(); WearSlider(w);
+    ImGui::SameLine(); ImGui::Checkbox("Grid", &w.floorGrid);
+    ImGui::SameLine(); if (ImGui::Checkbox("Stand-ins", &S.mvStandins)) ModelLoad(false);
+    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Also show the parts the game does not draw in the main view\n(simplified shapes for shadows, reflections and rain)");
+    ImGui::SameLine(); if (ImGui::Button("Fit (F)") || (ImGui::IsWindowHovered(ImGuiHoveredFlags_ChildWindows) && !ImGui::GetIO().WantTextInput && ImGui::IsKeyPressed(ImGuiKey_F))) w.Frame(S.mvMin, S.mvMax, w.yaw * 57.29578f, w.pitch * 57.29578f);
+    if (!S.mvTexts.empty()) {
+        ImGui::AlignTextToFramePadding(); const bool sets = S.mvTexts[0].rfind("Colour set", 0) == 0;       // a vehicle prop's paints, not a sign
+        ImGui::TextColored(C_DIM, sets ? "Colours" : "Sign text"); ImGui::SameLine(); ImGui::SetNextItemWidth(260);
+        int cur = std::clamp(S.mvSample, 0, (int)S.mvTexts.size() - 1);
+        if (ImGui::BeginCombo("##msample", S.mvTexts[cur].c_str())) {
+            for (int i = 0; i < (int)S.mvTexts.size(); i++) { ImGui::PushID(i); if (ImGui::Selectable(S.mvTexts[i].c_str(), i == cur)) { S.mvSample = i; S.mvText[0] = 0; ModelLoad(false); } ImGui::PopID(); }
+            ImGui::EndCombo();
+        }
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Texts the map puts on this model");
+        ImGui::SameLine(); ImGui::SetNextItemWidth(260);
+        if (ImGui::InputTextWithHint("##mtext", "own text, Enter to apply", S.mvText, sizeof S.mvText, ImGuiInputTextFlags_EnterReturnsTrue)) ModelLoad(false);
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("One text a board, separated by |");
+    }
+    ImVec2 p0 = ImGui::GetCursorScreenPos(), sz = ImGui::GetContentRegionAvail();
+    if (sz.x < 20 || sz.y < 20) return;
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    if (w.empty()) {
+        ImGui::Dummy(sz);
+        CenterMessage(dl, p0, sz, S.mvLoading ? "Reading model..." : !S.mvErr.empty() ? S.mvErr : "Type a model's name on the left and press Enter.", S.mvErr.empty() ? IM_COL32(200, 205, 215, 255) : IM_COL32(230, 100, 107, 255));
+        return;
+    }
+    w.Draw(sz.x, sz.y);
+    char st[256];
+    snprintf(st, sizeof st, "%s   LOD %d   %zu vertices   %zu triangles   %.2f x %.2f x %.2f m", S.mvModel.name.c_str(), S.mvLodShown, S.mvVerts, S.mvTris,
+             S.mvMax[0] - S.mvMin[0], S.mvMax[1] - S.mvMin[1], S.mvMax[2] - S.mvMin[2]);
+    dl->AddText(ImVec2(p0.x + 10, p0.y + 8), IM_COL32(220, 225, 235, 230), st);
+    float yd = fmodf(w.yaw * 57.29578f, 360.0f); if (yd < 0) yd += 360;
+    snprintf(st, sizeof st, "--model-cam %.0f,%.0f,%.2f,%.2f,%.2f,%.2f", yd, w.pitch * 57.29578f, w.orbitDist, w.target[0], w.target[1], w.target[2]);
+    dl->AddText(ImVec2(p0.x + 10, p0.y + 26), IM_COL32(160, 166, 176, 220), st);
+    dl->AddText(ImVec2(p0.x + 10, p0.y + sz.y - 24), IM_COL32(160, 166, 176, 200), "Left drag: turn   Right drag (or Shift+left): move   Wheel: zoom   F: fit");
+    if (S.mvLoading) CenterMessage(dl, p0, sz, "Reading model...", IM_COL32(230, 235, 245, 255));
+}
+static void DrawModelParts() {
+    char t[64]; snprintf(t, sizeof t, "PARTS (%d)", (int)S.mvParts.size());
+    SectionTitle(t);
+    auto& ms = S.mv.models();
+    if (ms.empty() || ms[0].subs.size() != S.mvParts.size()) { ImGui::TextColored(C_DIM, ms.empty() ? "No model loaded." : "Some parts are empty."); return; }
+    if (ImGui::SmallButton("All")) for (auto& s : ms[0].subs) s.hidden = false;
+    ImGui::SameLine(); if (ImGui::SmallButton("None")) for (auto& s : ms[0].subs) s.hidden = true;
+    if (S.mvHidden) { ImGui::SameLine(); ImGui::TextColored(C_DIM, "%d stand-in left out", S.mvHidden); }
+    for (size_t i = 0; i < S.mvParts.size(); i++) {
+        auto& q = S.mvParts[i]; auto& s = ms[0].subs[i];
+        ImGui::PushID((int)i);
+        bool on = !s.hidden; if (ImGui::Checkbox("##on", &on)) s.hidden = !on;
+        ImGui::SameLine();
+        snprintf(t, sizeof t, "%2d  %s  %d tris", (int)i, q.shader.c_str(), q.tris);
+        if (ImGui::Selectable(t)) { bool only = true; for (size_t k = 0; k < ms[0].subs.size(); k++) only &= ms[0].subs[k].hidden == (k != i);
+                                    for (size_t k = 0; k < ms[0].subs.size(); k++) ms[0].subs[k].hidden = !only && k != i; }
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Click: show only this part, again: all\n%d vertices, render mask %02x\n%s", q.verts, q.mask, q.textures.c_str());
+        ImGui::Indent(26); ImGui::PushTextWrapPos(0); ImGui::TextColored(q.mask & 1 ? C_DIM : C_WARN, "%s%s", q.what.c_str(), q.mask & 1 ? "" : "  (stand-in)"); ImGui::PopTextWrapPos(); ImGui::Unindent(26);
+        ImGui::PopID();
+    }
+}
+
+// ------------------------------------------------------------------ sağ panel
+void DrawRight() {
+    Preview& p = S.pv;
+    if (S.inWorld) {
+        WorldView& w = S.world;
+        if (!w.empty()) DrawPicked();
+        SectionTitle("LIGHT");
+        const float* sd = w.timecycle.lightDir();
+        ImGui::Text("%s %.0f deg above the horizon", w.timecycle.consts().sunDir[2] < -0.02f ? "moon" : "sun", asinf(std::clamp(sd[2], -1.0f, 1.0f)) * 57.29578f);
+        if (w.room >= 0) {
+            ImGui::TextUnformatted("inside a room; its timecycle modifiers:");
+            for (float m : w.rooms[w.room].mod) if (m >= 0 && m < w.timecycle.modifiers.size()) {
+                auto& mod = w.timecycle.modifiers[(size_t)m];
+                ImGui::TextColored(C_DIM, "%s", mod.name.c_str());
+                if (ImGui::IsItemHovered() && ImGui::BeginTooltip()) {
+                    ImGui::TextUnformatted("Used now: sky, sun, haze, water, the lamps' tint and strength. Not yet: exposure curves, contrast.");
+                    for (auto& [k, v] : mod.v) ImGui::Text("%s  %g", k.c_str(), v);
+                    ImGui::EndTooltip();
+                }
+            }
+        } else ImGui::TextColored(C_DIM, "outside");
+        ImGui::Text("%d lamps in view (%.1f ms)", w.lamps.lit, w.lamps.ms);
+        ImGui::TextColored(C_DIM, "sky computed in %.0f ms", w.timecycle.ms);
+        SectionTitle("WORLD");
+        ImGui::TextWrapped("%s", S.worldTile);
+        if (!S.worldInfo.empty()) ImGui::TextColored(C_DIM, "%s", S.worldInfo.c_str());
+        SectionTitle("DRAWN BY LOD LEVEL");
+        for (int i = 0; i < 7; i++) ImGui::Text("%-9s %d", kLodLevelNames[i], w.levelCount[i]);
+        if (w.grassBatches()) ImGui::Text("%-9s %d", "grass", w.grassDrawn);
+        SectionTitle("TEXTURES");
+        auto as = atlas::state();
+        ImGui::TextColored(as == atlas::Ready ? C_OK : as == atlas::Failed ? C_BAD : C_WARN, "%s",
+                           as == atlas::Ready ? "atlas index ready" : as == atlas::Failed ? atlas::error().c_str() : "indexing atlases...");
+        ImGui::Text("%.0f MB on the GPU", atlas::GpuBytes() / 1048576.0);
+        int tr = 0, tb = 0, tm = 0; atlas::Counts(tr, tb, tm);
+        ImGui::Text("%d loaded, %d failed, %d not in atlases", tr, tb, tm);
+        SectionTitle("RENDERER");
+        ImGui::TextWrapped("%s on %s", g_apiName.c_str(), g_gpuName.c_str());
+        ImGui::TextColored(rt::Available() ? C_OK : C_DIM, "ray tracing: %s", rt::Status());
+        ImGui::Text("world view %.1f ms CPU (ray tracing %.1f ms)", w.cpuMs, w.rtMs);
+        if (rt::Available()) { float gb, gr; rt::GpuTimes(gb, gr); ImGui::Text("GPU: structures %.2f ms, shadow rays %.2f ms", gb, gr); }
+        if (rt::Available()) {
+            ImGui::Text("%s, %d casters within %.0f m", w.rtActive ? "shadows on" : "shadows off", w.rtInstances, w.rtDistance);
+            ImGui::Text("%.0f MB of structures, %d models waiting", rt::Bytes() / 1048576.0, rt::Pending());
+        }
+        SectionTitle("HOW IT WORKS");
+        ImGui::PushTextWrapPos(0);
+        ImGui::TextColored(C_DIM, "Entities come from the tile's map data (pres.v73). An entity is drawn while the camera is "
+                                  "within its lodDist, unless it has children and the camera is within its childLodDist: "
+                                  "then its more detailed children are drawn instead (HD < LOD < SLOD1 < SLOD2 ...). "
+                                  "Models are requested nearest first and dropped when GPU memory runs over budget.");
+        ImGui::PopTextWrapPos();
+        return;
+    }
+    if (S.tab == T_3D && !S.mesh.empty()) {
+        char t[48]; snprintf(t, sizeof t, "PARTS (%d)", (int)S.mesh.parts().size());
+        SectionTitle(t);
+        if (ImGui::SmallButton("All")) for (auto& q : S.mesh.parts()) q.visible = true;
+        ImGui::SameLine(); if (ImGui::SmallButton("None")) for (auto& q : S.mesh.parts()) q.visible = false;
+        ImGui::SameLine(); if (ImGui::SmallButton("Hide collision")) for (auto& q : S.mesh.parts()) if (q.name.find("collision") != std::string::npos || q.name.find("collision") != std::string::npos) q.visible = false;
+        S.mesh.highlight = -1;
+        ImGui::BeginChild("parts", ImVec2(0, 0));
+        for (int i = 0; i < (int)S.mesh.parts().size(); i++) {
+            auto& q = S.mesh.parts()[i];
+            ImGui::PushID(i);
+            ImGui::Checkbox("##v", &q.visible); ImGui::SameLine();
+            ImGui::ColorButton("##c", ImVec4(q.color[0], q.color[1], q.color[2], 1), ImGuiColorEditFlags_NoTooltip, ImVec2(12, 12)); ImGui::SameLine();
+            ImGui::TextUnformatted(q.name.c_str());
+            ImVec2 rmin = ImGui::GetItemRectMin(), rmax = ImGui::GetItemRectMax();
+            if (ImGui::IsWindowHovered() && ImGui::IsMouseHoveringRect(ImVec2(rmin.x - 60, rmin.y), ImVec2(rmax.x + 400, rmax.y))) {
+                S.mesh.highlight = i;
+                std::string tx;
+                if (q.diffuse) {
+                    std::string where = atlas::Where(q.diffuse);
+                    tx = "\ndiffuse " + ttpf::Hex(q.diffuse, 16) + "\n" + (where.empty() ? std::string("(not in the ttdb atlases)") : where);
+                }
+                ImGui::SetTooltip("%zu vertices, %zu triangles%s\nsize: %.2f x %.2f x %.2f%s", q.pos.size() / 3, q.idx.size() / 3, q.hasUV ? ", has UVs" : "",
+                                  q.bmax[0] - q.bmin[0], q.bmax[1] - q.bmin[1], q.bmax[2] - q.bmin[2], tx.c_str());
+            }
+            ImGui::PopID();
+        }
+        ImGui::EndChild();
+        return;
+    }
+    if (S.tab == T_TEXTURES && !p.textures.empty()) {
+        auto& t = p.textures[std::clamp(S.texSel, 0, (int)p.textures.size() - 1)];
+        SectionTitle("TEXTURE");
+        if (ImGui::BeginTable("ti", 2, ImGuiTableFlags_SizingFixedFit)) {
+            ImGui::TableSetupColumn("k", 0, 90); ImGui::TableSetupColumn("v", ImGuiTableColumnFlags_WidthStretch);
+            KV("Name", "%s", t.name.c_str()); KV("Size", "%d x %d", t.w, t.h);
+            KV("DXGI", "%s (%d)", ttpf::DxgiName(t.dxgi), t.dxgi); KV("Mip", "%d", t.levels); KV("Type", "%s", t.kind.c_str());
+            ImGui::EndTable();
+        }
+        ImGui::TextColored(C_DIM, "%d textures", (int)p.textures.size());
+        return;
+    }
+    SectionTitle("SELECTION");
+    if (S.sel < 0) { ImGui::TextColored(C_DIM, "Pick an item on the left."); return; }
+    Node& n = S.nodes[S.sel];
+    ImGui::PushTextWrapPos(0); ImGui::TextUnformatted(n.path.c_str()); ImGui::PopTextWrapPos();
+    if (ImGui::BeginTable("si", 2, ImGuiTableFlags_SizingFixedFit)) {
+        ImGui::TableSetupColumn("k", 0, 90); ImGui::TableSetupColumn("v", ImGuiTableColumnFlags_WidthStretch);
+        if (!n.alias.empty()) KV("Internal name", "%s", n.alias.c_str());
+        KV("Type", "%s", (p.ready ? p.type : n.type).c_str());
+        if (n.size >= 0) KV("Size", "%s", FmtBytes(n.size).c_str());
+        if (n.version >= 0) KV("Resource version", "%d", n.version);
+        if (p.ready) {
+            if (p.isMesh) KV("LOD", "%d", p.lods);
+            if (!p.textures.empty()) KV("Textures", "%d", (int)p.textures.size());
+        }
+        ImGui::EndTable();
+    }
+    if (n.kind == K_MEMBER && p.ready) {
+        SectionTitle("ACTIONS");
+        if (ImGui::Button("Extract raw...", ImVec2(-1, 0))) ExtractRaw();
+        if (p.isMesh && ImGui::Button("Open in 3D", ImVec2(-1, 0))) S.forceTab = T_3D;
+        if (!p.textures.empty() && ImGui::Button("Show textures", ImVec2(-1, 0))) S.forceTab = T_TEXTURES;
+    }
+    SectionTitle("LEGEND");
+    const char* legend[] = {"archive", "folder", "nested archive", "model (v2-4)", "texture dictionary (v5)", "other"};
+    ImU32 cols[] = {IM_COL32(232, 178, 82, 255), IM_COL32(200, 170, 110, 255), IM_COL32(150, 130, 230, 255), IM_COL32(90, 200, 150, 255), IM_COL32(90, 170, 255, 255), IM_COL32(140, 146, 156, 255)};
+    for (int i = 0; i < 6; i++) { ImGui::ColorButton(legend[i], ImGui::ColorConvertU32ToFloat4(cols[i]), ImGuiColorEditFlags_NoTooltip, ImVec2(10, 10)); ImGui::SameLine(); ImGui::TextColored(C_DIM, "%s", legend[i]); }
+}
+
+void DrawSettings() {
+    if (S.settingsOpen) {
+        auto& b = S.cfg.b;
+        CopyField(S.sPython, b.python); CopyField(S.sScript, b.script); CopyField(S.sOpenvi, b.openvi); CopyField(S.sGame, b.game);
+        CopyField(S.sExe, b.exe); CopyField(S.sKeybank, b.keybank); CopyField(S.sCrypt, b.cryptCfg);
+        ImGui::OpenPopup("RPF9 settings"); S.settingsOpen = false;
+    }
+    ImGui::SetNextWindowSize(ImVec2(760, 0), ImGuiCond_Appearing);
+    if (ImGui::BeginPopupModal("RPF9 settings", nullptr)) {
+        ImGui::PushTextWrapPos(0);
+        ImGui::TextColored(C_DIM, "RPF9 archives are opened with OpenVI. Keys are recovered from the game's own executable (OpenVI README: find_keybank, cryptfind, rpf9_roles).");
+        ImGui::PopTextWrapPos();
+        auto field = [](const char* label, char* buf) { ImGui::TextColored(C_DIM, "%s", label); ImGui::SetNextItemWidth(-1); ImGui::PushID(label); ImGui::InputText("##", buf, 512); ImGui::PopID(); };
+        field("Python (path to python.exe or a name on PATH)", S.sPython);
+        field("Bridge script (openvi_bridge.py)", S.sScript);
+        field("OpenVI folder", S.sOpenvi);
+        field("Game folder (RPF9_GAME, holds the .rpf files)", S.sGame);
+        field("Game executable (RPF9_EXE)", S.sExe);
+        field("Key packages (RPF9_KEYBANK)", S.sKeybank);
+        field("Crypt config (RPF9_CRYPT_CFG)", S.sCrypt);
+        ImGui::Spacing();
+        if (ImGui::Button("Save and restart")) {
+            auto& b = S.cfg.b;
+            b.python = Wide(S.sPython); b.script = Wide(S.sScript); b.openvi = Wide(S.sOpenvi); b.game = Wide(S.sGame);
+            b.exe = Wide(S.sExe); b.keybank = Wide(S.sKeybank); b.cryptCfg = Wide(S.sCrypt);
+            SaveSettings(); StartBridge(); ImGui::CloseCurrentPopup();
+        }
+        ImGui::SameLine(); if (ImGui::Button("Cancel")) ImGui::CloseCurrentPopup();
+        ImGui::SameLine(); ImGui::TextColored(C_DIM, "%s", Utf8(S.cfg.file).c_str());
+        ImGui::EndPopup();
+    }
+}
+} // namespace
+
+// ------------------------------------------------------------------ dışa açık
+void Rpf9Init(const std::wstring& exeDir) { S.exeDir = exeDir; LoadSettings(); }
+
+void Rpf9CommandLine(const std::wstring& openPath, const std::wstring& tab, int lod) {
+    S.cmdOpen = openPath; S.cmdLod = lod;
+    for (int i = 0; i < T_COUNT; i++) if (Wide(kTabNames[i]) == tab) S.cmdTab = i;
+    if (tab == L"3d") S.cmdTab = T_3D; else if (tab == L"textures") S.cmdTab = T_TEXTURES; else if (tab == L"decoded") S.cmdTab = T_DECODED;
+    else if (tab == L"hex") S.cmdTab = T_HEX; else if (tab == L"info") S.cmdTab = T_INFO;
+}
+
+// testing aid (--shots): moves the camera of the loaded world; x,y,z,yaw,pitch and optionally boxes, ray tracing, decals, detail, hour, weather
+void Rpf9WorldMoveTo(const std::wstring& cam) {
+    float c[5], hour = S.world.hour; int boxes = 0, rtOn = 0, decals = 1, fine = 1, weather = S.world.weather;
+    if (swscanf_s(cam.c_str(), L"%f,%f,%f,%f,%f,%d,%d,%d,%d,%f,%d", &c[0], &c[1], &c[2], &c[3], &c[4], &boxes, &rtOn, &decals, &fine, &hour, &weather) < 5) return;
+    S.world.hour = hour; S.world.weather = weather;
+    S.world.SetCamera(c[0], c[1], c[2], c[3], c[4]);
+    S.world.showMissing = boxes != 0; S.world.rtShadows = rtOn != 0; S.world.decals = decals != 0; S.world.detail = fine != 0;
+}
+void Rpf9WorldCommandLine(const std::wstring& tile, const std::wstring& cam) {
+    if (!tile.empty()) snprintf(S.worldTile, sizeof S.worldTile, "%s", Utf8(tile).c_str());
+    int boxes = 0, rtOn = 1, decals = 1;   // optional 6th value: 1 = boxes for missing models; 7th: 0 = no ray traced
+                                           // shadows; 8th: 0 = no decals (testing)
+    if (!cam.empty() && swscanf_s(cam.c_str(), L"%f,%f,%f,%f,%f,%d,%d,%d", &S.worldCam[0], &S.worldCam[1], &S.worldCam[2], &S.worldCam[3], &S.worldCam[4], &boxes, &rtOn, &decals) >= 5)
+        S.worldCamSet = true;
+    S.world.decals = decals != 0;
+    S.world.showMissing = boxes != 0;
+    S.world.rtShadows = rtOn != 0;
+    S.worldAuto = true;
+    if (const char* p = getenv("TTPF_PICK")) sscanf_s(p, "%f,%f", &S.world.pickAt[0], &S.world.pickAt[1]);      // testing aid: right click there
+}
+
+static void Rpf9Frame() {
+    if (!S.started) StartBridge();
+    if (!S.meshInit) { S.mesh.Init(g_dev, g_ctx); S.meshInit = true; }
+    if (!S.worldInit) { S.world.Init(g_dev, g_ctx); S.worldInit = true; if (const char* fl = getenv("TTPF_FINEST")) S.world.finestLevel = atoi(fl); }   // testing aid
+    S.bridge.Poll();
+    if (S.worldBuild.valid() && S.worldBuild.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
+        auto show = S.worldBuild.get(); S.worldLoading = false; show();
+    }
+    // models as they come from the loaders: some 8 ms of them a frame, starting with another loader each time
+    static size_t first = 0; double left = 8;
+    for (size_t k = 0, n = S.loaders.size(); k < n && left > 0 && k < S.loaders.size(); k++) left -= S.loaders[(first + k) % S.loaders.size()]->Poll(left);
+    first++;
+    PERF("panels");
+    atlas::Poll();
+    PERF("poll");
+    if (S.worldAuto && S.bridge.state() == Bridge::Ready) { S.worldAuto = false; LoadWorld(false); }
+}
+
+void Rpf9ModelCommandLine(const std::wstring& name, int lod, const std::wstring& cam, const std::wstring& sign, bool standins) {
+    snprintf(S.mvFind, sizeof S.mvFind, "%s", Utf8(name).c_str());
+    snprintf(S.mvText, sizeof S.mvText, "%s", Utf8(sign).c_str());
+    S.mvLod = lod; S.mvStandins = standins; S.mvAuto = S.mvFind[0] != 0;
+    if (!cam.empty()) S.mvCamSet = swscanf_s(cam.c_str(), L"%f,%f,%f,%f,%f,%f", &S.mvCam[0], &S.mvCam[1], &S.mvCam[2], &S.mvCam[3], &S.mvCam[4], &S.mvCam[5]) == 6;
+}
+
+void Rpf9ModelDraw(float h) {
+    S.inWorld = false; S.inModel = true;
+    if (!S.mvInit) {                     // before the bridge is polled: its answer may bring a mesh
+        S.mv.Init(g_dev, g_ctx); S.mvInit = true;
+        S.mv.orbit = true; S.mv.allowRt = S.mv.rtShadows = false; S.mv.fog = S.mv.water = S.mv.grass = false;
+    }
+    Rpf9Frame();
+    if (S.mvAuto && S.bridge.state() == Bridge::Ready) { S.mvAuto = false; ModelFind(true); }
+    if (S.world.pickNew && S.bridge.state() == Bridge::Ready) ModelOpenPicked();
+    float leftW = 330, rightW = 330, sp = ImGui::GetStyle().ItemSpacing.x;
+    ImGui::BeginChild("mleft", ImVec2(leftW, h), ImGuiChildFlags_Borders); DrawModelList(); ImGui::EndChild();
+    ImGui::SameLine();
+    float cw = ImGui::GetContentRegionAvail().x - rightW - sp;
+    ImGui::BeginChild("mcenter", ImVec2(cw, h), ImGuiChildFlags_Borders, ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse); DrawModelView(); ImGui::EndChild();
+    ImGui::SameLine();
+    ImGui::BeginChild("mright", ImVec2(rightW, h), ImGuiChildFlags_Borders); DrawModelParts(); ImGui::EndChild();
+    DrawSettings();
+}
+
+void Rpf9WorldDraw(float h) {
+    S.inModel = false;
+    S.inWorld = true;
+    Rpf9Frame();
+    float rightW = 340, sp = ImGui::GetStyle().ItemSpacing.x;
+    float cw = ImGui::GetContentRegionAvail().x - rightW - sp;
+    ImGui::BeginChild("wcenter", ImVec2(cw, h), ImGuiChildFlags_Borders, ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
+    DrawWorld();
+    ImGui::EndChild();
+    ImGui::SameLine();
+    ImGui::BeginChild("wright", ImVec2(rightW, h), ImGuiChildFlags_Borders);
+    DrawRight();
+    ImGui::EndChild();
+    DrawSettings();
+    if (!S.world.empty()) PumpWorld(); else if (S.worldLoading) SyncLoaders();
+    static bool toModel = GetEnvironmentVariableW(L"TTPF_TO_MODEL", nullptr, 0) > 0;     // testing aid: on to the Model tab
+    if (toModel && S.world.pickNew) { toModel = false; g_modelRequest = true; }
+}
+
+void Rpf9Draw(float h) {
+    S.inWorld = S.inModel = false;
+    Rpf9Frame();
+    float leftW = 400, rightW = 300, sp = ImGui::GetStyle().ItemSpacing.x;
+    ImGui::BeginChild("r9left", ImVec2(leftW, h), ImGuiChildFlags_Borders);
+    DrawLeft();
+    ImGui::EndChild();
+    ImGui::SameLine();
+    float cw = ImGui::GetContentRegionAvail().x - rightW - sp;
+    ImGui::BeginChild("r9center", ImVec2(cw, h), ImGuiChildFlags_Borders, ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
+    if (ImGui::BeginTabBar("r9tabs")) {
+        for (int i = 0; i < T_COUNT; i++) {
+            ImGuiTabItemFlags f = S.forceTab == i ? ImGuiTabItemFlags_SetSelected : 0;
+            if (ImGui::BeginTabItem(kTabNames[i], nullptr, f)) {
+                S.tab = i;
+                switch (i) {
+                case T_INFO: DrawInfo(); break; case T_HEX: DrawHex(); break; case T_DECODED: DrawDecoded(); break;
+                case T_TEXTURES: DrawTextures(); break; case T_3D: Draw3D(); break; case T_TEXT: DrawText(); break;
+                }
+                ImGui::EndTabItem();
+            }
+        }
+        S.forceTab = -1;
+        ImGui::EndTabBar();
+    }
+    ImGui::EndChild();
+    ImGui::SameLine();
+    ImGui::BeginChild("r9right", ImVec2(rightW, h), ImGuiChildFlags_Borders);
+    DrawRight();
+    ImGui::EndChild();
+    DrawSettings();
+    if (!S.world.empty()) PumpWorld(); else if (S.worldLoading) SyncLoaders();      // keeps streaming in the background
+}
+
+void Rpf9StatusBar() {
+    auto st = S.bridge.state();
+    const char* s = st == Bridge::Ready ? "OpenVI ready" : st == Bridge::Starting ? "OpenVI starting" : st == Bridge::Failed ? "OpenVI error" : "OpenVI off";
+    ImGui::TextColored(st == Bridge::Ready ? C_OK : st == Bridge::Failed ? C_BAD : C_WARN, "%s", s);
+    if (S.bridge.busy()) { ImGui::SameLine(); ImGui::TextColored(C_WARN, "  working: %s", S.bridge.busyWhat().c_str()); }
+    if (S.sel >= 0 && S.sel < (int)S.nodes.size()) { ImGui::SameLine(0, 24); ImGui::TextColored(C_DIM, "%s", S.nodes[S.sel].path.c_str()); }
+    if (!S.status.empty()) { ImGui::SameLine(0, 24); ImGui::TextColored(C_ACC, "%s", S.status.c_str()); }
+}
+
+void Rpf9MenuItems() {
+    if (ImGui::MenuItem("Settings...")) S.settingsOpen = true;
+    if (ImGui::MenuItem("Restart OpenVI")) StartBridge();
+    ImGui::Separator();
+    bool member = S.pv.ready;
+    if (ImGui::MenuItem("Extract raw...", nullptr, false, member)) ExtractRaw();
+    if (ImGui::MenuItem("Save OBJ...", nullptr, false, !S.mesh.empty())) SaveObj();
+    if (ImGui::MenuItem("Save texture as PNG...", nullptr, false, !S.texRgba.empty())) SaveTexPng();
+}
+
+// testing aid (TTPF_LAPSE=<path prefix>): what the loading looks like. A picture 2, 4, 7, 11, 16, 23, 32 and 45 s after the map
+// came, and a line a second in <prefix>log.txt
+std::wstring Rpf9Lapse() {
+    static const wchar_t* prefix = _wgetenv(L"TTPF_LAPSE");
+    if (!prefix || S.world.empty() || S.worldLoading) return L"";
+    static const double t0 = ImGui::GetTime();
+    static size_t next = 0; static int sec = -1;
+    static FILE* log = _wfopen((std::wstring(prefix) + L"log.txt").c_str(), L"w");
+    const double t = ImGui::GetTime() - t0, at[] = {2, 4, 7, 11, 16, 23, 32, 45};
+    static double prev = t; static FILE* slow = _wfopen((std::wstring(prefix) + L"slow.txt").c_str(), L"w");
+    if (slow && t - prev > 0.4) { fprintf(slow, "%.1f s: a frame of %.1f s, world %.0f ms, sky %.0f ms\n", t, t - prev, S.world.lastMs, S.world.timecycle.ms); fflush(slow); }
+    prev = t;
+    if (log && (int)t != sec) {
+        sec = (int)t;
+        const atlas::Traffic tr = atlas::TakeTraffic();
+        DXGI_QUERY_VIDEO_MEMORY_INFO vm{};
+        IDXGIDevice* dd = nullptr; IDXGIAdapter* ad = nullptr; IDXGIAdapter3* a3 = nullptr;
+        if (g_dev && SUCCEEDED(g_dev->QueryInterface(&dd)) && SUCCEEDED(dd->GetAdapter(&ad)) && SUCCEEDED(ad->QueryInterface(&a3)))
+            { a3->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL, &vm); fprintf(log, "shared %.0f of %.0f MB ", vm.CurrentUsage / 1048576.0, vm.Budget / 1048576.0); a3->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &vm); }
+        if (a3) a3->Release(); if (ad) ad->Release(); if (dd) dd->Release();
+        int a = 0, b = 0, c = 0, n = 0; atlas::Counts(a, b, c);
+        for (auto& m : S.world.models()) n += m.state == WorldModel::Loaded;
+        fprintf(log, "%3d s  visible %6d  drawn %6d  waiting %5d  grey parts %5d  holes %d + %d  models %5d  textures %5d (%.0f MB)  %.0f fps, cpu %.1f ms, sent %.0f MB in %d (again %d), dropped %d, models %.0f MB, card %.0f of %.0f MB\n", sec, S.world.visible,
+                S.world.drawn, S.world.waiting, S.world.grey, S.world.holes, S.world.holesTex, n, a, atlas::GpuBytes() / 1048576.0, ImGui::GetIO().Framerate, S.world.cpuMs, tr.sent / 1048576.0, tr.uploads, tr.again, tr.dropped, S.world.gpuBytes / 1048576.0,
+                vm.CurrentUsage / 1048576.0, vm.Budget / 1048576.0);
+        if (sec == 11 || sec == 30) fprintf(log, "%s", atlas::Kinds().c_str());
+        fflush(log);
+    }
+    // TTPF_FLY: metres a second straight ahead from 12 s on
+    static const char* fly = getenv("TTPF_FLY"); static double flown = 12;
+    if (fly && t > flown) {
+        const float step = (float)((t - flown) * atof(fly)); flown = t;
+        S.world.cam[0] += cosf(S.world.yaw) * step; S.world.cam[1] += sinf(S.world.yaw) * step;
+    }
+    // TTPF_WIGGLE: from 14 s on what a hand does with the mouse: 1.5 s of turning a little, 2.5 s of rest, there and back
+    static const char* wig = getenv("TTPF_WIGGLE"); static double wigged = 14;
+    if (wig && t > wigged) {
+        const double in = fmod(t - 14, 4); const int turn = (int)((t - 14) / 4);
+        if (in < 1.5) S.world.yaw += (float)((t - wigged) * atof(wig) * 3.14159265 / 180 / 1.5) * (turn % 4 < 2 ? 1 : -1);
+        wigged = t;
+    }
+    if (next >= std::size(at) || t < at[next]) return L"";
+    wchar_t n[16]; swprintf_s(n, L"%02d.png", (int)at[next++]);
+    return std::wstring(prefix) + n;
+}
+
+bool Rpf9Busy() {
+    return !S.started || S.bridge.state() == Bridge::Starting || S.bridge.busy() || S.pv.loading || S.meshLoading || S.texLoading || !S.cmdOpen.empty() ||
+           (S.tab == T_3D && S.mesh.shade == SHADE_TEXTURED && !S.mesh.empty() && atlas::Busy()) || S.worldAuto ||
+           (S.inModel && (S.mvAuto || S.mvFinding || S.mvLoading || (S.mv.textured && atlas::Busy()))) ||
+           (S.inWorld && (S.world.pickAt[0] >= 0 || S.worldLoading || S.worldInflight > 0 || (S.world.textured && atlas::Busy())));
+}
+
+void Rpf9Shutdown() {
+    if (S.worldBuild.valid()) S.worldBuild.wait();
+    S.bridge.Stop();
+    for (auto& f : S.loadersStarting) S.loaders.push_back(f.get());
+    S.loadersStarting.clear();
+    for (auto& b : S.loaders) b->Stop();
+    S.loaders.clear();
+    if (S.meshInit) S.mesh.Shutdown();
+    if (S.worldInit) S.world.Shutdown();
+    if (S.mvInit) S.mv.Shutdown();
+    atlas::Shutdown();
+    S.tex.Release();
+}

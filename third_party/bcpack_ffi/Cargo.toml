@@ -1,0 +1,17 @@
+[package]
+name = "bcpack_ffi"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "C ABI wrapper around bcpack-rs for LeonidaWalker"
+
+[lib]
+crate-type = ["staticlib"]
+path = "src/lib.rs"
+
+[dependencies]
+bcpack-rs = { path = "../bcpack-rs", default-features = false }
+
+[profile.release]
+opt-level = 3
+codegen-units = 1

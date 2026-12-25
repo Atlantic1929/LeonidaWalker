@@ -1,0 +1,8 @@
+marsh_wires -3313,755,77,56,-20
+pylon -3365,790,48,45,5
+street_pole -3300,790,18,80,8
+flowing_water -3851,730,13,292,-32
+marina -959,-2087,22,85,-25
+interior_hall 2017,1597,27,184,-15
+interior_kitchen 2005,1597,27,303,-20
+from_above -3765,-72,3050,87,-70

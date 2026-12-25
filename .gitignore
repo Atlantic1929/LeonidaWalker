@@ -1,0 +1,11 @@
+# built / local
+*.exe
+*.log
+*.pkl
+tx/
+screenshots/
+rpf9_settings.ini
+__pycache__/
+*.pyc
+imgui.ini
+shader_cache/
