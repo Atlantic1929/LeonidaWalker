@@ -47,8 +47,19 @@ jobs:
           $p = Start-Process "out\LeonidaWalker-$env:VERSION\LeonidaWalker.exe" -PassThru -ArgumentList '--world', '--capture', $picture, '--frames', '5'
           if (-not $p.WaitForExit(420000)) { $p.Kill(); throw 'it did not end' }
           if (Test-Path $errors) { Get-Content $errors; throw 'a shader does not compile' }
+          $note = "out\LeonidaWalker-$env:VERSION\LeonidaWalker_crash.txt"; if (Test-Path $note) { Get-Content $note; Copy-Item $note out }
           if ($p.ExitCode -ne 0) { throw "it ended with $($p.ExitCode)" }
           if (-not (Test-Path $picture)) { throw 'it made no picture' }
+      - name: What a crash note is read with
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: map
+          path: |
+            out/build/LeonidaWalker.map
+            out/LeonidaWalker_crash.txt
+          if-no-files-found: ignore
+          retention-days: 90
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: LeonidaWalker-win64

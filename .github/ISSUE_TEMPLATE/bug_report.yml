@@ -8,7 +8,7 @@ body:
     id: what
     attributes:
       label: What happens, and what should happen?
-      description: Drag pictures into this box.
+      description: Drag pictures into this box. After a crash, also LeonidaWalker_crash.txt from the program's folder.
     validations:
       required: true
   - type: input

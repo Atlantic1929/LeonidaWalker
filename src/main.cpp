@@ -69,10 +69,11 @@ static bool CreateDevice(HWND h, bool allow12) {
     D3D_FEATURE_LEVEL fl; const D3D_FEATURE_LEVEL fls[2] = {D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_10_0};
     IDXGIFactory6* fac = nullptr; IDXGIAdapter1* fast = nullptr;          // of a laptop's two cards the fast one
     if (SUCCEEDED(CreateDXGIFactory2(0, IID_PPV_ARGS(&fac)))) { fac->EnumAdapterByGpuPreference(0, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE, IID_PPV_ARGS(&fast)); fac->Release(); }
-    HRESULT r = E_FAIL;
+    HRESULT r = E_FAIL; static const bool software = getenv("TTPF_WARP") != nullptr;      // testing aid: as on a computer without a graphics card
+    if (fast && software) { fast->Release(); fast = nullptr; }
     if (fast) { r = D3D11CreateDeviceAndSwapChain(fast, D3D_DRIVER_TYPE_UNKNOWN, nullptr, 0, fls, 2, D3D11_SDK_VERSION, &sd, &g_swap, &g_dev, &fl, &g_ctx); fast->Release(); }
-    if (r != S_OK) r = D3D11CreateDeviceAndSwapChain(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0, fls, 2, D3D11_SDK_VERSION, &sd, &g_swap, &g_dev, &fl, &g_ctx);
-    if (r == DXGI_ERROR_UNSUPPORTED) r = D3D11CreateDeviceAndSwapChain(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0, fls, 2, D3D11_SDK_VERSION, &sd, &g_swap, &g_dev, &fl, &g_ctx);
+    if (r != S_OK && !software) r = D3D11CreateDeviceAndSwapChain(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0, fls, 2, D3D11_SDK_VERSION, &sd, &g_swap, &g_dev, &fl, &g_ctx);
+    if (r == DXGI_ERROR_UNSUPPORTED || software) r = D3D11CreateDeviceAndSwapChain(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0, fls, 2, D3D11_SDK_VERSION, &sd, &g_swap, &g_dev, &fl, &g_ctx);
     if (r != S_OK) return false;
     IDXGIDevice* dd = nullptr; IDXGIAdapter* ad = nullptr;
     if (SUCCEEDED(g_dev->QueryInterface(IID_PPV_ARGS(&dd))) && SUCCEEDED(dd->GetAdapter(&ad))) {
@@ -1076,7 +1077,27 @@ static LRESULT WINAPI WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     return DefWindowProcW(h, msg, wp, lp);
 }
 
+// A crash leaves a note beside the program: what, and where in which module (offsets into LeonidaWalker.map). Names of files only, no folders
+static LONG WINAPI Crashed(EXCEPTION_POINTERS* e) {
+    wchar_t path[MAX_PATH]; GetModuleFileNameW(nullptr, path, MAX_PATH); if (wchar_t* s = wcsrchr(path, L'\\')) s[1] = 0; wcscat_s(path, L"LeonidaWalker_crash.txt");
+    FILE* f = nullptr; if (_wfopen_s(&f, path, L"w")) return EXCEPTION_CONTINUE_SEARCH;
+    fprintf(f, "LeonidaWalker 0.1.0, %s\ncode %08lx", g_gpuName.c_str(), e->ExceptionRecord->ExceptionCode);
+    if (e->ExceptionRecord->ExceptionCode == EXCEPTION_ACCESS_VIOLATION) fprintf(f, ", %s %p", e->ExceptionRecord->ExceptionInformation[0] ? "writing" : "reading", (void*)e->ExceptionRecord->ExceptionInformation[1]);
+    fprintf(f, "\n"); CONTEXT c = *e->ContextRecord;
+    for (int i = 0; i < 40 && c.Rip; i++) {
+        HMODULE m = nullptr; char name[MAX_PATH] = "?"; GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, (LPCWSTR)c.Rip, &m); if (m) GetModuleFileNameA(m, name, MAX_PATH);
+        const char* s = strrchr(name, '\\'); fprintf(f, "%s + %llx\n", s ? s + 1 : name, (unsigned long long)(c.Rip - (m ? (DWORD64)m : 0))); fflush(f);
+        DWORD64 base = 0, frame = 0; void* handler = nullptr; PRUNTIME_FUNCTION fn = RtlLookupFunctionEntry(c.Rip, &base, nullptr);
+        if (fn) RtlVirtualUnwind(UNW_FLAG_NHANDLER, base, c.Rip, fn, &c, &handler, &frame, nullptr);
+        else if (!m && i) break;
+        else { c.Rip = *(DWORD64*)c.Rsp; c.Rsp += 8; }
+    }
+    fclose(f); return EXCEPTION_CONTINUE_SEARCH;
+}
+
 int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
+    SetUnhandledExceptionFilter(Crashed);
+    if (getenv("TTPF_CRASH")) *(volatile int*)16 = 1;      // testing aid
     CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
     ImGui_ImplWin32_EnableDpiAwareness();
     float scale = ImGui_ImplWin32_GetDpiScaleForMonitor(MonitorFromPoint(POINT{0, 0}, MONITOR_DEFAULTTOPRIMARY));
