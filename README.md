@@ -15,7 +15,7 @@
 
 </div>
 
-LeonidaWalker is a map, model and texture explorer for the PC files of the game. The map streams in around you as you fly. It is written in C++
+LeonidaWalker is a map, model and texture explorer for the files of the game (Xbox Series build). The map streams in around you as you fly. It is written in C++
 with Direct3D and [Dear ImGui](https://github.com/ocornut/imgui).
 
 The name is a nod to [CodeWalker](https://github.com/dexyfex/CodeWalker), which showed how good such a tool can be. This is a separate project:
