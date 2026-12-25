@@ -372,6 +372,8 @@ std::vector<uint8_t> Archives::Read(const std::string& archive, const Entry& e) 
 }
 std::vector<uint8_t> Archives::Read(const std::string& path, Entry* out) {
     const Entry e = Resolve(path); if (out) *out = e;
+    static const char* closed = getenv("TTPF_CLOSED");         // testing aid: the encrypted files that were asked for
+    if (closed && e.crypt) { std::lock_guard<std::mutex> l(m_); std::ofstream(closed, std::ios::app) << path << "\n"; }
     return Read(path.substr(0, path.find('/')), e);
 }
 

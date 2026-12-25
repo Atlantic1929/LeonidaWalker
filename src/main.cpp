@@ -950,7 +950,7 @@ static void DrawFrame() {
             ImGui::EndMenu();
         }
         if (ImGui::BeginMenu("Help")) {
-            ImGui::TextColored(C_ACC, "LeonidaWalker 0.1.0");
+            ImGui::TextColored(C_ACC, "LeonidaWalker 0.1.1");
             ImGui::TextColored(C_DIM, "Map, model and texture explorer. Unofficial: not connected to Rockstar Games or Take-Two.");
             ImGui::TextColored(C_DIM, "Contains no game files; needs your own copy of the game.");
             ImGui::Separator();
@@ -1081,7 +1081,7 @@ static LRESULT WINAPI WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
 static LONG WINAPI Crashed(EXCEPTION_POINTERS* e) {
     wchar_t path[MAX_PATH]; GetModuleFileNameW(nullptr, path, MAX_PATH); if (wchar_t* s = wcsrchr(path, L'\\')) s[1] = 0; wcscat_s(path, L"LeonidaWalker_crash.txt");
     FILE* f = nullptr; if (_wfopen_s(&f, path, L"w")) return EXCEPTION_CONTINUE_SEARCH;
-    fprintf(f, "LeonidaWalker 0.1.0, %s\ncode %08lx", g_gpuName.c_str(), e->ExceptionRecord->ExceptionCode);
+    fprintf(f, "LeonidaWalker 0.1.1, %s\ncode %08lx", g_gpuName.c_str(), e->ExceptionRecord->ExceptionCode);
     if (e->ExceptionRecord->ExceptionCode == EXCEPTION_ACCESS_VIOLATION) fprintf(f, ", %s %p", e->ExceptionRecord->ExceptionInformation[0] ? "writing" : "reading", (void*)e->ExceptionRecord->ExceptionInformation[1]);
     fprintf(f, "\n"); CONTEXT c = *e->ContextRecord;
     for (int i = 0; i < 40 && c.Rip; i++) {
@@ -1104,7 +1104,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
 
     // komut satırı: dosyalar/klasörler + test seçenekleri
     int argc; wchar_t** argv = CommandLineToArgvW(GetCommandLineW(), &argc);
-    std::vector<std::wstring> openPaths; int argSel = -1, argTab = -1, argMip = -1, argW = 0, argH = 0; bool argFind = false, argDx11 = false; std::wstring capture; int captureFrames = 90; std::vector<std::pair<std::wstring, std::wstring>> shots; size_t shot = 0;
+    std::vector<std::wstring> openPaths; int argSel = -1, argTab = -1, argMip = -1, argScreen = 0, argW = 0, argH = 0; bool argFind = false, argDx11 = false; std::wstring capture; int captureFrames = 90; std::vector<std::pair<std::wstring, std::wstring>> shots; size_t shot = 0;
     std::wstring rpf9Open, rpf9Tab, worldTile, worldCam; int rpf9Lod = 0; bool world = false;
     std::wstring modelName, modelCam, modelSign; int modelLod = 0; bool modelStandins = false;
     for (int i = 1; i < argc; i++) {
@@ -1183,6 +1183,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
             } catch (std::exception& e) { out << "ERROR: " << e.what() << "\n"; }
             return 0;
         }
+        else if (a == L"--screen" && i + 1 < argc) argScreen = _wtoi(argv[++i]);
         else if (a == L"--size" && i + 1 < argc) { swscanf_s(argv[++i], L"%dx%d", &argW, &argH); }
         else openPaths.push_back(a);
     }
@@ -1201,6 +1202,11 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
     RegisterClassExW(&wc);
     int W = argW ? argW : (int)(1500 * scale), H = argH ? argH : (int)(900 * scale);
     RECT work; SystemParametersInfoW(SPI_GETWORKAREA, 0, &work, 0);
+    if (!argScreen) argScreen = Rpf9Screen();
+    if (argScreen > 1) {                                      // 2 ..: the screens that are not the main one, from left to right
+        std::vector<RECT> other; EnumDisplayMonitors(nullptr, nullptr, [](HMONITOR m, HDC, LPRECT, LPARAM o) -> BOOL { MONITORINFO i = {sizeof i}; if (GetMonitorInfoW(m, &i) && !(i.dwFlags & MONITORINFOF_PRIMARY)) ((std::vector<RECT>*)o)->push_back(i.rcWork); return TRUE; }, (LPARAM)&other);
+        std::sort(other.begin(), other.end(), [](auto& a, auto& b) { return a.left < b.left; }); if (argScreen - 2 < (int)other.size()) { work = other[argScreen - 2]; scale = ImGui_ImplWin32_GetDpiScaleForMonitor(MonitorFromRect(&work, MONITOR_DEFAULTTONEAREST)); }
+    }
     int workW = work.right - work.left, workH = work.bottom - work.top;
     bool fill = !argW || W >= workW || H >= workH;            // no --size, or one the screen cannot hold: maximized
     int X = work.left + std::max(0, (workW - W) / 2), Y = work.top + std::max(0, (workH - H) / 2);   // else centred
@@ -1253,6 +1259,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
         const float clear[4] = {0.08f, 0.09f, 0.1f, 1};
         g_ctx->OMSetRenderTargets(1, &g_rtv, nullptr); g_ctx->ClearRenderTargetView(g_rtv, clear);
         ImGui_ImplDX11_RenderDrawData(ImGui::GetDrawData());
+        PERF("ui-draw");
         if (std::wstring lapse = Rpf9Lapse(); !lapse.empty()) CaptureBackbuffer(lapse);
         static const int quiet = getenv("TTPF_QUIET") ? atoi(getenv("TTPF_QUIET")) : 20;      // testing aid: frames drawn once all is loaded
         if (g_rpf9 && Rpf9Busy()) frame = std::min(frame, captureFrames - quiet);    // until all has been read

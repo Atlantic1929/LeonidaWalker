@@ -598,6 +598,7 @@ PO ps(VO i) {
                     float c = abs(dot(normalize(cross(ddx(i.w), ddy(i.w)) + 1e-12), normalize(cam.xyz - i.w)));
                     clip(alpha - min(tdLow + 1 - pow(max(c, 1e-4), tdHigh), tdPower));
                 }
+                alpha = saturate(alpha * tdGain);      // FOLIAGE_GAIN: the coarse models of a tree have fewer, fuller leaves
                 clip(alpha - 0.05);
             } else if (cutout > 0 && params.y > 0.5) {   // the game dithers by the alpha, sharper up close: the same
                 float up = saturate(1 - tex.CalculateLevelOfDetail(smp, i.uv)), w = max(1 - up, 1e-4);   // coverage
@@ -1514,7 +1515,7 @@ void WorldView::Clear() {
     rtPending_.clear();
     models_.clear(); want_.clear();
     // swapped out, not cleared: a whole-map world holds a few GB here, and clear() keeps the capacity
-    bulbs.clear(); std::vector<WorldEntity>().swap(ents_); std::vector<WorldEntitySrc>().swap(src_);
+    bulbs.clear(); std::vector<WorldEntity>().swap(ents_); std::vector<WorldEntitySrc>().swap(src_); std::vector<WorldInstance>().swap(insts_); file_ = {};
     std::vector<int>().swap(kids_); std::vector<int>().swap(kidStart_); std::vector<int>().swap(roots_);
     cellStart_.clear(); cellRoots_.clear(); cellMaxLod_.clear(); gridW_ = gridH_ = 0;
     gpuBytes = 0; instCap_ = 0; REL(ID3D11Buffer, instVb_);
@@ -1535,7 +1536,7 @@ void WorldView::CloseGrass() {
 // first comes near the camera.
 bool WorldView::SetGrassFile(const std::wstring& path) {
     CloseGrass();
-    HANDLE fh = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_FLAG_RANDOM_ACCESS, nullptr);
+    HANDLE fh = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_FLAG_RANDOM_ACCESS, nullptr);
     if (fh == INVALID_HANDLE_VALUE) return false;
     grassFile_ = fh;
     LARGE_INTEGER sz{};
@@ -1563,8 +1564,9 @@ void WorldView::KeepGrass(const std::vector<float>& boxes) {
 }
 
 void WorldView::SetWorld(std::vector<WorldEntity>&& ents, std::vector<WorldEntitySrc>&& src, std::vector<WorldModel>&& models,
-                         const float* mn, const float* mx) {
+                         const float* mn, const float* mx, std::vector<WorldInstance>&& insts, InstanceFile&& file) {
     Clear();
+    insts_ = std::move(insts); file_ = std::move(file);
     ents_ = std::move(ents); src_ = std::move(src); models_ = std::move(models);
     memcpy(min_, mn, 12); memcpy(max_, mx, 12);
     Derive();
@@ -1583,12 +1585,28 @@ void WorldView::SetWorld(std::vector<WorldEntity>&& ents, std::vector<WorldEntit
     for (int i = 0; i < n; i++) if (ents_[i].parent >= 0) kids_[fill[ents_[i].parent]++] = i;
     BoundParents();
     BuildGrid();
+    std::vector<int>().swap(roots_);
     Home();
+}
+
+void InstanceFile::Read(size_t i, float m[12], float box[6]) const {
+    float f[19]; memcpy(f, rec + (which.empty() ? i : which[i]) * kRecord, sizeof f);
+    // the 3x3 is stored transposed (inverted, like the entities' rotations): batch LODs of fences showed it
+    for (int r = 0; r < 3; r++) { for (int c = 0; c < 3; c++) m[r * 4 + c] = f[c * 4 + r]; m[r * 4 + 3] = f[r * 4 + 3]; }
+    if (box) memcpy(box, f + 13, 24);
+}
+
+WorldEntity WorldView::Entity(int i) const {
+    if ((size_t)i < ents_.size()) return ents_[i];
+    const WorldInstance& q = insts_[i - ents_.size()]; WorldEntity e; float box[6];
+    file_.Read(i - ents_.size(), e.m, box); WorldInstanceBounds(e, box, box + 3);
+    e.lodDist = q.lodDist; e.childLod = 0; e.nearDist = q.nearDist; e.model = q.model; e.parent = -1; e.children = 0; e.lodLevel = 6; e.hasM = true;
+    return e;
 }
 
 void WorldView::Adopt(WorldView& b) {
     Clear();
-    ents_ = std::move(b.ents_); src_ = std::move(b.src_); models_ = std::move(b.models_);
+    ents_ = std::move(b.ents_); insts_ = std::move(b.insts_); file_ = std::move(b.file_); src_ = std::move(b.src_); models_ = std::move(b.models_);
     kidStart_ = std::move(b.kidStart_); kids_ = std::move(b.kids_); roots_ = std::move(b.roots_);
     cellStart_ = std::move(b.cellStart_); cellRoots_ = std::move(b.cellRoots_); cellMaxLod_ = std::move(b.cellMaxLod_);
     memcpy(bandMax_, b.bandMax_, sizeof bandMax_); memcpy(gridMin_, b.gridMin_, sizeof gridMin_);
@@ -1622,36 +1640,47 @@ void WorldView::BoundParents() {
     }
 }
 
+std::string WorldView::Memory() const {
+    auto mb = [](size_t b) { return std::to_string(b >> 20); }; size_t sub = 0, rtw = 0, gc = 0;
+    for (auto& m : models_) { sub += sizeof m + m.path.capacity() + m.name.capacity() + m.subs.capacity() * sizeof(WorldSubmesh); rtw += m.rtPos.capacity() * 4 + m.rtIdx.capacity() * 4; }
+    for (auto& g : grassCache_) gc += g.m.capacity() * 4;
+    return "entities " + mb(ents_.capacity() * sizeof(WorldEntity)) + " instances " + mb(insts_.capacity() * sizeof(WorldInstance)) + " sources " + mb(src_.capacity() * sizeof(WorldEntitySrc)) + " lists " + mb((kidStart_.capacity() + kids_.capacity() + roots_.capacity() + cellRoots_.capacity() + cellStart_.capacity()) * 4) +
+        " fades " + mb([&] { size_t n = 0; for (auto& b : fades_) n += b ? sizeof(FadeBlock) : 0; return n; }()) + " models " + mb(sub) + " for rays " + mb(rtw) + " + " + mb(rt::Waiting()) + " grass " + mb(gc + grass_.capacity() * sizeof(GrassBatch));
+}
+
 void WorldView::BuildGrid() {
     cellStart_.clear(); cellRoots_.clear(); cellMaxLod_.clear(); gridW_ = gridH_ = 0;
     for (float& b : bandMax_) b = 0;
-    if (roots_.empty()) return;
+    const size_t own = roots_.size(), all = own + insts_.size(); if (!all) return;       // every instance is a root
+    auto root = [&](size_t k) { return k < own ? roots_[k] : (int)(ents_.size() + (k - own)); };
+    struct At { float x, y, lodDist; };
+    auto at = [&](size_t k) { if (k < own) { const WorldEntity& e = ents_[roots_[k]]; return At{e.px(), e.py(), e.lodDist}; } const WorldInstance& q = insts_[k - own]; return At{q.pos[0], q.pos[1], q.lodDist}; };
     float lo[2] = {1e30f, 1e30f}, hi[2] = {-1e30f, -1e30f};
-    for (int r : roots_) for (int a = 0; a < 2; a++) { lo[a] = std::min(lo[a], ents_[r].m[a * 4 + 3]); hi[a] = std::max(hi[a], ents_[r].m[a * 4 + 3]); }
+    for (size_t k = 0; k < all; k++) { const At e = at(k); lo[0] = std::min(lo[0], e.x); hi[0] = std::max(hi[0], e.x); lo[1] = std::min(lo[1], e.y); hi[1] = std::max(hi[1], e.y); }
     cellSize_ = std::max(128.0f, std::max(hi[0] - lo[0], hi[1] - lo[1]) / 512.0f);
     gridMin_[0] = lo[0]; gridMin_[1] = lo[1];
     gridW_ = (int)((hi[0] - lo[0]) / cellSize_) + 1; gridH_ = (int)((hi[1] - lo[1]) / cellSize_) + 1;
     int cells = gridW_ * gridH_, total = cells * kBands;
-    auto slotOf = [&](const WorldEntity& e) {
-        int cx = std::clamp((int)((e.px() - gridMin_[0]) / cellSize_), 0, gridW_ - 1);
-        int cy = std::clamp((int)((e.py() - gridMin_[1]) / cellSize_), 0, gridH_ - 1);
+    auto slotOf = [&](const At& e) {
+        int cx = std::clamp((int)((e.x - gridMin_[0]) / cellSize_), 0, gridW_ - 1);
+        int cy = std::clamp((int)((e.y - gridMin_[1]) / cellSize_), 0, gridH_ - 1);
         float l = e.lodDist;
         int b = l < 300 ? 0 : l < 1000 ? 1 : l < 3000 ? 2 : 3;
         return b * cells + cy * gridW_ + cx;
     };
     std::vector<int> count(total + 1, 0);
     cellMaxLod_.assign(total, 0.0f);
-    for (int r : roots_) {
-        int c = slotOf(ents_[r]);
+    for (size_t k = 0; k < all; k++) {
+        const At e = at(k); int c = slotOf(e);
         count[c + 1]++;
-        cellMaxLod_[c] = std::max(cellMaxLod_[c], ents_[r].lodDist);
-        bandMax_[c / cells] = std::max(bandMax_[c / cells], ents_[r].lodDist);
+        cellMaxLod_[c] = std::max(cellMaxLod_[c], e.lodDist);
+        bandMax_[c / cells] = std::max(bandMax_[c / cells], e.lodDist);
     }
     cellStart_.assign(total + 1, 0);
     for (int c = 0; c < total; c++) cellStart_[c + 1] = cellStart_[c] + count[c + 1];
-    cellRoots_.assign(roots_.size(), 0);
+    cellRoots_.assign(all, 0);
     std::vector<int> fill(cellStart_.begin(), cellStart_.end() - 1);
-    for (int r : roots_) cellRoots_[fill[slotOf(ents_[r])]++] = r;
+    for (size_t k = 0; k < all; k++) cellRoots_[fill[slotOf(at(k))]++] = root(k);
 }
 
 void WorldInstanceBounds(WorldEntity& e, const float* bmin, const float* bmax) {
@@ -1774,52 +1803,84 @@ void WorldView::OnFailed(int model) {
     if (model >= 0 && model < (int)models_.size()) models_[model].state = WorldModel::Failed;
 }
 
-void WorldView::OnMesh(int model, std::vector<WorldPart>&& parts, int lod) {
-    if (model < 0 || model >= (int)models_.size()) return;
-    WorldModel& m = models_[model];
-    std::vector<float> vb; std::vector<uint32_t> ib;
-    m.subs.clear();
-    size_t allV = 0, allI = 0;
+// A model's vertices, indices and their buffers: apart from OnMesh, as the threads that read the models do this too
+PackedMesh::~PackedMesh() { REL(ID3D11Buffer, gvb); REL(ID3D11Buffer, gib); }
+std::unique_ptr<PackedMesh> PackMesh(ID3D11Device* dev, std::vector<WorldPart>& parts, const float* until, bool rays) {
+    auto made = std::make_unique<PackedMesh>(); PackedMesh& q = *made;
+    // levels without a part, and what follows them, are left out: the one before goes on
+    q.levels = 1; if (until) { bool there[4] = {}; for (auto& p : parts) if (p.level >= 0 && p.level < 4 && !p.idx.empty()) there[p.level] = true; while (q.levels < 4 && there[0] && there[q.levels] && until[q.levels - 1] > 0) q.levels++; }
+    if (until) { int least = 99; for (auto& p : parts) least = std::min(least, p.level); if (least > 0) for (auto& p : parts) p.level = p.level == least ? 0 : 99; }
+    parts.erase(std::remove_if(parts.begin(), parts.end(), [&](const WorldPart& p) { return until && p.level >= q.levels; }), parts.end());
+    size_t allV = 0, allI = 0, rtV = 0, rtI = 0;            // rt: of the first level, what casts shadows
     for (auto& p : parts) { allV += p.pos.size() / 3; allI += p.idx.size(); }
-    vb.reserve(allV * kVF); ib.reserve(allI);
+    q.vb.reserve(allV * kVF); q.ib.reserve(allI);
     for (auto& p : parts) {
         size_t n = p.pos.size() / 3;
         if (!n || p.idx.empty()) continue;
-        uint32_t base = (uint32_t)(vb.size() / kVF);
+        uint32_t base = (uint32_t)(q.vb.size() / kVF);
         bool has1 = p.hasUV && p.uv1.size() >= n * 2;
         bool tan = p.hasUV && p.normals[0] && p.tangents.size() >= n * 4;
         int mode = !p.hasUV || !p.layers[0] ? 0 : p.paint ? 2 : p.weights.size() >= n * 4 ? 1 : 0;
         bool blend = p.weights.size() >= n * 4;   // terrain: layer weights; paint: grime + palette colour; else palette colour
-        const size_t start = vb.size(); vb.resize(start + n * kVF);
+        const size_t start = q.vb.size(); q.vb.resize(start + n * kVF);
         const bool has2 = p.uv2.size() >= n * 2, tinted = p.tint.size() >= n * 4;
-        const size_t piece = 4096;
-        FramePool::Get().Run((n + piece - 1) / piece, [&](size_t job) {
-            float* o = vb.data() + start + job * piece * kVF;
-            for (size_t v = job * piece; v < std::min(n, (job + 1) * piece); v++, o += kVF) {
-                for (int a = 0; a < 3; a++) { float x = p.pos[v * 3 + a]; o[a] = std::isfinite(x) ? x : 0; }
-                for (int a = 0; a < 3; a++) o[3 + a] = v * 3 + a < p.nrm.size() ? p.nrm[v * 3 + a] : 0;
-                o[6] = p.hasUV ? p.uv[v * 2] : 0; o[7] = p.hasUV ? p.uv[v * 2 + 1] : 0;
-                uint32_t w = 0, tg = 0, tc = 0xFFFFFFFFu;           // (bit patterns: copied, never kept as floats)
-                if (blend) memcpy(&w, &p.weights[v * 4], 4);
-                else if (mode == 0) w = 0xFFFFFF00u;                // no palette: white (untinted)
-                memcpy(o + 8, &w, 4);
-                if (tan) memcpy(&tg, &p.tangents[v * 4], 4);
-                memcpy(o + 9, &tg, 4);
-                o[10] = has1 ? p.uv1[v * 2] : o[6]; o[11] = has1 ? p.uv1[v * 2 + 1] : o[7];
-                if (tinted) memcpy(&tc, &p.tint[v * 4], 4);
-                memcpy(o + 12, &tc, 4);
-                o[13] = has2 ? p.uv2[v * 2] : 0; o[14] = has2 ? p.uv2[v * 2 + 1] : 0;
-                o[15] = v < p.tintOff.size() ? p.tintOff[v] / 255.0f : 0;
-            }
-        });
-        WorldSubmesh s{(uint32_t)ib.size(), (uint32_t)p.idx.size(), p.hasUV ? p.diffuse : 0, {}, mode};
+        float* o = q.vb.data() + start;
+        for (size_t v = 0; v < n; v++, o += kVF) {
+            for (int a = 0; a < 3; a++) { float x = p.pos[v * 3 + a]; o[a] = std::isfinite(x) ? x : 0; }
+            for (int a = 0; a < 3; a++) o[3 + a] = v * 3 + a < p.nrm.size() ? p.nrm[v * 3 + a] : 0;
+            o[6] = p.hasUV ? p.uv[v * 2] : 0; o[7] = p.hasUV ? p.uv[v * 2 + 1] : 0;
+            uint32_t w = 0, tg = 0, tc = 0xFFFFFFFFu;           // (bit patterns: copied, never kept as floats)
+            if (blend) memcpy(&w, &p.weights[v * 4], 4);
+            else if (mode == 0) w = 0xFFFFFF00u;                // no palette: white (untinted)
+            memcpy(o + 8, &w, 4);
+            if (tan) memcpy(&tg, &p.tangents[v * 4], 4);
+            memcpy(o + 9, &tg, 4);
+            o[10] = has1 ? p.uv1[v * 2] : o[6]; o[11] = has1 ? p.uv1[v * 2 + 1] : o[7];
+            if (tinted) memcpy(&tc, &p.tint[v * 4], 4);
+            memcpy(o + 12, &tc, 4);
+            o[13] = has2 ? p.uv2[v * 2] : 0; o[14] = has2 ? p.uv2[v * 2 + 1] : 0;
+            o[15] = v < p.tintOff.size() ? p.tintOff[v] / 255.0f : 0;
+        }
+        for (size_t v = 0; v < n; v++) {
+            float x = p.pos[v * 3], y = p.pos[v * 3 + 1], z = p.pos[v * 3 + 2];
+            if (std::isfinite(x) && std::isfinite(y) && std::isfinite(z)) q.radius = std::max(q.radius, sqrtf(x * x + y * y + z * z));
+        }
+        q.first.push_back((uint32_t)q.ib.size());
+        for (uint32_t i : p.idx) q.ib.push_back(i + base);
+        if (!until || !p.level) { rtV = q.vb.size() / kVF; rtI = q.ib.size(); }
+    }
+    if (q.vb.empty() || q.ib.empty()) return made;
+    D3D11_BUFFER_DESC bd = {}; bd.Usage = D3D11_USAGE_IMMUTABLE; bd.BindFlags = D3D11_BIND_VERTEX_BUFFER; bd.ByteWidth = (UINT)(q.vb.size() * 4);
+    D3D11_SUBRESOURCE_DATA sd = {q.vb.data()}; dev->CreateBuffer(&bd, &sd, (ID3D11Buffer**)&q.gvb);
+    bd.BindFlags = D3D11_BIND_INDEX_BUFFER; bd.ByteWidth = (UINT)(q.ib.size() * 4); sd.pSysMem = q.ib.data(); dev->CreateBuffer(&bd, &sd, (ID3D11Buffer**)&q.gib);
+    q.bytes = q.vb.size() * 4 + q.ib.size() * 4;
+    if (rays) { q.ib.resize(rtI); q.ib.shrink_to_fit(); q.rtPos.resize(rtV * 3); for (size_t v = 0; v < rtV; v++) memcpy(&q.rtPos[v * 3], &q.vb[v * kVF], 12); } else std::vector<uint32_t>().swap(q.ib);
+    std::vector<float>().swap(q.vb);
+    return made;
+}
+
+void WorldView::OnMesh(int model, std::vector<WorldPart>&& parts, int lod, const float* until, std::unique_ptr<PackedMesh> made) {
+    if (model < 0 || model >= (int)models_.size()) return;
+    WorldModel& m = models_[model];
+    if (!made) made = PackMesh(dev_, parts, orbit ? nullptr : until, rt::Available() && rtShadows && !m.rt);
+    m.subs.clear();
+m.levels = made->levels; if (until) memcpy(m.until, until, 16);
+    size_t part = 0;
+    for (auto& p : parts) {
+        size_t n = p.pos.size() / 3;
+        if (!n || p.idx.empty()) continue;
+        bool has1 = p.hasUV && p.uv1.size() >= n * 2;
+        bool tan = p.hasUV && p.normals[0] && p.tangents.size() >= n * 4;
+        int mode = !p.hasUV || !p.layers[0] ? 0 : p.paint ? 2 : p.weights.size() >= n * 4 ? 1 : 0;
+        bool blend = p.weights.size() >= n * 4;   // terrain: layer weights; paint: grime + palette colour; else palette colour
+        WorldSubmesh s{made->first[part++], (uint32_t)p.idx.size(), p.hasUV ? p.diffuse : 0, {}, mode};
         if (mode) memcpy(s.layers, p.layers, sizeof s.layers);
         if (tan) memcpy(s.normals, p.normals, sizeof s.normals);
         if (tan && !p.imposter && !p.water && !p.flow) for (uint64_t v : s.normals) if (v) atlas::AsNormal(v);
         s.valpha = p.valpha && blend;
         s.fade = p.fade && s.valpha;
         s.adecal = p.adecal && mode == 2;
-        s.imposter = p.imposter; m.imposter |= p.imposter;
+        s.imposter = p.imposter; m.imposter |= p.imposter; s.noShadow = p.noShadow;
         if (s.imposter) { memcpy(s.mats, p.mats, sizeof s.mats); memcpy(s.normals, p.normals, sizeof s.normals); for (uint64_t v : {s.diffuse, s.normals[0], s.mats[0]}) atlas::KeepMips(v); }
         s.cable = p.cable; s.water = p.water; s.flow = p.flow; s.plain = p.plain && blend && p.hasUV;
         if (s.water && !s.flow && p.hasUV) s.maskTex = p.maskTex;           // plants on it
@@ -1872,28 +1933,19 @@ void WorldView::OnMesh(int model, std::vector<WorldPart>&& parts, int lod) {
             }
             s.terrainCb = buf;
         }
-        for (size_t v = 0; v < n; v++) {
-            float x = p.pos[v * 3], y = p.pos[v * 3 + 1], z = p.pos[v * 3 + 2];
-            if (std::isfinite(x) && std::isfinite(y) && std::isfinite(z)) m.radius = std::max(m.radius, sqrtf(x * x + y * y + z * z));
-        }
-        for (uint32_t i : p.idx) ib.push_back(i + base);
+        s.level = until ? p.level : 0;
         m.subs.push_back(s);
     }
-    if (vb.empty() || ib.empty()) { m.state = WorldModel::Failed; m.empty = true; return; }
-    D3D11_BUFFER_DESC bd = {}; bd.Usage = D3D11_USAGE_IMMUTABLE; bd.BindFlags = D3D11_BIND_VERTEX_BUFFER; bd.ByteWidth = (UINT)(vb.size() * 4);
-    D3D11_SUBRESOURCE_DATA sd = {vb.data()};
-    if (FAILED(dev_->CreateBuffer(&bd, &sd, (ID3D11Buffer**)&m.vb))) { m.state = WorldModel::Failed; return; }
-    bd.BindFlags = D3D11_BIND_INDEX_BUFFER; bd.ByteWidth = (UINT)(ib.size() * 4); sd.pSysMem = ib.data();
-    if (FAILED(dev_->CreateBuffer(&bd, &sd, (ID3D11Buffer**)&m.ib))) { REL(ID3D11Buffer, m.vb); m.state = WorldModel::Failed; return; }
-    m.bytes = vb.size() * 4 + ib.size() * 4; gpuBytes += m.bytes;
+    m.radius = std::max(m.radius, made->radius);
+    if (m.subs.empty()) { m.state = WorldModel::Failed; m.empty = true; return; }
+    if (!made->gvb || !made->gib) { m.subs.clear(); m.state = WorldModel::Failed; return; }
+    m.vb = std::exchange(made->gvb, nullptr); m.ib = std::exchange(made->gib, nullptr);
+    m.bytes = made->bytes; gpuBytes += m.bytes;
     g_made.models++; g_made.modelBytes += m.bytes;
     m.state = WorldModel::Loaded; m.lod = lod; m.lastUse = frame_;
     m.texReady = false; m.loadTime = ImGui::GetTime();
-    if (rt::Available() && rtShadows && !m.rt) {          // kept only while ray traced shadows are on
-        size_t nv = vb.size() / kVF;
-        m.rtPos.resize(nv * 3);
-        for (size_t v = 0; v < nv; v++) memcpy(&m.rtPos[v * 3], &vb[v * kVF], 12);
-        m.rtIdx = std::move(ib);
+    if (rt::Available() && rtShadows && !m.rt && !made->rtPos.empty()) {          // kept only while ray traced shadows are on
+        m.rtPos = std::move(made->rtPos); m.rtIdx = std::move(made->ib);
         m.rtPending = true; m.loadFrame = frame_;
         rtPending_.push_back(model);
     }
@@ -1957,8 +2009,8 @@ void WorldView::PrepareRt() {
         bool waiting = false;
         std::vector<uint32_t> idx;
         for (auto& s : m.subs) {
-            bool use = true;
-            if (s.sdf || s.water || s.cable || s.imposter || s.fade || s.adecal) use = false;         // lettering: a sheet with cut-out glyphs; strips and decals: see-through
+            bool use = true; if (s.level) continue;
+            if (s.sdf || s.water || s.cable || s.imposter || s.noShadow || s.fade || s.adecal) use = false;         // lettering: a sheet with cut-out glyphs; strips and decals: see-through
             else if (!s.blend && s.diffuse) {
                 bool failed = false; int alpha = 0;
                 ID3D11ShaderResourceView* t = atlas::Get(s.diffuse, &failed, &alpha);
@@ -1970,7 +2022,7 @@ void WorldView::PrepareRt() {
         if (waiting && frame_ < m.loadFrame + 240) { rtPending_[k++] = mi; continue; }
         if (waiting) {          // textures never came: every part
             idx.clear();
-            for (auto& s : m.subs) idx.insert(idx.end(), m.rtIdx.begin() + s.first, m.rtIdx.begin() + s.first + s.count);
+            for (auto& s : m.subs) if (!s.level) idx.insert(idx.end(), m.rtIdx.begin() + s.first, m.rtIdx.begin() + s.first + s.count);
         }
         if (!idx.empty()) m.rt = rt::AddModel(m.rtPos.data(), (uint32_t)(m.rtPos.size() / 3), idx.data(), (uint32_t)idx.size());
         m.rtPending = false; m.rtPos.clear(); m.rtPos.shrink_to_fit(); m.rtIdx.clear(); m.rtIdx.shrink_to_fit();
@@ -1982,17 +2034,17 @@ void WorldView::PrepareRt() {
 // so those whose bounds the ray crosses are read back, nearest first, until nothing nearer can follow.
 void WorldView::Pick(const float* dir, const std::vector<std::pair<int, int>>& inst, const float* grassM, size_t grassStride) {
     hits.clear(); hitSel = -1; pickNew = true;
-    struct Cand { float t; int model, entity; const float* m; };
+    struct Cand { float t; int model, entity; float m[12]; };
     std::vector<Cand> cand;
     for (auto [mi, i] : inst) {
-        if (i >= 0 && fades_[i].seen != ((uint32_t)frame_ & 0x7FFFFFFF)) continue;          // fading out: its replacement counts
-        const float* m = i >= 0 ? ents_[i].m : (const float*)((const char*)grassM + (size_t)(-1 - i) * grassStride);
+        if (i >= 0 && FadeOf(i).seen != ((uint32_t)frame_ & 0x7FFFFFFF)) continue;          // fading out: its replacement counts
+        Cand c{0, mi, i}; float* m = c.m; if (i >= 0) MatrixOf(i, m); else memcpy(m, (const char*)grassM + (size_t)(-1 - i) * grassStride, 48);
         float sc = 0;
         for (int c = 0; c < 3; c++) sc += m[c] * m[c] + m[4 + c] * m[4 + c] + m[8 + c] * m[8 + c];
         float r = models_[mi].radius * sqrtf(sc), d[3] = {m[3] - cam[0], m[7] - cam[1], m[11] - cam[2]};
         float b = d[0] * dir[0] + d[1] * dir[1] + d[2] * dir[2], c2 = d[0] * d[0] + d[1] * d[1] + d[2] * d[2] - b * b;
         if (c2 > r * r || b + r < 0) continue;
-        cand.push_back({std::max(0.0f, b - sqrtf(r * r - c2)), mi, i, m});
+        c.t = std::max(0.0f, b - sqrtf(r * r - c2)); cand.push_back(c);
     }
     std::sort(cand.begin(), cand.end(), [](const Cand& a, const Cand& b) { return a.t < b.t; });
     struct Mesh { std::vector<float> pos; std::vector<uint32_t> idx; float mn[3], mx[3]; };
@@ -2059,7 +2111,7 @@ void WorldView::Pick(const float* dir, const std::vector<std::pair<int, int>>& i
         }
         float t[2] = {1e30f, 1e30f}; int part[2] = {-1, -1};               // solid, see-through
         for (size_t si = 0; si < mo.subs.size(); si++) {
-            const WorldSubmesh& s = mo.subs[si];
+            const WorldSubmesh& s = mo.subs[si]; if (s.level) continue;
             if (s.sdf || (size_t)s.first + s.count > q.idx.size()) continue;
             bool soft = c.entity < 0 || s.fade || s.adecal;
             if (!soft && !s.blend && s.diffuse) { int alpha = 0; bool bad = false; if (atlas::Get(s.diffuse, &bad, &alpha)) soft = alpha == 2; }
@@ -2178,22 +2230,29 @@ void WorldView::Draw(float w, float h) {
     std::vector<std::pair<int, int>> inst;           // (model, entity)
     std::vector<std::pair<float, int>> want;
     std::vector<LineVert> lines;
-    auto dist = [&](const WorldEntity& e) {
-        float dx = e.px() - cam[0], dy = e.py() - cam[1], dz = e.pz() - cam[2];
+    // what choosing needs of an entity or an instance
+    struct Seen { int i; const WorldEntity* e; const WorldInstance* q; float x, y, z, radius, lodDist, nearDist; int model, lodLevel; };
+    const size_t placed = ents_.size();
+    auto look = [&](int i) {
+        if ((size_t)i < placed) { const WorldEntity& e = ents_[i]; return Seen{i, &e, nullptr, e.px(), e.py(), e.pz(), e.radius, e.lodDist, e.nearDist, e.model, e.lodLevel}; }
+        const WorldInstance& q = insts_[i - placed]; return Seen{i, nullptr, &q, q.pos[0], q.pos[1], q.pos[2], q.radius, q.lodDist, q.nearDist, q.model, 6};
+    };
+    auto dist = [&](const Seen& e) {
+        float dx = e.x - cam[0], dy = e.y - cam[1], dz = e.z - cam[2];
         return sqrtf(dx * dx + dy * dy + dz * dz);
     };
     // load order: rings out from the camera. The near side of the bounds counts, but at most 15 m of the radius,
     // so a large LOD or terrain tile far off does not jump ahead of what is next to the camera.
     auto prio = [&](float d, float radius) { return std::max(0.0f, d - std::min(radius, 15.0f)); };
-    auto inFrustum = [&](const WorldEntity& e) {
+    auto inFrustum = [&](const Seen& e) {
         float r = e.radius;
         if (e.model >= 0 && models_[e.model].radius > 0) {       // archetype boxes can be missing (merged LODs)
-            float sc = std::max({fabsf(e.m[0]) + fabsf(e.m[4]) + fabsf(e.m[8]), fabsf(e.m[1]) + fabsf(e.m[5]) + fabsf(e.m[9]), fabsf(e.m[2]) + fabsf(e.m[6]) + fabsf(e.m[10])});
-            r = std::max(r, models_[e.model].radius * sc);
-            for (auto& p : planes) if (p[0] * e.px() + p[1] * e.py() + p[2] * e.pz() + p[3] < -r) return false;
+            r = std::max(r, models_[e.model].radius * (e.q ? e.q->reach : MatrixReach(e.e->m)));
+            for (auto& p : planes) if (p[0] * e.x + p[1] * e.y + p[2] * e.z + p[3] < -r) return false;
             return true;
         }
-        for (auto& p : planes) if (p[0] * e.center[0] + p[1] * e.center[1] + p[2] * e.center[2] + p[3] < -r) return false;
+        float center[3]; if (e.e) memcpy(center, e.e->center, 12); else memcpy(center, Entity(e.i).center, 12);
+        for (auto& p : planes) if (p[0] * center[0] + p[1] * center[1] + p[2] * center[2] + p[3] < -r) return false;
         return true;
     };
     // a loaded model is shown only once its colour textures are on the GPU (or failed / not in the index), so
@@ -2201,7 +2260,7 @@ void WorldView::Draw(float w, float h) {
     // (fail-safe for a texture that never comes). Models out of view for a moment are looked up again: theirs may be gone
     const double kTexWait = 30.0, now = ImGui::GetTime();
     const float perPixel = 2 * tanf(kFov / 2) / H;                  // metres a pixel covers at 1 m
-    auto ask = [&](const WorldEntity& e, float d, float at) {       // what the entity's textures are asked for with
+    auto ask = [&](const Seen& e, float d, float at) {       // what the entity's textures are asked for with
         float px = orbit ? 1e9f : 2 * e.radius / (std::max(d - e.radius, 1.0f) * perPixel);
         WorldModel& m = models_[e.model];
         if (m.imposter) px *= 2;            // one of 8 x 8 pictures, close to its size on the screen: 8 = 2 x what atlas adds
@@ -2228,15 +2287,15 @@ void WorldView::Draw(float w, float h) {
         return m.texReady = all;
     };
     auto ready = [&](int i) {         // a model that will not change any more: shown, failed or none
-        int m = ents_[i].model;
-        if (m >= 0) { float d = dist(ents_[i]); ask(ents_[i], d, prio(d, ents_[i].radius)); models_[m].keep = frame_; }
+        const Seen e = look(i); int m = e.model;
+        if (m >= 0) { float d = dist(e); ask(e, d, prio(d, e.radius)); models_[m].keep = frame_; }
         return m < 0 || models_[m].state == WorldModel::Failed || (models_[m].state == WorldModel::Loaded && texOk(models_[m]));
     };
     // a child counts for the hand-over only if the camera may see it; a child without an archetype box (radius 0.5 stand-in)
     // has no bounds until its model has been loaded once, so till then it counts. (Not "while it is unloaded": out of view it
     // is never drawn, so it was unloaded, counted again, and the whole group fell back to its coarse model till it was back)
     auto kidSeen = [&](int i) {
-        const WorldEntity& c = ents_[i];
+        const Seen c = look(i);
         if (c.model >= 0 && models_[c.model].radius <= 0 && models_[c.model].state != WorldModel::Loaded && models_[c.model].state != WorldModel::Failed && c.radius <= 0.5f) return true;
         return inFrustum(c);
     };
@@ -2253,8 +2312,8 @@ void WorldView::Draw(float w, float h) {
     };
     // GTA's LOD tree: a root is drawn within its lodDist; a parent hands over to its children within its
     // childLodDist, but only once every child's model is ready, so the parent never leaves a hole.
-    struct Pick1 { int i; float d; bool seen; };
-    std::vector<std::pair<int, float>> stack; std::vector<Pick1> draw;
+    struct Pick1 { int i; float d; int model; float radius; int16_t lodLevel; bool seen; };
+    std::vector<std::pair<int, float>> stack; std::vector<Pick1> draw; std::vector<int> instead;      // instead: parents back for a child that is missing, whole at once
     struct Cells { int from, to; };
     std::vector<Cells> spans;                         // the cells near enough, cut into pieces for the threads
     std::vector<int> casters;                         // entities that may cast ray traced shadows (near, not tiny)
@@ -2277,7 +2336,7 @@ void WorldView::Draw(float w, float h) {
             }
         }
     }
-    auto casts = [&](const WorldEntity& e, float d) { return wantCasters && e.model >= 0 && d <= rtDistance + e.radius && !(e.radius > 0 && e.radius < d * 0.004f); };
+    auto casts = [&](const Seen& e, float d) { return wantCasters && e.model >= 0 && d <= rtDistance + e.radius && !(e.radius > 0 && e.radius < d * 0.004f); };
     {   // Most entities have no children: whether they are drawn is settled here. The others go through the tree below
         struct Found { std::vector<std::pair<int, float>> up; std::vector<Pick1> draw; std::vector<int> cast; };
         const size_t per = 8, n = (spans.size() + per - 1) / per;
@@ -2285,16 +2344,16 @@ void WorldView::Draw(float w, float h) {
         FramePool::Get().Run(n, [&](size_t job) {
             Found& o = found[job]; o.up.clear(); o.draw.clear(); o.cast.clear();
             for (size_t s = job * per; s < std::min(spans.size(), (job + 1) * per); s++) for (int k = spans[s].from; k < spans[s].to; k++) {
-                if (k + 8 < spans[s].to) _mm_prefetch((const char*)&ents_[cellRoots_[k + 8]], _MM_HINT_T0);
+                if (k + 8 < spans[s].to) { const size_t z = (size_t)cellRoots_[k + 8]; _mm_prefetch(z < placed ? (const char*)&ents_[z] : (const char*)&insts_[z - placed], _MM_HINT_T0); }
                 int r = cellRoots_[k];
-                const WorldEntity& e = ents_[r];
-                if (e.hasM && (!instances || finestLevel > 0)) continue;
-                if (e.inside && (!interiors || finestLevel > 0)) continue;
+                const Seen e = look(r);
+                if ((e.q || e.e->hasM) && (!instances || finestLevel > 0)) continue;
+                if (e.e && e.e->inside && (!interiors || finestLevel > 0)) continue;
                 float d = dist(e);
                 if (!(d < e.lodDist * lodScale && d >= e.nearDist * lodScale)) continue;
-                if (kidStart_[r + 1] > kidStart_[r]) { o.up.push_back({r, d}); continue; }
-                if (e.children > 0 && e.lodLevel > finestLevel && d < e.childLod * lodScale) continue;      // (see below)
-                o.draw.push_back({r, d, inFrustum(e)});
+                if (e.e && kidStart_[r + 1] > kidStart_[r]) { o.up.push_back({r, d}); continue; }
+                if (e.e && e.e->children > 0 && e.lodLevel > finestLevel && d < e.e->childLod * lodScale) continue;      // (see below)
+                o.draw.push_back({r, d, e.model, e.radius, (int16_t)e.lodLevel, inFrustum(e)});
                 if (casts(e, d)) o.cast.push_back(r);
             }
         });
@@ -2307,9 +2366,9 @@ void WorldView::Draw(float w, float h) {
     PERF("scan");
     while (!stack.empty()) {
         auto [i, d] = stack.back(); stack.pop_back();
-        const WorldEntity& e = ents_[i];
+        const Seen e = look(i);              // (always a placed one: instances have no children and are nobody's)
         int k0 = kidStart_[i], k1 = kidStart_[i + 1];
-        bool split = k1 > k0 && e.lodLevel > finestLevel && d < e.childLod * lodScale;
+        bool split = k1 > k0 && e.lodLevel > finestLevel && d < e.e->childLod * lodScale;
         // In the game the coarse maps reach further than the detailed ones (their streaming boxes: 355 m and more past their
         // contents against 75), so what stands in is there all the time. So here: a parent that handed over stays loaded, its
         // textures small, for when a child comes into view that is not
@@ -2319,51 +2378,75 @@ void WorldView::Draw(float w, float h) {
             if ((frame_ + (uint64_t)e.model) % 8 == 0) { atlas::SetPriority(prio(d, e.radius), 0); touch(m); }
         }
         if (split && inFrustum(e)) {
-            bool all = true;
+            bool all = true, any = false;
             for (int k = k0; k < k1; k++) {
                 int c = kids_[k];
                 if (!kidSeen(c)) continue;          // out of view: not loaded for the hand-over
-                if (!ready(c)) {
+                if (!fades_.empty()) if (auto& b = fades_[c / kFadeBlock]; b && b->f[c % kFadeBlock].in) any = true;       // (its own place was covered a moment ago)
+                if (ready(c)) any = true;
+                else {
                     all = false;
-                    if (models_[ents_[c].model].state == WorldModel::None) want.push_back({prio(dist(ents_[c]), ents_[c].radius), ents_[c].model});
+                    if (const Seen q = look(c); models_[q.model].state == WorldModel::None) want.push_back({prio(dist(q), q.radius), q.model});
                 }
             }
-            if (all) { for (int k = k0; k < k1; k++) stack.push_back({kids_[k], dist(ents_[kids_[k]])}); continue; }
+            if (!all && any) { FadeBlock* b = fades_.empty() ? nullptr : fades_[i / kFadeBlock].get(); if (!b || b->f[i % kFadeBlock].a <= 0) instead.push_back(i); }
+            if (all) { for (int k = k0; k < k1; k++) stack.push_back({kids_[k], dist(look(kids_[k]))}); continue; }
         } else if (split) {
-            for (int k = k0; k < k1; k++) stack.push_back({kids_[k], dist(ents_[kids_[k]])});
+            for (int k = k0; k < k1; k++) stack.push_back({kids_[k], dist(look(kids_[k]))});
             continue;
         }
         // children not linked (parent unknown): plain distance band, the children draw themselves as roots
-        if (k1 == k0 && e.children > 0 && e.lodLevel > finestLevel && d < e.childLod * lodScale) continue;
-        draw.push_back({i, d, inFrustum(e)});
+        if (k1 == k0 && e.e->children > 0 && e.lodLevel > finestLevel && d < e.e->childLod * lodScale) continue;
+        draw.push_back({i, d, e.model, e.radius, (int16_t)e.lodLevel, inFrustum(e)});
         if (casts(e, d)) casters.push_back(i);
     }
     PERF("tree");
     // cross-fade: an entity chosen to draw (and ready) fades in over kFade seconds, one no longer chosen fades out
-    // over the same time while still drawn; out-of-view entities fade too, so turning the camera shows no fades
-    if (fades_.size() != ents_.size()) { fades_.assign(ents_.size(), Fade{0, 0, 0}); fadeList_.clear(); }
+    // over the same time while still drawn; out-of-view entities fade too, so turning the camera shows no fades.
+    // What goes stays whole until what comes has had the time to be whole: fading both at once, any change of mind halfway
+    // (a child coming into view that is not loaded: up to 8 in a row) left buildings one could see through
+    if (const size_t n = (entityCount() + kFadeBlock - 1) / kFadeBlock; fades_.size() != n) { fades_.clear(); fades_.resize(n); fadeList_.clear(); }
     static const float kFade = [] { const char* v = getenv("TTPF_FADE_SECONDS"); float f = v ? (float)atof(v) : 0;
                                     return f > 0 ? f : 0.5f; }();         // testing aid: a slower fade
     const float fstep = orbit ? 1.0f : std::clamp(io.DeltaTime / kFade, 0.0f, 1.0f);   // a lone model has nothing to fade from
     const uint32_t fr = (uint32_t)frame_ & 0x7FFFFFFF;
     auto markOn = [&](int i) {
-        Fade& x = fades_[i];
+        Fade& x = FadeOf(i);
         if (x.seen == fr) return;
         x.seen = fr;
-        if (!x.in) { x.in = 1; fadeList_.push_back(i); }
-        x.a = std::min(1.0f, x.a + fstep);
+        if (!x.in) { x.in = 1; fades_[i / kFadeBlock]->used++; fadeList_.push_back(i); }
+        x.a = std::min(1.0f, x.a + fstep); x.hold = kFade;
     };
-    for (auto [i, d, seen] : draw) {
-        const WorldEntity& e = ents_[i];
+    {   // those out of view, three in four, only go on being there: on the threads. New ones are entered here, one after another
+        static std::vector<std::vector<int>> fresh; const size_t per = 4096, jobs = (draw.size() + per - 1) / per; if (fresh.size() < jobs) fresh.resize(jobs);
+        FramePool::Get().Run(jobs, [&](size_t j) {
+            fresh[j].clear();
+            for (size_t k = j * per, end = std::min(draw.size(), k + per); k < end; k++) {
+                if (k + 16 < end && draw[k + 16].model >= 0) _mm_prefetch((const char*)&models_[draw[k + 16].model].state, _MM_HINT_T0);
+                if (k + 8 < end) if (auto& b = fades_[draw[k + 8].i / kFadeBlock]) _mm_prefetch((const char*)&b->f[draw[k + 8].i % kFadeBlock], _MM_HINT_T0);
+                const Pick1& p = draw[k]; if (p.seen || p.model < 0) continue; const WorldModel& m = models_[p.model]; auto& b = fades_[p.i / kFadeBlock]; Fade* x = b ? &b->f[p.i % kFadeBlock] : nullptr;
+                if (m.state != WorldModel::Loaded || !m.texReady) { if (x && x->in) x->a = x->hold = 0; continue; }
+                if (!x || !x->in) { fresh[j].push_back(p.i); continue; }
+                if (x->seen != fr) { x->seen = fr; x->a = std::min(1.0f, x->a + fstep); x->hold = kFade; }
+            }
+        });
+        for (size_t j = 0; j < jobs; j++) for (int i : fresh[j]) markOn(i);
+    }
+    for (size_t pk = 0; pk < draw.size(); pk++) {
+        if (!draw[pk].seen) continue;
+        // (models and fades lie all over the memory: fetched ahead)
+        if (pk + 24 < draw.size()) { const Pick1& a = draw[pk + 24]; if (a.model >= 0) { const char* p = (const char*)&models_[a.model]; for (size_t o = offsetof(WorldModel, state) & ~63ull; o < offsetof(WorldModel, castUse); o += 64) _mm_prefetch(p + o, _MM_HINT_T0); } }
+        if (pk + 12 < draw.size()) { const int a = draw[pk + 12].i; if (auto& b = fades_[a / kFadeBlock]) _mm_prefetch((const char*)&b->f[a % kFadeBlock], _MM_HINT_T0); }
+        const int i = draw[pk].i; const float d = draw[pk].d; Seen e{}; e.i = i; e.model = draw[pk].model; e.radius = draw[pk].radius; e.lodLevel = draw[pk].lodLevel;
         if (e.model >= 0) {
             WorldModel& m = models_[e.model];
-            if (seen) ask(e, d, prio(d, e.radius));
-            if (m.state == WorldModel::Loaded && (seen ? texOk(m) : m.texReady)) markOn(i);
+            ask(e, d, prio(d, e.radius));
+            if (m.state == WorldModel::Loaded && texOk(m)) markOn(i);
+            else if (auto& b = fades_[i / kFadeBlock]; b && b->f[i % kFadeBlock].in) { Fade& x = b->f[i % kFadeBlock]; x.a = x.hold = 0; }       // back in view without its textures: comes in again with them
         }
-        if (!seen) continue;
         visible++;
         levelCount[std::clamp((int)e.lodLevel, 0, 7)]++;
-        if (e.model < 0) { if (showMissing && lines.size() + 24 < kLineCap) AddBox(lines, e, (size_t)i < src_.size() ? &src_[i] : nullptr, 0xA04060FFu); continue; }
+        if (e.model < 0) { if (showMissing && lines.size() + 24 < kLineCap) AddBox(lines, Entity(i), (size_t)i < src_.size() ? &src_[i] : nullptr, 0xA04060FFu); continue; }
         WorldModel& m = models_[e.model];
         m.lastUse = frame_;
         // As the game's map files, the far picture comes first: a LOD model that is all there is to draw goes before details,
@@ -2376,21 +2459,46 @@ void WorldView::Draw(float w, float h) {
             holes += e.lodLevel > 0 && e.lodLevel < 6 && m.state != WorldModel::Failed;
             if (m.state != WorldModel::Failed) waiting++;
             if (m.state == WorldModel::None) want.push_back({at, e.model});
-            if (showMissing && lines.size() + 24 < kLineCap) AddBox(lines, e, (size_t)i < src_.size() ? &src_[i] : nullptr, m.state == WorldModel::Failed ? 0xA04060FFu : 0x80C0C0C0u);
+            if (showMissing && lines.size() + 24 < kLineCap) AddBox(lines, Entity(i), (size_t)i < src_.size() ? &src_[i] : nullptr, m.state == WorldModel::Failed ? 0xA04060FFu : 0x80C0C0C0u);
         }
     }
-    for (size_t k = 0; k < fadeList_.size();) {          // fading out: drawn until transparent
-        int i = fadeList_[k];
-        if (Fade& x = fades_[i]; x.seen != fr) {
-            x.a -= fstep;
-            if (x.a <= 0) { x.a = 0; x.in = 0; fadeList_[k] = fadeList_.back(); fadeList_.pop_back(); continue; }
-            const WorldEntity& e = ents_[i];
+    PERF("chosen");
+    static const bool kSizes = getenv("TTPF_COUNT") != nullptr; if (kSizes && frame_ % 240 == 0) { static FILE* f = fopen((std::string(getenv("TTPF_COUNT")) + ".sizes").c_str(), "w"); if (f) { size_t s = 0; for (auto& p : draw) s += p.seen; fprintf(f, "near enough %zu, of them in view %zu, fading list %zu, casters %zu, spans %zu, wanted %zu\n", draw.size(), s, fadeList_.size(), casters.size(), spans.size(), want.size()); fflush(f); } }
+    for (int i : instead) if (Fade& x = FadeOf(i); x.seen == fr) x.a = 1;
+    {   // fading out: drawn until transparent. The threads find them, few of many
+        static std::vector<std::vector<int>> going; const size_t per = 8192, jobs = (fadeList_.size() + per - 1) / per; if (going.size() < jobs) going.resize(jobs);
+        FramePool::Get().Run(jobs, [&](size_t j) {
+            going[j].clear();
+            for (size_t k = j * per, end = std::min(fadeList_.size(), k + per); k < end; k++) {
+                if (k + 12 < end) { const int n = fadeList_[k + 12]; _mm_prefetch((const char*)&fades_[n / kFadeBlock]->f[n % kFadeBlock], _MM_HINT_T0); }
+                if (const int i = fadeList_[k]; fades_[i / kFadeBlock]->f[i % kFadeBlock].seen != fr) going[j].push_back((int)k);
+            }
+        });
+        for (size_t j = jobs; j-- > 0;) for (size_t q = going[j].size(); q-- > 0;) {       // from the end: the last takes the place of one that is gone
+            const int k = going[j][q], i = fadeList_[k]; Fade& x = FadeOf(i);
+            if (x.hold > 0) x.hold -= std::max(io.DeltaTime, 1e-4f); else x.a -= fstep;
+            if (x.a <= 0) { x.a = 0; x.in = 0; if (auto& b = fades_[i / kFadeBlock]; !--b->used) b.reset(); fadeList_[k] = fadeList_.back(); fadeList_.pop_back(); continue; }
+            const Seen e = look(i);
             if (e.model >= 0 && models_[e.model].state == WorldModel::Loaded && inFrustum(e)) {
                 models_[e.model].lastUse = frame_;
                 inst.push_back({e.model, i});
             }
         }
-        k++;
+    }
+    static FILE* fadeLog = [] { const char* v = getenv("TTPF_FADE_LOG"); return v ? fopen(v, "w") : nullptr; }();
+    // testing aid: SEEN-THROUGH, a second at a time: places covered within the last second that are not now, by the finest model there and what
+    // stands in for it; how many in a frame, and how much is open of them together
+    if (fadeLog) {
+        static std::vector<double> full; full.resize(ents_.size()); static double told = now, open = 0; static int cases = 0, frames = 0;
+        auto stateOf = [&](int i, float& lo, float& hi) { auto& b = fades_[i / kFadeBlock]; if (!b) return false; const Fade& x = b->f[i % kFadeBlock]; if (!x.in || x.a <= 0) return false; if (x.seen == fr) lo = std::max(lo, x.a); else hi = std::max(hi, x.a); return true; };
+        for (int i : fadeList_) if ((size_t)i < ents_.size() && FadeOf(i).a >= 1) full[i] = now;
+        for (int i : fadeList_) {
+            if ((size_t)i >= ents_.size() || FadeOf(i).a >= 1) continue; const Seen e = look(i); if (e.model < 0 || !(e.e->parent >= 0 || kidStart_[i + 1] > kidStart_[i]) || !inFrustum(e)) continue;
+            bool finer = false; float t1 = 0, t2 = 0; for (int k = kidStart_[i]; k < kidStart_[i + 1] && !finer; k++) finer = stateOf(kids_[k], t1, t2); if (finer) continue;
+            float lo = 0, hi = 0; bool was = false; for (int p = i; p >= 0; p = ents_[p].parent) { stateOf(p, lo, hi); was |= now - full[p] < 1; }
+            if (const float o = 1 - lo - hi; was && o > 0.03f) { cases++; open += o; }
+        }
+        frames++; if (now - told > 1) { fprintf(fadeLog, "%.1f SEEN-THROUGH %.2f %.2f\n", now, (double)cases / frames, open / frames); fflush(fadeLog); cases = frames = 0; open = 0; told = now; }
     }
     PERF("choose");
     // grass batches: every record of a batch near enough is placed (decoded once into matrices, kept while used);
@@ -2517,19 +2625,33 @@ void WorldView::Draw(float w, float h) {
     wantPrio_.clear();
     for (auto& [d, m] : want) if (std::find(want_.begin(), want_.end(), m) == want_.end()) { want_.push_back(m); wantPrio_.push_back(d); if (want_.size() >= 64) break; }
     if (evictDue_ && ((frame_ & 7) == 0 && gpuBytes + rt::Bytes() > kModelBudget || (frame_ & 31) == 0) || (frame_ % 32 == 0 && atlas::Short())) { Evict(); evictDue_ = false; }      // (looks through every model)
-    for (int i : casters) models_[ents_[i].model].castUse = frame_;
+    for (int i : casters) models_[ModelOf(i)].castUse = frame_;
     if (frame_ % 16 == 0) loaded = failed = 0;
     if (frame_ % 16 == 0) for (auto& m : models_) { loaded += m.state == WorldModel::Loaded; failed += m.state == WorldModel::Failed && !m.empty; }
-    Evict();
+    if (gpuBytes + rt::Bytes() > kModelBudget + std::min(rt::Bytes(), (size_t)768 << 20)) Evict();
 
     PERF("count");
     EnsureTarget(W, H);
     if (!srv_) return;
+    struct Lod { uint8_t level; uint16_t change; }; static std::vector<Lod> lods;      // of each of inst
     {   // by model, then by entity: a radix sort, as the pairs' own order
-        static std::vector<uint64_t> a, b; a.resize(inst.size()); b.resize(inst.size());
+        // key: model 20 bits, level of detail 2, entity 32, how far the change from one level to the next is 10 (0: none; to 511 coming, from 512 going)
+        static std::vector<uint64_t> a, b; a.clear();
         uint64_t any = 0, all = ~0ull;
-        for (size_t k = 0; k < inst.size(); k++) { a[k] = (uint64_t)(uint32_t)inst[k].first << 32 | ((uint32_t)inst[k].second ^ 0x80000000u); any |= a[k]; all &= a[k]; }
-        for (int sh = 0; sh < 64; sh += 11) {
+        for (auto [mi, i] : inst) {
+            const uint64_t key = (uint64_t)mi << 44 | (uint64_t)((uint32_t)i ^ 0x80000000u) << 10; const WorldModel& m = models_[mi];
+            if (m.levels < 2 || !modelLevels) { a.push_back(key); continue; }
+            float x, y, z; if (i < 0) { const float* g = gInst[-1 - i].r; x = g[3]; y = g[7]; z = g[11]; } else { const Seen e = look(i); x = e.x; y = e.y; z = e.z; }
+            const float d = sqrtf((x - cam[0]) * (x - cam[0]) + (y - cam[1]) * (y - cam[1]) + (z - cam[2]) * (z - cam[2])) / lodScale;
+            int l = 0; while (l + 1 < m.levels && d >= m.until[l]) l++;
+            // The last tenth of a level's reach: the next one comes in over it, then it goes. (Something fading by itself changes at once)
+            const float end = l + 1 < m.levels ? m.until[l] : 0, band = end * 0.1f, t = end > 0 && d > end - band ? (d - (end - band)) / band : 0;
+            if (t <= 0 || (i < 0 ? gInst[-1 - i].fade != 0 : FadeOf(i).a < 1)) { a.push_back(key | (uint64_t)l << 42); continue; }
+            const int come = std::clamp((int)(t * 2 * 511), 1, 511), go = std::clamp((int)((t * 2 - 1) * 511), 0, 511);
+            a.push_back(key | (uint64_t)l << 42 | (go ? 512 + go : 0)); a.push_back(key | (uint64_t)(l + 1) << 42 | (come < 511 ? come : 0));
+        }
+        b.resize(a.size()); for (uint64_t x : a) { any |= x; all &= x; }
+        for (int sh = 0; sh < 66; sh += 11) {
             if (!(((any ^ all) >> sh) & 2047)) continue;             // the same everywhere
             uint32_t at[2049] = {};
             for (uint64_t x : a) at[((x >> sh) & 2047) + 1]++;
@@ -2537,7 +2659,8 @@ void WorldView::Draw(float w, float h) {
             for (uint64_t x : a) b[at[(x >> sh) & 2047]++] = x;
             a.swap(b);
         }
-        for (size_t k = 0; k < inst.size(); k++) inst[k] = {(int)(a[k] >> 32), (int)((uint32_t)a[k] ^ 0x80000000u)};
+        inst.resize(a.size()); lods.resize(a.size());
+        for (size_t k = 0; k < a.size(); k++) { inst[k] = {(int)(a[k] >> 44), (int)((uint32_t)(a[k] >> 10) ^ 0x80000000u)}; lods[k] = {(uint8_t)(a[k] >> 42 & 3), (uint16_t)(a[k] & 1023)}; }
     }
     drawn = (int)inst.size();
     if ((int)inst.size() > instCap_) {
@@ -2676,19 +2799,26 @@ void WorldView::Draw(float w, float h) {
         D3D11_MAPPED_SUBRESOURCE mp;
         if (SUCCEEDED(ctx->Map((ID3D11Buffer*)instVb_, 0, D3D11_MAP_WRITE_DISCARD, 0, &mp))) {
             Inst* d = (Inst*)mp.pData;
-            for (size_t k = 0; k < inst.size(); k++) {
+            const size_t per = 2048;
+            FramePool::Get().Run((inst.size() + per - 1) / per, [&](size_t job) { for (size_t k = job * per; k < std::min(inst.size(), (job + 1) * per); k++) {
                 int i = inst[k].second;
-                if (i < 0) { const Inst& g = gInst[-1 - i]; d[k] = g; fading[k + 1] = fading[k] + (g.fade != 0); continue; }       // grass
+                const int ch = lods[k].change; const float turn = !ch ? 0.0f : ch < 512 ? 1 - ch / 511.0f : -(ch - 512) / 511.0f;       // from one level of detail to the next
+                if (i < 0) { Inst g = gInst[-1 - i]; if (ch) g.fade = turn; d[k] = g; fading[k + 1] = g.fade != 0; continue; }       // grass
                 if (size_t b = (size_t)i - bulbFirst; (size_t)i >= bulbFirst && b < bulbs.size()) d[k].tint = bulbs[b];
-                else d[k].tint = ents_[i].inside ? 1 : 0;                 // no colour, only the mark for the shader
-                memcpy(d[k].r, ents_[i].m, sizeof d[k].r);
-                float a = fades_[i].a;
-                fading[k + 1] = fading[k] + (a < 1);
-                d[k].fade = a >= 1 ? 0.0f : fades_[i].seen == fr ? 1 - a : -(1 - a);
-            }
+                else d[k].tint = (size_t)i < ents_.size() && ents_[i].inside ? 1 : 0;                 // no colour, only the mark for the shader
+                float mat[12]; MatrixOf(i, mat); memcpy(d[k].r, mat, sizeof d[k].r);
+                const Fade& x = FadeOf(i); float a = x.a;
+                fading[k + 1] = a < 1 || ch;
+                d[k].fade = a >= 1 ? turn : x.seen == fr ? 1 - a : -(1 - a);
+            } });
+            for (size_t k = 0; k < inst.size(); k++) fading[k + 1] += fading[k];
             ctx->Unmap((ID3D11Buffer*)instVb_, 0);
         }
         PERF("upload");
+        static const bool kCount = getenv("TTPF_COUNT") != nullptr; static ID3D11Query* count = nullptr; static bool counting = false;      // testing aid: what the solid pass draws
+        if (kCount && !count) { D3D11_QUERY_DESC cq = {D3D11_QUERY_PIPELINE_STATISTICS, 0}; dev_->CreateQuery(&cq, &count); }
+        if (count && counting) { D3D11_QUERY_DATA_PIPELINE_STATISTICS c; if (ctx->GetData(count, &c, sizeof c, 0) == S_OK) { counting = false; static FILE* f = fopen(getenv("TTPF_COUNT"), "w"); if (f) { fprintf(f, "triangles %.2f M, vertices %.2f M, on screen %.2f M, pixels shaded %.2f M of %.2f M, draws %d, instances %zu\n", c.IAPrimitives / 1e6, c.VSInvocations / 1e6, c.CPrimitives / 1e6, c.PSInvocations / 1e6, W * H / 1e6, draws, inst.size()); fflush(f); } } }
+        const bool countNow = count && !counting && frame_ % 60 == 0; if (countNow) ctx->Begin(count);
         ctx->IASetInputLayout((ID3D11InputLayout*)layout_);
         ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
         ctx->VSSetShader((ID3D11VertexShader*)vs_, nullptr, 0);
@@ -2792,7 +2922,7 @@ void WorldView::Draw(float w, float h) {
         std::vector<Group> groups;
         static const bool byModel = getenv("TTPF_MODEL_ORDER") != nullptr;      // testing aid
         for (size_t k = 0, e; k < inst.size(); k = e) {
-            for (e = k; e < inst.size() && inst[e].first == inst[k].first;) e++;
+            for (e = k; e < inst.size() && inst[e].first == inst[k].first && lods[e].level == lods[k].level;) e++;
             const WorldModel& m = models_[inst[k].first];
             const float at = m.nearFrame != frame_ ? 1e6f : m.nearAt < -5e4f ? m.nearAt + 1e5f : m.nearAt;
             groups.push_back({byModel ? 0 : (int)(log2f(std::max(at, 0.0f) + 4) * 4), k, e});
@@ -2810,7 +2940,7 @@ void WorldView::Draw(float w, float h) {
             ctx->IASetIndexBuffer((ID3D11Buffer*)m.ib, DXGI_FORMAT_R32_UINT, 0);
             for (size_t si = 0; si < m.subs.size(); si++) {
                 auto& s = m.subs[si];
-                if (s.hidden) continue;
+                if (s.hidden || s.level != lods[k].level) continue;
                 if (s.cable) { cables.push_back({k, e, mi, (int)si}); continue; }
                 if (s.water && textured && !wire) { if (waterPass && (water || orbit)) wet.push_back({k, e, mi, (int)si}); continue; }
                 if (s.imposter && textured && !wire && imposterVs_ && imposterPs_) {
@@ -2919,6 +3049,7 @@ void WorldView::Draw(float w, float h) {
         std::stable_sort(soft.begin(), soft.end(), [](const Soft& a, const Soft& b) { return a.k < b.k; });
         std::stable_sort(wet.begin(), wet.end(), [](const Wet& a, const Wet& b) { return a.k < b.k; });
         std::stable_sort(cables.begin(), cables.end(), [](const Wet& a, const Wet& b) { return a.k < b.k; });
+        if (countNow) { ctx->End(count); counting = true; }
         PERF("solid");
         if (!soft.empty()) {                  // decals: blended over what is there, no depth writes, pulled forward
             float bf[4] = {0, 0, 0, 0};
@@ -3185,18 +3316,21 @@ void WorldView::Draw(float w, float h) {
             ctx->OMSetRenderTargets(1, &oldRtv, oldDsv);
         }
         std::vector<rt::Instance> ri;
-        ri.reserve(casters.size());
-        for (int i : casters) {                       // small and far ones were left out: their shadow is a pixel or two
-            const WorldEntity& e = ents_[i];
-            WorldModel& m = models_[e.model];
-            if (!m.rt) continue;
-            rt::Instance x; memcpy(x.m, e.m, 48); x.model = m.rt;
-            ri.push_back(x);
+        {   // small and far ones were left out: their shadow is a pixel or two
+            const size_t per = 2048, jobs = (casters.size() + per - 1) / per; static std::vector<std::vector<rt::Instance>> some; if (some.size() < jobs) some.resize(jobs);
+            FramePool::Get().Run(jobs, [&](size_t j) {
+                some[j].clear();
+                for (size_t k = j * per; k < std::min(casters.size(), (j + 1) * per); k++) {
+                    const WorldModel& m = models_[ModelOf(casters[k])]; if (!m.rt) continue;
+                    rt::Instance x; MatrixOf(casters[k], (float*)x.m); x.model = m.rt; some[j].push_back(x);
+                }
+            });
+            ri.reserve(casters.size()); for (size_t j = 0; j < jobs; j++) ri.insert(ri.end(), some[j].begin(), some[j].end());
         }
         static const char* who = getenv("TTPF_RT_WHO");      // testing aid: a file that gets the numbers' models
         if (who && frame_ % 50 == 0) {
             std::ofstream f(who); size_t n = 0;
-            for (int i : casters) { WorldModel& m = models_[ents_[i].model]; if (m.rt) f << n++ << ' ' << m.path << " lod " << (int)ents_[i].lodLevel << " z " << ents_[i].m[11] << '\n'; }
+            for (int i : casters) { const WorldEntity e = Entity(i); WorldModel& m = models_[e.model]; if (m.rt) f << n++ << ' ' << m.path << " lod " << (int)e.lodLevel << " z " << e.m[11] << '\n'; }
         }
         M4 ivp = Inverse(vp);
         QueryPerformanceCounter(&q1);

@@ -4,6 +4,7 @@
 #include "rt_shadow.h"
 extern std::string g_gpuName, g_apiName;
 #include <commdlg.h>
+#include <psapi.h>
 #include <algorithm>
 #include <chrono>
 #include <dxgi1_4.h>
@@ -76,7 +77,7 @@ struct Preview {
 struct Settings {
     struct { std::wstring lists, game, exe, keybank, cryptCfg; } b;      // lists: the folder with OpenVI's lists of names
     std::wstring file;
-    int loadThreads = 0;       // world models read by this many threads at once (0: chosen from the CPU)
+    int loadThreads = 0; int screen = 0;       // world models read by this many threads at once (0: chosen from the CPU)
 };
 int DefaultLoadThreads() { return std::clamp((int)std::thread::hardware_concurrency() / 2, 1, 8); }
 
@@ -139,7 +140,7 @@ State S;
 // Threads that read the world's models (native_mesh.h). They stay behind the drawing thread
 struct NativePool {
     struct Job { int gen, model, drawable; std::string path, sign; };
-    struct Done { int gen, model, lod = 0; bool ok = false; std::vector<WorldPart> parts; };
+    struct Done { int gen, model, lod = 0; float until[4] = {}; bool ok = false; std::vector<WorldPart> parts; std::unique_ptr<PackedMesh> made; };
     explicit NativePool(std::shared_ptr<NativeMeshes> m) : meshes(std::move(m)) {}
     ~NativePool() { { std::lock_guard<std::mutex> l(m); quit = true; jobs.clear(); } cv.notify_all(); for (auto& t : threads) t.join(); }
     void Threads(int n) {
@@ -150,9 +151,11 @@ struct NativePool {
     int Room() { std::lock_guard<std::mutex> l(m); return limit * 2 - (int)jobs.size() - busy - (int)done.size(); }
     void Add(Job j) { { std::lock_guard<std::mutex> l(m); jobs.push_back(std::move(j)); } cv.notify_all(); }
     bool Next(Done& d) { std::lock_guard<std::mutex> l(m); if (done.empty()) return false; d = std::move(done.front()); done.pop_front(); return true; }
+    void Trash(std::vector<WorldPart>&& p) { std::lock_guard<std::mutex> l(m); trash.push_back(std::move(p)); }        // to be freed by the threads
+    std::atomic<bool> rays{false};
 private:
     void Loop(int k);
-    std::shared_ptr<NativeMeshes> meshes; std::vector<std::thread> threads; std::mutex m; std::condition_variable cv; std::deque<Job> jobs; std::deque<Done> done; int limit = 0, busy = 0; bool quit = false;
+    std::shared_ptr<NativeMeshes> meshes; std::vector<std::thread> threads; std::mutex m; std::condition_variable cv; std::deque<Job> jobs; std::deque<Done> done; std::vector<std::vector<WorldPart>> trash; int limit = 0, busy = 0; bool quit = false;
 };
 
 void PushMono() { if (MonoFont()) ImGui::PushFont(MonoFont(), ImGui::GetStyle().FontSizeBase - 2.5f); }
@@ -193,6 +196,7 @@ void LoadSettings() {
         std::string k = line.substr(0, eq); std::wstring v = Wide(line.substr(eq + 1));
         if (k == "names") b.lists = v; else if (k == "openvi") b.lists = (fs::path(v) / L"data").wstring();          // (openvi: files of older versions)
         else if (k == "game") b.game = v; else if (k == "exe") b.exe = v; else if (k == "keybank") b.keybank = v; else if (k == "crypt_cfg") b.cryptCfg = v;
+        else if (k == "screen") S.cfg.screen = std::clamp(_wtoi(v.c_str()), 0, 16);
         else if (k == "load_threads") S.cfg.loadThreads = std::clamp(_wtoi(v.c_str()), 0, 64);
     }
     std::error_code ec; if (!fs::exists(fs::path(b.lists) / L"rpf9_names.tsv", ec) && fs::exists(exe / L"data" / L"rpf9_names.tsv", ec)) b.lists = (exe / L"data").wstring();       // (the program was moved)
@@ -204,6 +208,7 @@ void SaveSettings() {
     f << "# LeonidaWalker - settings\n";
     f << "names=" << Utf8(b.lists) << "\ngame=" << Utf8(b.game)
       << "\nexe=" << Utf8(b.exe) << "\nkeybank=" << Utf8(b.keybank) << "\ncrypt_cfg=" << Utf8(b.cryptCfg) << "\n";
+    if (S.cfg.screen > 0) f << "screen=" << S.cfg.screen << "\n";
     if (S.cfg.loadThreads > 0) f << "load_threads=" << S.cfg.loadThreads << "\n";
 }
 void CopyField(char* dst, const std::wstring& v) { strncpy_s(dst, 512, Utf8(v).c_str(), _TRUNCATE); }
@@ -869,15 +874,23 @@ static int BatchKind(const std::string& nm, std::string& stem) {
 }
 // What stands in for x (its imposter, its batchlod) stands exactly where x does: the lodDist of the x at the very place of each stand-in
 // (0: none there). Taken from the whole map's largest x instead, one far-reaching x anywhere left gaps everywhere else.
-static std::vector<float> OwnReach(const std::vector<WorldEntity>& ents, const std::vector<int>& stemOf, const std::vector<char>& standIn) {
+struct Everything {              // the entities, then the instances
+    std::vector<WorldEntity>& ents; std::vector<WorldInstance>& insts;
+    struct One { int model; bool hasM; float x, y, z, lodDist; };
+    size_t size() const { return ents.size() + insts.size(); }
+    One operator[](size_t i) const { if (i < ents.size()) { auto& e = ents[i]; return {e.model, e.hasM, e.m[3], e.m[7], e.m[11], e.lodDist}; } auto& q = insts[i - ents.size()]; return {q.model, true, q.pos[0], q.pos[1], q.pos[2], q.lodDist}; }
+    float& nearDist(size_t i) { return i < ents.size() ? ents[i].nearDist : insts[i - ents.size()].nearDist; }
+    int& model(size_t i) { return i < ents.size() ? ents[i].model : insts[i - ents.size()].model; }
+};
+static std::vector<float> OwnReach(const Everything& ents, const std::vector<int>& stemOf, const std::vector<char>& standIn) {
     struct Rec { uint64_t key; uint32_t at; float lod; }; constexpr int kRounds = 2, kBuckets = 64; std::vector<float> own(ents.size(), 0.0f);
     for (int round = 0; round < kRounds; round++) {              // in rounds, to need less memory
         std::mutex join; std::vector<std::vector<std::vector<Rec>>> parts[2];
         ParallelRanges(ents.size(), [&](size_t from, size_t to) {
             std::vector<std::vector<Rec>> mine[2]; mine[0].resize(kBuckets); mine[1].resize(kBuckets);
             for (size_t i = from; i < to; i++) {
-                const WorldEntity& e = ents[i]; if (e.model < 0 || stemOf[e.model] < 0) continue; const bool in = standIn[e.model]; if (in && !e.hasM) continue;
-                uint32_t b[3]; memcpy(b, &e.m[3], 4); memcpy(b + 1, &e.m[7], 4); memcpy(b + 2, &e.m[11], 4);
+                const auto e = ents[i]; if (e.model < 0 || stemOf[e.model] < 0) continue; const bool in = standIn[e.model]; if (in && !e.hasM) continue;
+                uint32_t b[3]; memcpy(b, &e.x, 4); memcpy(b + 1, &e.y, 4); memcpy(b + 2, &e.z, 4);
                 uint64_t h = (uint64_t)stemOf[e.model] + 1; for (uint32_t v : b) { h = (h ^ v) * 0x9E3779B97F4A7C15ull; h ^= h >> 29; }
                 if ((int)(h % kRounds) != round) continue; mine[in][(h >> 8) % kBuckets].push_back({h, (uint32_t)i, e.lodDist});
             }
@@ -893,7 +906,7 @@ static std::vector<float> OwnReach(const std::vector<WorldEntity>& ents, const s
     }
     return own;
 }
-static void BatchLodBands(std::vector<WorldEntity>& ents, std::vector<WorldModel>& models) {
+static void BatchLodBands(Everything ents, std::vector<WorldModel>& models) {
     auto base = [](const std::string& p) { size_t s = p.find_last_of('/'); return s == std::string::npos ? p : p.substr(s + 1); };
     auto ends = [](const std::string& s, const char* t) { size_t n = strlen(t); return s.size() > n && s.compare(s.size() - n, n, t) == 0; };
     std::vector<std::string> names(models.size());
@@ -912,7 +925,7 @@ static void BatchLodBands(std::vector<WorldEntity>& ents, std::vector<WorldModel
     std::mutex join;
     ParallelRanges(ents.size(), [&](size_t from, size_t to) {
         std::vector<float> mine(models.size(), -1.0f);
-        for (size_t i = from; i < to; i++) if (ents[i].model >= 0) mine[ents[i].model] = std::max(mine[ents[i].model], ents[i].lodDist);
+        for (size_t i = from; i < to; i++) if (const auto e = ents[i]; e.model >= 0) mine[e.model] = std::max(mine[e.model], e.lodDist);
         std::lock_guard<std::mutex> l(join);
         for (size_t i = 0; i < mine.size(); i++) most[i] = std::max(most[i], mine[i]);
     });
@@ -939,11 +952,11 @@ static void BatchLodBands(std::vector<WorldEntity>& ents, std::vector<WorldModel
     std::unordered_map<uint64_t, float> around;
     ParallelRanges(ents.size(), [&](size_t from, size_t to) {
         std::unordered_map<uint64_t, float> mine; uint64_t last = ~0ull; float* r = nullptr;       // (neighbours in the list are mostly of one cell)
-        for (size_t i = from; i < to; i++) { const WorldEntity& e = ents[i]; if (e.model < 0 || !asked[e.model]) continue; const uint64_t k = cellOf(e.model, at(e.px()), at(e.py())); if (k != last) { r = &mine[k]; last = k; } *r = std::max(*r, e.lodDist); }
+        for (size_t i = from; i < to; i++) { const auto e = ents[i]; if (e.model < 0 || !asked[e.model]) continue; const uint64_t k = cellOf(e.model, at(e.x), at(e.y)); if (k != last) { r = &mine[k]; last = k; } *r = std::max(*r, e.lodDist); }
         std::lock_guard<std::mutex> l(join); for (auto& [k, v] : mine) { float& r = around[k]; r = std::max(r, v); }
     });
-    auto nearby = [&](const WorldEntity& e, std::unordered_map<uint64_t, float>& known) {
-        const int cx = at(e.px()), cy = at(e.py()); auto [it, fresh] = known.try_emplace(cellOf(e.model, cx, cy), 0.0f); if (!fresh) return it->second; float r = 0;
+    auto nearby = [&](const Everything::One& e, std::unordered_map<uint64_t, float>& known) {
+        const int cx = at(e.x), cy = at(e.y); auto [it, fresh] = known.try_emplace(cellOf(e.model, cx, cy), 0.0f); if (!fresh) return it->second; float r = 0;
         for (int m : before[e.model]) for (int dx = -1; dx <= 1; dx++) for (int dy = -1; dy <= 1; dy++) if (auto q = around.find(cellOf(m, cx + dx, cy + dy)); q != around.end()) r = std::max(r, q->second);
         return it->second = r > 0 ? r : nearOf[e.model];
     };
@@ -957,9 +970,9 @@ static void BatchLodBands(std::vector<WorldEntity>& ents, std::vector<WorldModel
         if (b != reach.end() && me != reach.end() && me->second > 0) impRatio[i] = b->second / me->second;
     }
     ParallelRanges(ents.size(), [&](size_t from, size_t to) { for (size_t i = from; i < to; i++) {
-        WorldEntity& e = ents[i]; if (!e.hasM || e.model < 0 || !imposter[e.model]) continue;
+        const auto e = ents[i]; if (!e.hasM || e.model < 0 || !imposter[e.model]) continue;
         const float nearD = own[i] > 0 ? own[i] : e.lodDist * impRatio[e.model];
-        if (nearD > 0 && nearD < e.lodDist) e.nearDist = nearD;
+        if (nearD > 0 && nearD < e.lodDist) ents.nearDist(i) = nearD;
     } });
     for (size_t i = 0; i < models.size(); i++) models[i].batch = kind[i] != 0;
     // invisible helpers of the game: untextured shells for its global illumination, rain, effects, shadows and
@@ -970,9 +983,9 @@ static void BatchLodBands(std::vector<WorldEntity>& ents, std::vector<WorldModel
     for (size_t i = 0; i < models.size(); i++)
         for (const char* h : kHelpers) if (names[i].find(h) != std::string::npos) { helper[i] = 1; break; }
     ParallelRanges(ents.size(), [&](size_t from, size_t to) { std::unordered_map<uint64_t, float> known; for (size_t i = from; i < to; i++) {
-        WorldEntity& e = ents[i]; if (e.model >= 0 && helper[e.model]) e.model = -1; if (!e.hasM || e.model < 0 || !models[e.model].batch) continue;
+        const auto e = ents[i]; if (e.model >= 0 && helper[e.model]) { ents.model(i) = -1; continue; } if (!e.hasM || e.model < 0 || !models[e.model].batch) continue;
         float nearD = own[i] > 0 ? own[i] : before[e.model].empty() ? 0 : nearby(e, known); if (nearD <= 0) nearD = 0.3f * e.lodDist;
-        if (nearD < e.lodDist) e.nearDist = nearD;
+        if (nearD < e.lodDist) ents.nearDist(i) = nearD;
     } });
 }
 
@@ -1065,13 +1078,21 @@ void LoadWorld(bool rebuild) {
         // 27 million records: put together on threads, the window stays alive
         auto kept = std::make_shared<Reply>(std::move(reply));
         const bool turned = S.world.invertRot;
-        S.worldBuild = std::async(std::launch::async, [kept, g, turned, areas = ChosenAreas()]() -> std::function<void()> {
+        S.worldBuild = std::async(std::launch::async, [kept, g, turned, areas = ChosenAreas(), meshes = S.meshes]() -> std::function<void()> {
         Reply& r = *kept;
         StartLog("map's index came");
         std::vector<WorldModel> models;
         for (auto& m : r.head["models"].arr) {
             WorldModel wm; wm.path = m["path"].str(); wm.name = m["name"].str(); wm.drawable = (int)m["drawable"].i64(); wm.sign = m["sign"].str();
             models.push_back(std::move(wm));
+        }
+        if (meshes) {
+            auto base = [](const std::string& p) { return p.substr(p.rfind('/') + 1); };
+            NativeMeshes::PlantPaths plants;
+            for (auto& m : models) if (m.path.size() > 9 && !m.path.compare(m.path.size() - 9, 9, "_imposter")) { std::string x = base(m.path); x.resize(x.size() - 9); plants[x]; }
+            for (auto& m : models) if (auto it = plants.find(base(m.path)); it != plants.end() && it->second.first.empty()) it->second = {m.path, m.drawable};
+            for (auto it = plants.begin(); it != plants.end();) it = it->second.first.empty() ? plants.erase(it) : std::next(it);
+            meshes->Plants(std::move(plants));
         }
         const size_t rec = 84;     // openvi_world.ENTITY: 17 floats + 4 ints
         const size_t irec = 80;    // openvi_world.INSTANCE: 12 + 1 + 6 floats + 1 int
@@ -1081,7 +1102,7 @@ void LoadWorld(bool rebuild) {
             HANDLE fh = INVALID_HANDLE_VALUE, mh = nullptr; void* view = nullptr; size_t size = 0;
             void Open(const std::string& file) {
                 if (file.empty()) return;
-                fh = CreateFileW(Wide(file).c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+                fh = CreateFileW(Wide(file).c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, 0, nullptr);
                 LARGE_INTEGER fsz{};
                 if (fh != INVALID_HANDLE_VALUE && GetFileSizeEx(fh, &fsz) && fsz.QuadPart > 0) {
                     mh = CreateFileMappingW(fh, nullptr, PAGE_READONLY, 0, 0, nullptr);
@@ -1105,7 +1126,7 @@ void LoadWorld(bool rebuild) {
         std::vector<uint32_t> bulbColour(nb);
         auto unmap = [&] { index.Close(); inner.Close(); bulbs.Close(); };
         if (!data || nmap * rec + ni * irec > size) { unmap(); return [file] { S.worldErr = file.empty() ? "short world data" : "could not read " + file; }; }
-        std::vector<WorldEntity> ents(n + ni);
+        std::vector<WorldEntity> ents(n); std::vector<WorldInstance> insts(ni); InstanceFile irecs;
         std::vector<WorldEntitySrc> src(n);
         ParallelRanges(nb, [&](size_t from, size_t to) { for (size_t i = from; i < to; i++) {
             const uint8_t* b = (const uint8_t*)bulbs.view + i * brec;
@@ -1128,20 +1149,19 @@ void LoadWorld(bool rebuild) {
             e.model = k[0] < (int)models.size() ? k[0] : -1; e.children = k[1]; e.lodLevel = (int16_t)k[2]; e.parent = k[3];
             e.inside = i >= nmap;
         } });
+        // the instances' matrices stay in the file
+        if (file.empty()) { auto kept = std::make_shared<std::vector<uint8_t>>(std::move(r.bin)); data = kept->data(); irecs.held = kept; }
+        else irecs.held = std::shared_ptr<void>(new Mapped(index), [](void* p) { ((Mapped*)p)->Close(); delete (Mapped*)p; });
+        irecs.rec = data + nmap * rec; static_assert(InstanceFile::kRecord == 80);
         ParallelRanges(ni, [&](size_t from, size_t to) { for (size_t i = from; i < to; i++) {
             const uint8_t* b = data + nmap * rec + i * irec;
-            WorldEntity& e = ents[n + i];
-            float f[19]; int32_t mi;
-            memcpy(f, b, 76); memcpy(&mi, b + 76, 4);
-            // the 3x3 is stored transposed (inverted, like the entities' rotations): batch LODs of fences showed it
-            for (int rr = 0; rr < 3; rr++) { for (int c = 0; c < 3; c++) e.m[rr * 4 + c] = f[c * 4 + rr]; e.m[rr * 4 + 3] = f[rr * 4 + 3]; }
-            e.hasM = true;
-            e.lodDist = f[12]; e.childLod = 0;
-            WorldInstanceBounds(e, f + 13, f + 16);
-            e.model = mi < (int)models.size() ? mi : -1; e.children = 0; e.lodLevel = 6; e.parent = -1;
+            WorldEntity e; WorldInstance& q = insts[i]; float box[6]; int32_t mi;
+            irecs.Read(i, e.m, box); WorldInstanceBounds(e, box, box + 3); memcpy(&q.lodDist, b + 48, 4); memcpy(&mi, b + 76, 4);
+            q.pos[0] = e.px(); q.pos[1] = e.py(); q.pos[2] = e.pz(); q.radius = e.radius; q.nearDist = 0; q.reach = MatrixReach(e.m);
+            q.model = mi < (int)models.size() ? mi : -1;
         } });
-        unmap();
-        std::vector<uint8_t>().swap(r.bin);
+        inner.Close(); bulbs.Close();
+        if (!file.empty()) VirtualUnlock((void*)data, size);          // read through once: out of the program's memory again (what is drawn comes back)
         for (auto& q : r.head["signs"].arr) {        // entities with texts of their own: a model each
             size_t e = (size_t)q[0].i64(); int m = (int)q[1].i64();
             if (e < n && m >= 0 && m < (int)models.size()) ents[e].model = m;
@@ -1149,18 +1169,21 @@ void LoadWorld(bool rebuild) {
         StartLog("records read");
         size_t bulbAt = nrec;
         if (!areas.empty()) {                        // only some tiles: what stands in them, and what stands for it from far away
-            std::vector<uint8_t> in(ents.size()); std::vector<int32_t> to(ents.size(), -1); size_t k = 0, nk = 0, bk = 0, ik = 0;
+            std::vector<uint8_t> in(ents.size()); std::vector<int32_t> to(ents.size(), -1); size_t k = 0, nk = 0, bk = 0;
             for (size_t i = 0; i < ents.size(); i++) for (auto& a : areas) if (ents[i].m[3] >= a.lo[0] && ents[i].m[3] < a.hi[0] && ents[i].m[7] >= a.lo[1] && ents[i].m[7] < a.hi[1]) in[i] = 1;
             for (size_t i = 0; i < ents.size(); i++) if (in[i]) for (int p = ents[i].parent; p >= 0 && p < (int)ents.size() && in[p] != 2; p = ents[p].parent) in[p] = 2;
             for (size_t i = 0; i < ents.size(); i++) {
-                if (i == nrec) bk = k; if (i == n) nk = k; if (!in[i]) continue; if (i >= nrec && i < n) bulbColour[k - bk] = bulbColour[i - nrec]; if (i >= n) ik++;
-                to[i] = (int32_t)k; if (i < n) src[k] = src[i]; ents[k++] = ents[i];
+                if (i == nrec) bk = k; if (!in[i]) continue; if (i >= nrec) bulbColour[k - bk] = bulbColour[i - nrec];
+                to[i] = (int32_t)k; src[k] = src[i]; ents[k++] = ents[i];
             }
-            if (ents.size() == n) nk = k; bulbAt = bk; bulbColour.resize(nk - bk); src.resize(nk); ents.resize(k); for (auto& e : ents) e.children = 0;
+            nk = k; if (nrec == n) bk = k; bulbAt = bk; bulbColour.resize(nk - bk); src.resize(nk); ents.resize(k); for (auto& e : ents) e.children = 0;
             for (auto& e : ents) if (e.parent >= 0) { e.parent = to[e.parent]; if (e.parent >= 0) ents[e.parent].children++; }
+            size_t ik = 0;
+            for (size_t i = 0; i < ni; i++) for (auto& a : areas) if (insts[i].pos[0] >= a.lo[0] && insts[i].pos[0] < a.hi[0] && insts[i].pos[1] >= a.lo[1] && insts[i].pos[1] < a.hi[1]) { insts[ik++] = insts[i]; irecs.which.push_back((uint32_t)i); break; }
+            insts.resize(ik); insts.shrink_to_fit(); ents.shrink_to_fit(); src.shrink_to_fit();
             n = nk; ni = ik;
         }
-        BatchLodBands(ents, models);
+        BatchLodBands({ents, insts}, models);
         StartLog("distance bands");
         float mn[3], mx[3];
         for (int a = 0; a < 3; a++) { mn[a] = (float)r.head["min"][a].num(); mx[a] = (float)r.head["max"][a].num(); }
@@ -1169,7 +1192,7 @@ void LoadWorld(bool rebuild) {
         for (size_t i = 0; i < areas.size(); i++) for (int a = 0; a < 2; a++) { mn[a] = i ? std::min(mn[a], areas[i].lo[a]) : areas[i].lo[a]; mx[a] = i ? std::max(mx[a], areas[i].hi[a]) : areas[i].hi[a]; }
         auto built = std::make_shared<WorldView>();
         built->invertRot = turned;
-        built->SetWorld(std::move(ents), std::move(src), std::move(models), mn, mx);
+        built->SetWorld(std::move(ents), std::move(src), std::move(models), mn, mx, std::move(insts), std::move(irecs));
         built->bulbFirst = bulbAt; built->bulbs = std::move(bulbColour);
         StartLog("tree and grid");
         return [kept, built, g, n, ni, nx, areas] {
@@ -1224,7 +1247,7 @@ static std::vector<WorldPart> ParseParts(Reply& r) {
         v.resize(count); memcpy(v.data(), b + off, count * 4); off += count * 4;
     };
     for (auto& pi : r.head["parts"].arr) {
-        WorldPart p;
+        WorldPart p; p.level = pi["level"].i32();
         size_t nv = (size_t)pi["vertices"].i64(), nt = (size_t)pi["triangles"].i64();
         p.hasUV = pi["uv"].boolean();
         std::string dh = pi["diffuse"].str();
@@ -1276,7 +1299,7 @@ static std::vector<WorldPart> ParseParts(Reply& r) {
         p.paint = pi["paint"].boolean();
         p.fade = pi["fade"].boolean();
         p.valpha = pi["valpha"].boolean();
-        p.adecal = pi["adecal"].boolean();
+        p.adecal = pi["adecal"].boolean(); p.noShadow = pi["noshadow"].boolean();
         p.water = pi["water"].boolean();
         p.cable = pi["cable"].boolean();
         p.imposter = pi["imposter"].boolean();
@@ -1319,14 +1342,14 @@ static std::vector<WorldPart> ParseParts(Reply& r) {
 void NativePool::Loop(int k) {
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
     for (;;) {
-        Job j;
+        Job j; std::vector<std::vector<WorldPart>> old;
         {
             std::unique_lock<std::mutex> l(m); cv.wait(l, [&] { return quit || (k < limit && !jobs.empty()); });
             if (quit) return;
-            j = std::move(jobs.front()); jobs.pop_front(); busy++;
+            old.swap(trash); j = std::move(jobs.front()); jobs.pop_front(); busy++;
         }
-        Done d; d.gen = j.gen; d.model = j.model;
-        try { Reply r = meshes->Mesh({j.path, j.drawable, 0, j.sign}); d.parts = ParseParts(r); d.lod = r.head["lod"].i32(); d.ok = true; } catch (std::exception& e) { d.parts.clear(); static const char* tell = getenv("TTPF_FAILED"); if (tell) { std::lock_guard<std::mutex> l(m); std::ofstream(tell, std::ios::app) << j.path << "\t" << j.drawable << "\t" << e.what() << "\n"; } }        // (testing aid)
+        old.clear(); Done d; d.gen = j.gen; d.model = j.model;
+        try { Reply r = meshes->Mesh({j.path, j.drawable, -1, j.sign}); d.parts = ParseParts(r); auto& u = r.head["until"].arr; for (size_t k = 0; k < 4 && k < u.size(); k++) d.until[k] = (float)u[k].num(); d.made = PackMesh(g_dev, d.parts, d.until, rays); d.lod = r.head["lod"].i32(); d.ok = true; } catch (std::exception& e) { d.parts.clear(); static const char* tell = getenv("TTPF_FAILED"); if (tell) { std::lock_guard<std::mutex> l(m); std::ofstream(tell, std::ios::app) << j.path << "\t" << j.drawable << "\t" << e.what() << "\n"; } }        // (testing aid)
         std::lock_guard<std::mutex> l(m); busy--; done.push_back(std::move(d));
     }
 }
@@ -1337,7 +1360,7 @@ static double TakeNative(double ms) {
     const auto t0 = std::chrono::steady_clock::now(); double took = 0; NativePool::Done d;
     while (took < ms && S.native->Next(d)) {
         if (d.gen != S.worldGen) continue;
-        if (d.ok) { S.worldInflight--; S.nativeDone++; S.world.OnMesh(d.model, std::move(d.parts), d.lod); } else { S.worldInflight--; S.nativeFailed++; S.world.OnFailed(d.model); }
+        if (d.ok) { S.worldInflight--; S.nativeDone++; S.world.OnMesh(d.model, std::move(d.parts), d.lod, d.until, std::move(d.made)); S.native->Trash(std::move(d.parts)); } else { S.worldInflight--; S.nativeFailed++; S.world.OnFailed(d.model); }
         took = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     }
     return took;
@@ -1345,7 +1368,7 @@ static double TakeNative(double ms) {
 
 void PumpWorld() {
     if (!S.native) return;
-    S.native->Threads(LoadThreads());
+    S.native->Threads(LoadThreads()); S.native->rays = rt::Available() && S.world.rtShadows;
     for (int room = S.native->Room(); room > 0; room--) {
         const int m = S.world.NextRequest(); if (m < 0) break;
         auto& wm = S.world.models()[m]; S.worldInflight++;
@@ -1485,6 +1508,8 @@ void DrawWorld() {
     ImGui::SameLine(); ImGui::Checkbox("Wireframe", &w.wire);
     ImGui::SameLine(); ImGui::Checkbox("Instances", &w.instances);
     if (ImGui::IsItemHovered()) ImGui::SetTooltip("Instanced rocks and plants from the tile's instance placement maps");
+    ImGui::SameLine(); ImGui::Checkbox("Model LODs", &w.modelLevels);
+    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Plants, rocks and props change to their own lighter models with the distance, where the game's files say.\nOff: always the most detailed one (slower).");
     ImGui::SameLine(); ImGui::Checkbox("Interiors", &w.interiors);
     if (ImGui::IsItemHovered()) ImGui::SetTooltip("Rooms and furniture inside buildings, loaded as you get near");
     ImGui::SameLine(); ImGui::Checkbox("Lamps", &w.lampsOn);
@@ -1737,7 +1762,7 @@ static void DrawPicked() {
     ImGui::SameLine(); bool clear = ImGui::Button("Clear");
     float sc[3];
     for (int c = 0; c < 3; c++) sc[c] = sqrtf(q.m[c] * q.m[c] + q.m[4 + c] * q.m[4 + c] + q.m[8 + c] * q.m[8 + c]);
-    const WorldEntity* e = q.entity >= 0 && q.entity < (int)w.entities().size() ? &w.entities()[q.entity] : nullptr;
+    WorldEntity own; const WorldEntity* e = nullptr; if (q.entity >= 0 && q.entity < (int)w.entityCount()) { own = w.Entity(q.entity); e = &own; }
     if (ImGui::BeginTable("picked", 2)) {
         ImGui::TableSetupColumn("k", ImGuiTableColumnFlags_WidthFixed, 80); ImGui::TableSetupColumn("v");
         KV("Type", "%s", !e ? "grass batch plant" : e->hasM && e->lodLevel == 0 ? "a lamp's bulb" : e->hasM ? m.batch ? "instance, batch LOD" : "instance" : e->inside ? "interior" : "map entity");
@@ -1750,9 +1775,8 @@ static void DrawPicked() {
         if (e) {
             KV("Drawn", "%.0f to %.0f m", e->nearDist, e->lodDist);
             if (e->children > 0) KV("Children", "%d, within %.0f m", e->children, e->childLod);
-            if (e->parent >= 0 && e->parent < (int)w.entities().size() && w.entities()[e->parent].model >= 0) {
-                KV("Parent", "%s", ModelLabel(w.models()[w.entities()[e->parent].model]).c_str());
-            }
+            if (e->parent >= 0 && e->parent < (int)w.entityCount())
+                if (const int m = w.Entity(e->parent).model; m >= 0) KV("Parent", "%s", ModelLabel(w.models()[m]).c_str());
         }
         KV("Mesh", "LOD %d, %d parts, %.0f KB", q.lod, q.subs, q.bytes / 1024.0);
         KV("", "%d triangles, %d vertices", q.tris, q.verts);
@@ -2082,6 +2106,7 @@ void DrawSettings() {
 } // namespace
 
 // ------------------------------------------------------------------ dışa açık
+int Rpf9Screen() { return S.cfg.screen; }
 void Rpf9Init(const std::wstring& exeDir) { S.exeDir = exeDir; LoadSettings(); }
 
 void Rpf9CommandLine(const std::wstring& openPath, const std::wstring& tab, int lod) {
@@ -2242,11 +2267,12 @@ std::wstring Rpf9Lapse() {
     static const double t0 = ImGui::GetTime();
     static size_t next = 0; static int sec = -1;
     static FILE* log = _wfopen((std::wstring(prefix) + L"log.txt").c_str(), L"w");
+    static const bool quiet = getenv("TTPF_LAPSE_QUIET") != nullptr;          // only TTPF_FLY and TTPF_WIGGLE
     const double t = ImGui::GetTime() - t0, at[] = {2, 4, 7, 11, 16, 23, 32, 45};
     static double prev = t; static FILE* slow = _wfopen((std::wstring(prefix) + L"slow.txt").c_str(), L"w");
     if (slow && t - prev > 0.4) { fprintf(slow, "%.1f s: a frame of %.1f s, world %.0f ms, sky %.0f ms\n", t, t - prev, S.world.lastMs, S.world.timecycle.ms); fflush(slow); }
     prev = t;
-    if (log && (int)t != sec) {
+    if (log && !quiet && (int)t != sec) {
         sec = (int)t;
         const atlas::Traffic tr = atlas::TakeTraffic();
         DXGI_QUERY_VIDEO_MEMORY_INFO vm{};
@@ -2256,6 +2282,8 @@ std::wstring Rpf9Lapse() {
         if (a3) a3->Release(); if (ad) ad->Release(); if (dd) dd->Release();
         int a = 0, b = 0, c = 0, n = 0; atlas::Counts(a, b, c);
         for (auto& m : S.world.models()) n += m.state == WorldModel::Loaded;
+        { PROCESS_MEMORY_COUNTERS_EX pm = {sizeof pm}; GetProcessMemoryInfo(GetCurrentProcess(), (PROCESS_MEMORY_COUNTERS*)&pm, sizeof pm); HEAP_SUMMARY hs = {sizeof hs}; HeapSummary(GetProcessHeap(), 0, &hs);
+          fprintf(log, "RAM own %zu MB (most %zu), in use %zu, heap %zu of %zu; %s ", pm.PrivateUsage >> 20, pm.PeakPagefileUsage >> 20, pm.WorkingSetSize >> 20, hs.cbAllocated >> 20, hs.cbCommitted >> 20, S.world.Memory().c_str()); }
         fprintf(log, "read %d failed %d ", S.nativeDone, S.nativeFailed);
         fprintf(log, "%3d s  visible %6d  drawn %6d  waiting %5d  grey parts %5d  holes %d + %d  models %5d  textures %5d (%.0f MB)  %.0f fps, cpu %.1f ms, sent %.0f MB in %d (again %d), dropped %d, models %.0f MB, card %.0f of %.0f MB\n", sec, S.world.visible,
                 S.world.drawn, S.world.waiting, S.world.grey, S.world.holes, S.world.holesTex, n, a, atlas::GpuBytes() / 1048576.0, ImGui::GetIO().Framerate, S.world.cpuMs, tr.sent / 1048576.0, tr.uploads, tr.again, tr.dropped, S.world.gpuBytes / 1048576.0,
@@ -2276,7 +2304,7 @@ std::wstring Rpf9Lapse() {
         if (in < 1.5) S.world.yaw += (float)((t - wigged) * atof(wig) * 3.14159265 / 180 / 1.5) * (turn % 4 < 2 ? 1 : -1);
         wigged = t;
     }
-    if (next >= std::size(at) || t < at[next]) return L"";
+    if (quiet || next >= std::size(at) || t < at[next]) return L"";
     wchar_t n[16]; swprintf_s(n, L"%02d.png", (int)at[next++]);
     return std::wstring(prefix) + n;
 }

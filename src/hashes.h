@@ -29,6 +29,7 @@ constexpr uint32_t TD_KEEPS_COLOUR = 0x40D6CCD6;
 constexpr uint32_t TD_BY_ALPHA = 0x236B91CA;
 constexpr uint32_t RELIEF_OPACITY = 0x9DB47191;
 constexpr uint32_t FOLIAGE[] = {0x376B767A, 0x6887A21A};
+constexpr uint32_t FOLIAGE_GAIN = 0x377EC8CE;       // trees_*: their coverage is alpha x this, more in the coarse levels
 constexpr uint32_t FOLIAGE_EDGE[] = {0x99E1491E, 0x115C0C4D, 0x3D5582BC};
 constexpr uint32_t RUNTIME_IMPOSTER = 0x6E5234A1;
 constexpr uint32_t CUTOUTS[] = {0xC18881F1, 0xF83635FB, 0xF489E365, 0x05E643CB, 0x5D3B9BFA, 0xB7349A95, 0x33970045, 0x4CE53879, 0xCBE2712D, 0x6F58E927};

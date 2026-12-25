@@ -482,7 +482,27 @@ void LearnSave(const std::wstring& file) {
 }
 
 // ============================================================ arşiv
-Archive::~Archive() { if (file_) CloseHandle((HANDLE)file_); }
+// The unpacked chunks last used, of every archive together: with a store for each, the map's ~100 atlases held 1.5 GB
+namespace {
+struct ChunkStore {
+    struct Key { const Archive* a; int i; bool operator==(const Key& o) const { return a == o.a && i == o.i; } };
+    struct Hash { size_t operator()(const Key& k) const { return ((size_t)k.a >> 4) * 0x9E3779B97F4A7C15ull ^ (size_t)k.i * 0xC2B2AE3D27D4EB4Full; } };
+    struct Item { Key key; Bytes data; };
+    static constexpr size_t kMost = 256u << 20;
+    std::mutex mu; std::list<Item> items; std::unordered_map<Key, std::list<Item>::iterator, Hash> at; size_t bytes = 0;
+    void Drop(std::list<Item>::iterator it) { bytes -= it->data->size(); at.erase(it->key); items.erase(it); }
+    Bytes Get(Key k) { std::lock_guard<std::mutex> l(mu); auto q = at.find(k); if (q == at.end()) return nullptr; items.splice(items.begin(), items, q->second); return q->second->data; }
+    void Put(Key k, const Bytes& d) {
+        std::lock_guard<std::mutex> l(mu); if (at.count(k)) return;       // (another thread was faster)
+        items.push_front({k, d}); at[k] = items.begin(); bytes += d->size();
+        while (bytes > kMost && items.size() > 1) Drop(std::prev(items.end()));
+    }
+    void Forget(const Archive* a) { std::lock_guard<std::mutex> l(mu); for (auto it = items.begin(); it != items.end();) { auto q = it++; if (q->key.a == a) Drop(q); } }
+};
+ChunkStore& Store() { static ChunkStore* s = new ChunkStore; return *s; }      // (never destroyed: archives may outlive it)
+}
+
+Archive::~Archive() { Store().Forget(this); if (file_) CloseHandle((HANDLE)file_); }
 
 std::vector<uint8_t> Archive::ReadRaw(uint64_t off, size_t n) {
     std::vector<uint8_t> buf(n);
@@ -603,11 +623,7 @@ std::unique_ptr<Archive> Archive::Open(const std::wstring& path) {
 
 Bytes Archive::ReadChunk(int idx) {
     Chunk& c = chunks[idx];
-    {
-        std::lock_guard<std::mutex> l(cacheMutex_);
-        for (auto it = lru_.begin(); it != lru_.end(); ++it)
-            if (it->first == idx) { lru_.splice(lru_.begin(), lru_, it); return it->second; }
-    }
+    if (Bytes kept = Store().Get({this, idx})) return kept;
     if (!c.zlib) throw std::runtime_error(std::string("This chunk is compressed with ") + ChunkCodecName(c.flags) + "; there is no decoder for this codec");
     std::shared_ptr<std::vector<uint8_t>> data;
     if (IsBCPack(c.flags)) {
@@ -626,9 +642,7 @@ Bytes Archive::ReadChunk(int idx) {
         data = std::make_shared<std::vector<uint8_t>>(c.flags == 0x20 ? Inflate(comp.data(), comp.size()) : comp);
     }
     c.usize = (int64_t)data->size();
-    std::lock_guard<std::mutex> l(cacheMutex_);
-    lru_.emplace_front(idx, data); cacheBytes_ += data->size();
-    while (cacheBytes_ > (48u << 20) && lru_.size() > 1) { cacheBytes_ -= lru_.back().second->size(); lru_.pop_back(); }
+    Store().Put({this, idx}, data);
     return data;
 }
 

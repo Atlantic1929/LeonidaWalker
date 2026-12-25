@@ -37,6 +37,7 @@ struct Slot {
     std::vector<std::vector<uint8_t>> mips;   // the file's own versions 1, 2 ... below it (KeepMips)
     int bc = 0;                               // not 0: rgba and mips hold the file's own compressed blocks, in this DXGI format
     ID3D11ShaderResourceView* srv = nullptr;
+    ID3D11ShaderResourceView* fresh = nullptr; size_t held = 0;      // made by a worker already (the file's own blocks), and its bytes
     uint64_t lastUse = 0; size_t bytes = 0;
     bool two = false;        // a small copy of a material map: only red and green are kept
     int alpha = 0;           // 0 opaque, 1 cut-out, 2 soft, 3 black placeholder
@@ -49,6 +50,7 @@ struct Slot {
 };
 struct Job { uint64_t hash; int side; };
 std::vector<Job> jobs;                        // rebuilt every frame by Poll: the next one last
+size_t ahead = 0;                             // bytes on the card not counted in gpuBytes yet: made by the workers
 size_t waiting = 0;                           // bytes decoded, not uploaded yet
 const size_t kMaxWaiting = (size_t)256 << 20;
 float curPixels = 1e9f;
@@ -184,6 +186,8 @@ void DumpRaw(uint64_t hash, const Entry& e) {
 }
 
 bool Packed(ttpf::Archive& ar, const ttpf::Texture& t, ttpf::Decoded& d, bool normal, Slot& out);
+ID3D11ShaderResourceView* Upload(const Slot& s);
+ID3D11ShaderResourceView* Upload2(Slot& s, int w, int h) { s.w = w; s.h = h; return Upload(s); }       // (blocks with their mips only: needs no context)
 std::unordered_set<uint64_t> normals;             // AsNormal
 
 void DecodeLoop() {
@@ -198,7 +202,7 @@ void DecodeLoop() {
         int side = 0;
         {
             std::unique_lock<std::mutex> l(mu);
-            cv.wait(l, [] { return quit || (st == Ready && !jobs.empty() && waiting < kMaxWaiting); });
+            cv.wait(l, [] { return quit || (st == Ready && !jobs.empty() && waiting < kMaxWaiting && ahead < (96u << 20)); });
             if (quit) return;
             hash = jobs.back().hash; side = jobs.back().side; jobs.pop_back();
             auto si = slots.find(hash);
@@ -268,6 +272,7 @@ void DecodeLoop() {
         Slot packed;
         if (!metal && result.st == Slot::Decoded && result.alpha < 3 && result.w == d.width)
             try { ttpf::Archive& ar = Opened(e.file); Packed(ar, ar.textures.at(e.index), d, normal, packed); } catch (...) { packed.bc = 0; }
+        if (packed.bc && (packed.fresh = Upload2(packed, result.w, result.h))) { packed.held = packed.rgba.size(); std::vector<uint8_t>().swap(packed.rgba); packed.mips.clear(); }
         std::lock_guard<std::mutex> l(mu);
         auto& s = slots[hash];
         bool return_ = false;
@@ -290,6 +295,7 @@ void DecodeLoop() {
         if (result.st == Slot::Bad && s.srv) { s.native = s.side; s.busy = false; return_ = true; }      // the small version stays
         if (packed.bc) { result.rgba = std::move(packed.rgba); result.mips = std::move(packed.mips); }
         if (!return_) { s.bc = packed.bc; s.st = result.st; s.rgba = std::move(result.rgba); s.mips = std::move(result.mips); s.w = result.w; s.h = result.h; s.next = result.alpha; s.two = result.two; }
+        s.fresh = packed.bc ? packed.fresh : nullptr; s.held = s.fresh ? packed.held : 0; ahead += s.held;
         if (result.st == Slot::Bad) s.busy = false; else waiting += s.rgba.size();
         if (!s.srv) pending--;
     }
@@ -460,7 +466,7 @@ void Shutdown() {
             for (uint64_t x : missingSet) { snprintf(h, sizeof h, "%016llx\n", (unsigned long long)x); f << h; }
         }
     }
-    open.clear(); index.clear(); files.clear(); jobs.clear(); pending = 0; waiting = 0;
+    open.clear(); index.clear(); files.clear(); jobs.clear(); pending = 0; waiting = ahead = 0;
     st = Off;
 }
 
@@ -633,13 +639,15 @@ void Poll() {
     size_t sent = 0; int count = 0;
     for (auto& [pr, sp] : ready) {
         Slot& s = *sp;
-        waiting -= s.rgba.size();
-        sent += s.rgba.size(); traffic.sent += s.rgba.size(); traffic.uploads++;
-        if (ID3D11ShaderResourceView* fresh = Upload(s)) {
+        waiting -= s.rgba.size(); ahead -= s.held;
+        const size_t bytes = s.fresh ? s.held : s.rgba.size();
+        sent += s.fresh ? bytes / 4 : bytes; traffic.sent += bytes; traffic.uploads++;
+        if (ID3D11ShaderResourceView* fresh = s.fresh ? s.fresh : Upload(s)) {
+            s.fresh = nullptr; s.held = 0;
             if (s.srv) { s.srv->Release(); gpuBytes -= s.bytes; g_made.freed++; }
-            g_made.textures++; g_made.texBytes += s.rgba.size();
+            g_made.textures++; g_made.texBytes += bytes;
             s.srv = fresh; s.side = std::max(s.w, s.h); s.alpha = s.next;
-            s.bytes = s.bc ? s.rgba.size() * 4 / 3 : (size_t)s.w * s.h * (s.two ? 2 : 4) * 4 / 3; gpuBytes += s.bytes;
+            s.bytes = s.bc ? bytes * 4 / 3 : (size_t)s.w * s.h * (s.two ? 2 : 4) * 4 / 3; gpuBytes += s.bytes;
         } else if (s.srv) s.native = s.side;
         s.st = s.srv ? Slot::Uploaded : Slot::Bad;
         s.busy = false; s.lastUse = frame;

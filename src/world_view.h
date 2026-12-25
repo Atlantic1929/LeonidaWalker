@@ -3,9 +3,13 @@
 // within its childLodDist, where its children take over). Models are asked for nearest first and kept
 // in a GPU cache with a memory budget; equal models are drawn instanced.
 #pragma once
+#include <algorithm>
+#include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <map>
+#include <memory>
 #include <string>
 #include <utility>
 #include <unordered_map>
@@ -19,7 +23,7 @@ struct ID3D11Device;
 struct ID3D11DeviceContext;
 struct ID3D11ShaderResourceView;
 
-// Kept small (92 bytes): the whole map has ~26 million of them, mostly instances. Position = m's translation.
+// A placed entity. Position = m's translation.
 struct WorldEntity {
     float m[12];                             // 3x4 rows: world = m * (x, y, z, 1)
     float center[3], radius;                 // bounds sphere (world)
@@ -35,8 +39,22 @@ struct WorldEntity {
 struct WorldEntitySrc {
     float pos[3], rot[4], sxy, sz, bmin[3], bmax[3];
 };
+// The map has ~26 million instances (rocks, plants, small props): each keeps only what choosing it needs. Its matrix is read
+// from the index file, which stays mapped (InstanceFile), once it is drawn.
+struct WorldInstance {
+    float pos[3], radius, lodDist, nearDist, reach;      // reach: a model's radius times this bounds it
+    int model;
+};
+struct InstanceFile {
+    static constexpr size_t kRecord = 80;    // world_index: 12 floats (3x4, the 3x3 transposed), lodDist, box 2 x 3, model
+    std::shared_ptr<void> held;              // keeps the records there
+    const uint8_t* rec = nullptr;
+    std::vector<uint32_t> which;             // the record of each instance; empty: all of them, in order
+    void Read(size_t i, float m[12], float box[6]) const;
+};
 // an instance's bounds from its matrix and archetype box
 void WorldInstanceBounds(WorldEntity& e, const float* bmin, const float* bmax);
+inline float MatrixReach(const float* m) { auto col = [&](int c) { return fabsf(m[c]) + fabsf(m[4 + c]) + fabsf(m[8 + c]); }; return std::max({col(0), col(1), col(2)}); }
 
 struct WorldSubmesh {
 
@@ -51,6 +69,7 @@ struct WorldSubmesh {
     uint64_t noise = 0;                                                       // terrain: lookup texture (weights of layers 0..2)
     uint64_t tintTex = 0;                                                     // terrain: tint texture
     uint64_t mats[4] = {};                                                    // terrain: material map per layer
+    int level = 0;                        // which level of detail it belongs to
     bool twoLayer = false;                // paint: two-layer rule (terrainCb holds its constants)
     uint64_t glowMap = 0; void* glowCb = nullptr;      // a surface that shines (owned by WorldView::vehicleCbs_)
     void* terrainCb = nullptr;            // terrain: its material constants (owned by WorldView::terrainCbs_)
@@ -62,6 +81,7 @@ struct WorldSubmesh {
     bool hidden = false;                                                      // switched off in the model viewer
     bool plain = false;                   // no texture: coloured by vertex (vehicle props)
     bool imposter = false;                // a far plant: one card, pictures from 64 sides (one: centre, radius, up axis; mats[0]: chroma)
+    bool noShadow = false;                // casts none: a plant in the place of its card
     bool cable = false;                   // a power line: a strip the vertex shader gives its width (one: CABLE_CONSTANTS)
     bool water = false;                   // a water surface: one = scattering, extinction per metre (0: the world's map)
     uint64_t matMaps[2] = {};             // paint of three or four layers: material maps of layers 2 and 3 (mats: colour, mask, colour, mask)
@@ -83,6 +103,7 @@ struct WorldModel {
     uint64_t keep = 0;           // last frame a group of details needed it to be there, drawn or not: not unloaded meanwhile
     uint64_t LastNeed() const { return lastUse > keep ? lastUse : keep; }
     int lod = 0;
+    int levels = 1; float until[4] = {};      // levels of detail (WorldSubmesh::level), each drawn up to so many metres away
     bool texReady = false;     // its textures are uploaded, at least their small versions (or failed, or it waited kTexWait)
     uint64_t texFrame = 0;     // when that was looked up
     float nearAt = 0, pixels = 0; uint64_t nearFrame = 0;   // nearest entity drawn with it this frame and its size on the screen
@@ -97,6 +118,7 @@ struct WorldModel {
 
 // one part of a model as native_mesh.cpp describes it
 struct WorldPart {
+    int level = 0;
     std::vector<float> pos, nrm, uv, uv1, uv2; std::vector<uint32_t> idx; bool hasUV = false; uint64_t diffuse = 0, overlay = 0, noise = 0;   // uv1: layer tiling (terrain)
     uint64_t layers[4] = {};             // terrain blend: four colour layers ...
     std::vector<uint8_t> weights;        // ... and per vertex RGBA8 weights of layers 1..3
@@ -118,6 +140,7 @@ struct WorldPart {
     uint64_t vehicleMaps[4] = {};        // = where it wears, tint's a = the material's number
     bool cable = false;                  // a power line
     bool imposter = false;
+    bool noShadow = false;
     bool water = false; int flow = 0;    // flow: 2 or 3, its constants in terrain[]
     uint64_t sdf = 0;                    // sign lettering: glyph distance field that cuts the part out (uv)
     uint64_t normals[4] = {};            // normal maps ...
@@ -140,16 +163,23 @@ struct WorldHit {
     int sub = 0, subs = 0, tris = 0, verts = 0, lod = 0, blend = 0; size_t bytes = 0; uint64_t tex = 0;
 };
 
+struct PackedMesh {
+    std::vector<float> vb, rtPos; std::vector<uint32_t> ib, first; void *gvb = nullptr, *gib = nullptr;        // ib: afterwards only what rtPos (of the first level of detail) needs; first: of each part
+    float radius = 0; int levels = 1; size_t bytes = 0;
+    PackedMesh() = default; PackedMesh(const PackedMesh&) = delete; ~PackedMesh();
+};
+std::unique_ptr<PackedMesh> PackMesh(ID3D11Device* dev, std::vector<WorldPart>& parts, const float* until, bool rays);
+
 class WorldView {
 public:
     void Init(ID3D11Device* dev, ID3D11DeviceContext* ctx);
     void Shutdown();
     void Adopt(WorldView& built);        // takes the world set in another view (built on a thread), keeping this one's device
-    // src: one per placed entity (the first src.size() of ents); the rest are instances, bounds already set
+    // src: one per entity. Entity numbers go on after them with the instances
     void SetWorld(std::vector<WorldEntity>&& ents, std::vector<WorldEntitySrc>&& src, std::vector<WorldModel>&& models,
-                  const float* mn, const float* mx);
+                  const float* mn, const float* mx, std::vector<WorldInstance>&& insts = {}, InstanceFile&& file = {});
     void Clear();
-    bool empty() const { return ents_.empty(); }
+    bool empty() const { return ents_.empty() && insts_.empty(); }
     // grass batches (<index>.grass): mapped, decoded near the camera. After SetWorld.
     bool SetGrassFile(const std::wstring& path);
     void KeepGrass(const std::vector<float>& boxes);      // only batches in these areas (x0, y0, x1, y1 each); none: all
@@ -157,17 +187,18 @@ public:
 
     void Draw(float w, float h);           // input, visibility, rendering
     int NextRequest();                     // nearest visible model not loaded yet (marks it Requested), or -1
-    void OnMesh(int model, std::vector<WorldPart>&& parts, int lod);
+    void OnMesh(int model, std::vector<WorldPart>&& parts, int lod, const float* until = nullptr, std::unique_ptr<PackedMesh> made = nullptr);      // until: the distances of the levels of detail, 4
     void OnFailed(int model);
     void Unrequest(int model);             // a request that will not be answered (its loader stopped): ask again later
     void Home();                           // camera above the middle of the area, looking down at it
     void SetCamera(float x, float y, float z, float yawDeg, float pitchDeg);
 
     std::vector<WorldModel>& models() { return models_; }
-    const std::vector<WorldEntity>& entities() const { return ents_; }
+    size_t entityCount() const { return ents_.size() + insts_.size(); }
+    WorldEntity Entity(int i) const;        // an instance's with all that follows from its record
 
     // options
-    float lodScale = 1.0f, speed = 60.0f;
+    float lodScale = 1.0f, speed = 60.0f; bool modelLevels = !getenv("TTPF_ONE_LEVEL");      // modelLevels: a model's own levels of detail
     bool textured = true, wire = false, showMissing = false, invertRot = true, fog = true;
     // rooms of the interiors: 3 x 4 matrix world -> interior, box, up to two of timecycle.modifiers (-1: none)
     struct Room { float m[12], box[6], mod[2]; };
@@ -226,14 +257,19 @@ private:
     void Release();
     bool CreatePipeline();
     void Evict();
+public:
+    std::string Memory() const;              // testing aid: what its larger parts hold, MB
+private:
 
     ID3D11Device* dev_ = nullptr; ID3D11DeviceContext* ctx_ = nullptr;
-    std::vector<WorldEntity> ents_;
+    std::vector<WorldEntity> ents_; std::vector<WorldInstance> insts_; InstanceFile file_;
+    void MatrixOf(int i, float m[12]) const { if ((size_t)i < ents_.size()) memcpy(m, ents_[i].m, 48); else file_.Read(i - ents_.size(), m, nullptr); }
+    int ModelOf(int i) const { return (size_t)i < ents_.size() ? ents_[i].model : insts_[i - ents_.size()].model; }
     std::vector<WorldEntitySrc> src_;
     std::vector<WorldModel> models_;
     std::vector<int> want_;                // models wanted this frame, nearest first
     std::vector<float> wantPrio_;          // their load-order distances
-    std::vector<int> kidStart_, kids_;     // children of entity i: kids_[kidStart_[i] .. kidStart_[i + 1])
+    std::vector<int> kidStart_, kids_;     // children of placed entity i: kids_[kidStart_[i] .. kidStart_[i + 1])
     std::vector<int> roots_;
     // roots bucketed on a 2D grid, so a frame only visits cells whose largest lodDist reaches the camera
     // one grid per lodDist band (so far-reaching SLODs do not make every plant in their cell visited)
@@ -272,8 +308,11 @@ private:
     std::vector<int> rtPending_;
     // LOD cross-fade (dithered, like GTA): per entity its opacity, the frame it was last chosen to draw, and
     // whether it is in fadeList_ (the entities drawn or still fading out)
-    struct Fade { uint32_t seen : 31, in : 1; float a; };
-    std::vector<Fade> fades_; std::vector<int> fadeList_;
+    struct Fade { uint32_t seen : 31, in : 1; float a, hold; };      // hold: seconds it stays as it is once no longer chosen
+    static constexpr int kFadeBlock = 1024;      // made where something is drawn, gone with the last one in it
+    struct FadeBlock { Fade f[kFadeBlock] = {}; int used = 0; };
+    std::vector<std::unique_ptr<FadeBlock>> fades_; std::vector<int> fadeList_;
+    Fade& FadeOf(int i) { auto& b = fades_[i / kFadeBlock]; if (!b) b = std::make_unique<FadeBlock>(); return b->f[i % kFadeBlock]; }
     // constant buffers, one per combination of pass parameters, written once a frame (instead of a Map per draw)
     struct CbSlot { float key[25]; void* buf; uint64_t frame; };
     std::vector<CbSlot> cbs_; std::unordered_multimap<uint64_t, int> cbAt_;      // by a hash of the key

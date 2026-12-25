@@ -31,6 +31,7 @@ void RemoveModel(uint64_t handle);
 bool Built(uint64_t handle);
 size_t Bytes();                   // GPU memory of the built structures
 int Pending();                    // models waiting to be built
+size_t Waiting();                  // bytes of the models whose structure is not built yet
 
 struct Instance { float m[12]; uint64_t model; };    // m: 3x4 rows, world = m * (x, y, z, 1)
 // Waits (on the card) for Direct3D 11's drawing, builds pending models and the top level from inst, traces the shadow rays,

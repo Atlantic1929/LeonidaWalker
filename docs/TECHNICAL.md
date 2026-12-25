@@ -94,8 +94,11 @@ the whole map (`all`) and starts over the city. **Tiles...** opens a map of all 
   building), so the archetype name finds nothing. The ~580 such members under `/map/` are matched by box: an
   unresolved archetype takes the member whose finest-LOD vertex box equals its bbMin / bbMax within 5 cm
   (`~/.cache/openvi/world/hashed_boxes.json`).
-  The viewer then holds ~6 GB: entities are kept at 92 bytes (matrix, bounds sphere, distances, links); rotation,
-  scale and box of placed entities sit in a side array (for "Invert rotations"), instances keep none.
+- **Memory:** the viewer then uses 3 to 4 GB of RAM (2.3 GB at most while the map opens); with what the driver sets aside for the
+  graphics card's own memory it has 6 to 7 GB reserved. Placed entities are kept at 92 bytes (matrix, bounds sphere, distances,
+  links), with rotation, scale and box in a side array (for "Invert rotations"). The 26.6 M instances are kept at 32 bytes (place,
+  radius, distances, model): the matrix of one is read from `all.bin`, which stays mapped, once it is drawn. Fades are kept in
+  blocks, made only where something is drawn. Unpacked chunks of the texture atlases share one store of 256 MB.
 - LOD tree as in the game: roots within lodDist are drawn; a parent hands over to its children within its
   childLodDist once all their models are loaded (no holes while streaming). "LOD distance" scales every distance,
   "Finest" stops at a coarser level. Roots are bucketed on 2D grids per lodDist band, so only nearby cells are
@@ -167,14 +170,26 @@ the whole map (`all`) and starts over the city. **Tiles...** opens a map of all 
 - A loaded model is drawn only once its colour textures are on the GPU (or failed / not in the index), so nothing
   pops in grey; after 5 s it is drawn anyway. A parent LOD keeps drawing until its children are both loaded and
   textured.
-- LOD cross-fade: an entity chosen to draw fades in over 0.5 s and one no longer chosen fades out over 0.5 s,
-  through a 4x4 ordered dither (the incoming and outgoing models take complementary pixels, so a parent and its
+- What goes stays whole for the 0.5 s that what replaces it needs to come in, and only then fades: with both fading at once, groups that
+  changed their mind halfway (a child coming into view that was not loaded) could be seen through. Our own rule, not read from the game.
+  `TTPF_FADE_LOG=<file>` counts the places seen through.
+- Levels of detail within a model: a drawable lists up to four (`+0x50 .. +0x68`) and up to how many metres each is drawn (floats at
+  `+0x70`, 9998: no end), as in GTA V. All are read into one buffer; each instance picks its own by distance, and in the last tenth of a level's reach
+  the next one comes in over it (that overlap is ours). Shadows use the first. The coarse trees have fewer leaves in the files,
+  and the game makes up for it: the `trees_*` pixel programs multiply the alpha by `377ec8ce` before the dither (slash pine: 0.85 in
+  levels 0 and 1, 1.5 in 2 and 3; mangroves up to 3). Then follows a factor set while the game runs, not found: 1 here. The grass and flower
+  shaders have another constant in that place, `88f469a0` (0 to 10), which cannot be a plain factor (0 would hide the plant): not used.
+  "Model LODs" switches it off.
+- Models' buffers and block-compressed textures are made on the loading threads. `TTPF_COUNT=<file>`: triangles, vertices and shaded pixels.
+- LOD cross-fade: an entity chosen to draw fades in over 0.5 s and one no longer chosen fades out,
+  through a 4x4 ordered dither (after the wait described above, so a parent and its
   children never leave a hole between them). Entities out of view keep fading, so turning the camera shows no
   fades. Testing aid: `TTPF_FADE_SECONDS=<s>` slows it down (`screenshots/world_lod_dither.png`, 60 s).
 - When a parent hands over to its children, only the children inside the view frustum are loaded and waited for;
   the rest load when the camera turns to them (the parent covers them meanwhile).
 - Occlusion data: the districts' `*_occl` / `*_occl_metadata` folders hold power-line cable drawables and map
   headers (pres.v73, extents only), not occluder geometry; no baked visibility data was found to use.
+- `--screen 2` (3, ..), or `screen=2` in `rpf9_settings.ini`, opens the window on another screen than the main one.
 - The window opens maximized; with `--size` it opens centred, or maximized if the screen cannot hold that size.
 - Not drawn yet: masks of the blend shaders (cracks, AO).
 - Testing aid: hashes listed in `%TEMP%\ttpf_dump_hashes.txt` are decoded at start and written to `%TEMP%` as PNG.
@@ -317,7 +332,8 @@ models are alpha-tested (never in the blended decal pass). Near a park it adds ~
 Distant plants (`x_imposter`) are one card each that always faces the camera. The model files only hold blank cards.
 - Table `data/data/metadata/impostertiledtextureinfo`: u16 count at 0x38 (801), 64-byte records from 0x40 (`<QQ4fQ3Q`): hash of
   the plant's name (MurmurHash3 h1, without `_imposter`), 0, centre, radius, up axis (0/1/2), three textures of
-  `props/octa_imposters.ttpf`. 796 of the map's 797 imposters are in it.
+  `props/octa_imposters.ttpf`. The table is encrypted: `data/plants.bin` (`tools/make_plants.py`) holds the same rows for builds that do not decrypt; a plant in neither is
+  drawn as its own coarsest model. `TTPF_CLOSED=<file>` lists the encrypted files that were asked for. 796 of the map's 797 imposters are in it.
 - Textures: 8 x 8 pictures of the plant from directions over the upper half sphere (hemi-octahedron). First: r depth, g coverage,
   b brightness; second: normal in the plant's axes; third (half size): two colour differences, roughness, leafiness. Colour is
   linear light. A texture narrower than high means a narrower card.

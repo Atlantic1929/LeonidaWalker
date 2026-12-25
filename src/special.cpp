@@ -297,8 +297,17 @@ const std::vector<float>* Special::Marsh(const std::string& path, int drawable) 
 const Plant* Special::Picture(const std::string& path) {
     std::lock_guard<std::mutex> l(m_);
     if (!plantsRead_) {
-        plantsRead_ = true; const auto d = files_.Read("data/data/metadata/impostertiledtextureinfo"); uint16_t n; if (d.size() < 0x40) throw std::runtime_error("table of plant pictures"); memcpy(&n, &d[0x38], 2);
-        for (size_t i = 0; i < n && 0x80 + 64 * i <= d.size(); i++) { struct { uint64_t name, zero; float x, y, z, r; uint64_t axis, tex[3]; } q; static_assert(sizeof q == 64); memcpy(&q, &d[0x40 + 64 * i], 64); plants_[q.name] = {q.x, q.y, q.z, q.r, (uint32_t)q.axis, {q.tex[0], q.tex[1], q.tex[2]}}; }
+        plantsRead_ = true;       // data/plants.bin (tools/make_plants.py): the game's own table of them is encrypted; it goes first where it can be read
+        try {
+            const auto d = files_.Read("data/data/metadata/impostertiledtextureinfo"); uint16_t n; if (d.size() < 0x40) throw std::runtime_error("table of plant pictures"); memcpy(&n, &d[0x38], 2);
+            for (size_t i = 0; i < n && 0x80 + 64 * i <= d.size(); i++) { struct { uint64_t name, zero; float x, y, z, r; uint64_t axis, tex[3]; } q; static_assert(sizeof q == 64); memcpy(&q, &d[0x40 + 64 * i], 64); plants_[q.name] = {q.x, q.y, q.z, q.r, (uint32_t)q.axis, {q.tex[0], q.tex[1], q.tex[2]}}; }
+        } catch (std::exception&) {
+            std::ifstream f(fs::path(paths_.names).parent_path() / L"plants.bin", std::ios::binary); char mark[4]; uint32_t n = 0;
+            if (f.read(mark, 4) && !memcmp(mark, "LWP1", 4) && f.read((char*)&n, 4)) for (uint32_t i = 0; i < n; i++) {
+                char b[52]; if (!f.read(b, 52)) break;
+                uint64_t name; memcpy(&name, b, 8); Plant p; memcpy(&p.x, b + 8, 16); memcpy(&p.axis, b + 24, 4); memcpy(p.tex, b + 28, 24); plants_[name] = p;
+            }
+        }
     }
     const std::string n = Label(path); if (n.size() < 9) return nullptr;
     auto it = plants_.find(rpf9::NameHash(n.substr(0, n.size() - 9))); return it == plants_.end() ? nullptr : &it->second;

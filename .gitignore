@@ -10,3 +10,4 @@ __pycache__/
 *.pyc
 imgui.ini
 shader_cache/
+LeonidaWalker_crash.txt

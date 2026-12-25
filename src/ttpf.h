@@ -129,10 +129,8 @@ public:
 
 private:
     void* file_ = nullptr;
-    std::mutex ioMutex_, cacheMutex_;
-    std::list<std::pair<int, Bytes>> lru_;
+    std::mutex ioMutex_;
     std::vector<int> byV_;
-    size_t cacheBytes_ = 0;
 };
 
 // ---- yardımcılar ----

@@ -2,6 +2,7 @@
 #pragma once
 #include <memory>
 #include <string>
+#include <unordered_map>
 
 #include "reply.h"
 #include "rpf9.h"
@@ -15,6 +16,9 @@ public:
     explicit NativeMeshes(const world_index::Paths& paths);
     ~NativeMeshes();
     Reply Mesh(const Want& w);                                        // any thread; throws
+    // where the plant x of each x_imposter is (name of x -> path, drawable): drawn in its place if the table of pictures cannot be read
+    using PlantPaths = std::unordered_map<std::string, std::pair<std::string, int>>;
+    void Plants(PlantPaths p);
     special::Special& special();
     rpf9::Archives& files();
     bool Box(const std::string& path, float* lo, float* hi);                     // of the finest level of the first drawable; false: none; throws

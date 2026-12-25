@@ -345,7 +345,7 @@ static const uint8_t* Tint(const Palette& p, float entry) {                     
 struct Member { std::shared_ptr<const Resource> r; int version = -1; };
 struct NativeMeshes::Impl {
     explicit Impl(const world_index::Paths& p) : special(files, p) { files.Open(p.game, p.toc); }
-    rpf9::Archives files; special::Special special;
+    rpf9::Archives files; special::Special special; std::mutex plantsM; PlantPaths plants;
     // the last few members: dictionaries hold many models each
     struct Slot { std::mutex m; Member member; };
     std::mutex m; std::list<std::pair<std::string, std::shared_ptr<Slot>>> kept;
@@ -464,8 +464,14 @@ static void Trim(Geometry& g) {
 }
 
 Reply NativeMeshes::Impl::Mesh(const Want& ask) {
-    std::string path = ask.path; const int which = ask.drawable, want = ask.lod;
-    if (EndsWith(path, "_imposter")) if (const special::Plant* p = special.Picture(path)) return Card(*p);
+    std::string path = ask.path; int which = ask.drawable, want = ask.lod; bool card = false;
+    if (EndsWith(path, "_imposter")) {
+        if (const special::Plant* p = special.Picture(path)) return Card(*p);
+        // Not in the table (or none could be read): the plant itself stands there, its coarsest level. The file's own cards are blank.
+        std::string x = path.substr(path.rfind('/') + 1); x.resize(x.size() - 9);
+        std::lock_guard<std::mutex> l(plantsM); auto it = plants.find(x); if (it == plants.end()) throw NotHere("no pictures of this plant");
+        path = it->second.first; which = it->second.second; want = 99; card = true;
+    }
     json::Value sign; Extra extra; if (!ask.sign.empty()) { sign = json::Parse(ask.sign); extra.set = sign.i32(); } int hidden = 0; size_t boards = 0;
     if (std::string other = InsteadOf(path); !other.empty()) path = other;
     const Member m = Get(path); const Resource& r = *m.r;
@@ -475,7 +481,10 @@ Reply NativeMeshes::Impl::Mesh(const Want& ask) {
         const size_t drawable = ds[which >= 0 && which < (int)ds.size() ? which : 0];
         auto levels = Levels(r, drawable); std::map<uint64_t, Palette> palettes;
         for (auto& [l, g] : levels) if (level < 0 || abs(l - want) < abs(level - want)) level = l;
-        if (level >= 0) for (auto& ref : levels[level]) {
+        // every level of detail (lod -1), each until the distance the drawable gives for it; texts are only on the first
+        const int finest = level; std::vector<int> all{level}; if (want < 0 && ask.sign.empty()) { all.clear(); for (auto& [l, g] : levels) all.push_back(l); }
+        json::Value until = Arr(); for (int l = 0; l < 4; l++) until.arr.push_back(Num(r.f32(drawable + 0x70 + 4 * l))); head.set("until", std::move(until));
+        for (int now : all) if (level = now; level >= 0) for (auto& ref : levels[level]) {
             if (!(r.u8(ref.model + 0x34) & 1) && !ask.standins) { hidden++; continue; }        // not drawn in the main view
             Shader s(r, drawable, ref.model, ref.index);
             if (s.hash == RUNTIME_IMPOSTER) continue;                                // its pictures are made while playing
@@ -497,7 +506,7 @@ Reply NativeMeshes::Impl::Mesh(const Want& ask) {
             if (s.hash == WATER && g.size() == 12 && g.triangles() == 6) { if (const auto* tiles = special.Marsh(path, which)) { Spread(g, *tiles); extra.marsh = true; } else Trim(g); }
             const size_t start = out.bin.size();
             if (!MakePart(g, s, path, extra, drawable, palettes, part, out.bin)) { out.bin.resize(start); continue; }
-            about(part);
+            about(part); part.set("level", Num(now)); if (card) part.set("noshadow", Yes(true));
             part.set("bytes", Num((double)(out.bin.size() - start))); parts.arr.push_back(std::move(part.v));
         }
     }
@@ -675,7 +684,7 @@ bool NativeMeshes::Impl::MakePart(Geometry& g, const Shader& s, const std::strin
     Vals more; for (double x : second) more.push_back(x <= 0.04045 ? x / 12.92 : pow((x + 0.055) / 1.055, 2.4));
     Add(more, {value(NORMAL_STRENGTH, 1), 0, 1, 1, 0, 0, 1, 0, 0, opacity, (double)In(shader, CUTOUTS), relief, 0});
     const bool bare = decal && relief > 0 && hasUV && has(NORMAL_MAP) && !part.has("diffuse") && !part.has("layers") && !part.has("sdf") && !part.has("water");      // relief alone
-    if (isOne(FOLIAGE[0]) || isOne(FOLIAGE[1])) { more[13] = 2; for (int i = 0; i < 3; i++) more[4 + i] = value(FOLIAGE_EDGE[i], 0); }
+    if (isOne(FOLIAGE[0]) || isOne(FOLIAGE[1])) { more[13] = 2; for (int i = 0; i < 3; i++) more[4 + i] = value(FOLIAGE_EDGE[i], 0); more[9] = value(FOLIAGE_GAIN, 1); }
     if (In(shader, TERRAIN_DECALS) && (part.has("diffuse") || bare)) {
         const double t[] = {value(TD_LOW, 0), value(TD_HIGH, 1), 1 + 19 * value(TD_SHARP, 0), value(TD_IGNORE_ALPHA, 1) != 0 ? 1.0 : 2.0, value(TD_AMOUNT, 0), value(TD_GAIN, 1), value(TD_KEEPS_COLOUR, 0), value(TD_BY_ALPHA, 0)};
         std::copy(t, t + 8, more.begin() + 4);
@@ -778,6 +787,7 @@ bool NativeMeshes::Impl::MakePart(Geometry& g, const Shader& s, const std::strin
 
 // ============================================================ outside
 NativeMeshes::NativeMeshes(const world_index::Paths& paths) : i_(std::make_unique<Impl>(paths)) {}
+void NativeMeshes::Plants(PlantPaths p) { std::lock_guard<std::mutex> l(i_->plantsM); i_->plants = std::move(p); }
 special::Special& NativeMeshes::special() { return i_->special; }
 rpf9::Archives& NativeMeshes::files() { return i_->files; }
 NativeMeshes::~NativeMeshes() = default;

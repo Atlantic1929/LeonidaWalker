@@ -187,6 +187,7 @@ bool Available() { return ok; }
 const char* Status() { return status.c_str(); }
 size_t Bytes() { return blasBytes; }
 int Pending() { return (int)pending.size(); }
+size_t Waiting() { size_t n = 0; for (auto& m : models) n += (m.pos.capacity() + m.idx.capacity()) * 4; return n; }
 int LastInstances() { return lastInstances; }
 void GpuTimes(float& build, float& rays) { build = gpuBuild; rays = gpuRays; }
 

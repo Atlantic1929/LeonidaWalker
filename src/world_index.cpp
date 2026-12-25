@@ -247,7 +247,14 @@ struct Writer {
     explicit Writer(const fs::path& p) : path(p), part(p.wstring() + L".part") { f = _wfopen(part.c_str(), L"wb"); if (!f) throw std::runtime_error("cannot write " + ttpf::Utf8(p.wstring())); setvbuf(f, nullptr, _IOFBF, 4 << 20); }
     ~Writer() { if (f) { fclose(f); std::error_code ec; fs::remove(part, ec); } }
     void Put(const void* p, size_t n) { if (n && fwrite(p, 1, n, f) != n) throw std::runtime_error("disk full?"); }
-    void Done() { const bool ok = !fclose(f); f = nullptr; if (!ok) throw std::runtime_error("disk full?"); if (!MoveFileExW(part.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING)) throw std::runtime_error("cannot replace " + ttpf::Utf8(path.wstring())); }
+    // the open map reads the old file until the new one is there: that one is moved out of the way, and goes when nobody has it
+    bool Swap() {
+        const std::wstring old = path.wstring() + L".old"; DeleteFileW(old.c_str());
+        if (MoveFileExW(part.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING)) return true;
+        if (!MoveFileExW(path.c_str(), old.c_str(), MOVEFILE_REPLACE_EXISTING)) return false;
+        const bool ok = MoveFileExW(part.c_str(), path.c_str(), 0); if (!ok) MoveFileExW(old.c_str(), path.c_str(), 0); else DeleteFileW(old.c_str()); return ok;
+    }
+    void Done() { const bool ok = !fclose(f); f = nullptr; if (!ok) throw std::runtime_error("disk full?"); if (!Swap()) throw std::runtime_error("cannot replace " + ttpf::Utf8(path.wstring())); }
 };
 std::string Stamp(const Paths& p) {          // changes with the game's archives and the names
     uint64_t h = 1469598103934665603ull; auto add = [&](const void* d, size_t n) { for (size_t i = 0; i < n; i++) h = (h ^ ((const uint8_t*)d)[i]) * 1099511628211ull; };
@@ -414,6 +421,7 @@ Reply Build(const Paths& paths, Progress* progress, int threads) {
     });
     if (progress) progress->part = 3;
     say(std::to_string(list.size()) + " maps, " + std::to_string(recs.size()) + " entities, " + std::to_string(instances) + " instances, " + std::to_string(errors) + " errors, " + std::to_string(others) + " files of another kind");
+    if (recs.empty()) throw std::runtime_error("no map was found in the game's archives (details: native_build.log in " + ttpf::Utf8(fs::path(paths.cache).wstring()) + ")");      // (not kept)
     grass.Put(grassRows.data(), grassRows.size() * 64); fseek(grass.f, 0, SEEK_SET);
     { struct { uint32_t magic = 0x31535247, version = 1, batches, zero = 0; uint64_t records, table; uint8_t pad[32] = {}; } h; h.batches = (uint32_t)grassRows.size(); h.records = grassRecords; h.table = 64 + grassRecords * 16; static_assert(sizeof h == 64); grass.Put(&h, 64); }
     grass.Done();

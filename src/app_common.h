@@ -34,6 +34,7 @@ ImFont* MonoFont();
 
 // RPF9 görünümü (rpf9_ui.cpp)
 void Rpf9Init(const std::wstring& exeDir);
+int Rpf9Screen();                          // the settings' screen to open on: 0, 1: the main one
 void Rpf9Draw(float height);            // sol + orta + sağ paneller
 void Rpf9StatusBar();
 void Rpf9MenuItems();                   // "RPF9" menüsünün içeriği
