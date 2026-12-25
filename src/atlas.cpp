@@ -403,6 +403,7 @@ struct Committed {
 
 // What textures may take on the card: the budgets above, or less when other programs or our own models need the room. The whole
 // card stays under 7.4 GB: past what Windows grants, memory is paged and a frame takes half a second.
+size_t cardOver = 0;         // by how much all together are past that though textures have come down to their least: models have to go
 size_t Room() {
     static size_t room = kFullBudget; static double at = -1;
     if (now - at < 0.25 && at >= 0) return room;
@@ -423,6 +424,7 @@ size_t Room() {
     if (const long long all = committed.total) ours = std::min(ours, whole - 1800 * MB - std::max(0LL, all - (long long)m.CurrentUsage - (long long)sys.CurrentUsage));
     g_card.local = m.CurrentUsage; g_card.shared = sys.CurrentUsage; g_card.all = committed.total;
     const long long other = std::max(0LL, (long long)m.CurrentUsage - (long long)gpuBytes);
+    cardOver = (size_t)std::max(0LL, 1024 * MB - (ours - other));
     return room = (size_t)std::clamp(ours - other, 1024 * MB, (long long)kFullBudget);
 }
 
@@ -712,7 +714,7 @@ std::string Kinds() {
     return o;
 }
 
-size_t Short() { return shortOf; }
+size_t Short() { return shortOf + cardOver; }
 size_t GpuBytes() { std::lock_guard<std::mutex> l(mu); return gpuBytes; }
 
 void Counts(int& ready, int& bad, int& missing) {

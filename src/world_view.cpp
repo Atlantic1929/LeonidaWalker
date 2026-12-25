@@ -1920,9 +1920,10 @@ void WorldView::Evict() {
     if (held <= budget) {
         if (!lack) return;
         goal = held - std::min(held, lack + ((size_t)64 << 20));
-    }
+    } else if (lack) goal = std::min(goal, held - std::min(held, lack + ((size_t)64 << 20)));
+    const int rest = lack > ((size_t)512 << 20) ? 30 : 120;       // far past what the card holds every frame waits for memory to be moved: worse than loading again
     std::vector<int> order;
-    for (int i = 0; i < (int)models_.size(); i++) if (models_[i].state == WorldModel::Loaded && models_[i].LastNeed() + 120 < frame_) order.push_back(i);
+    for (int i = 0; i < (int)models_.size(); i++) if (models_[i].state == WorldModel::Loaded && models_[i].LastNeed() + rest < frame_) order.push_back(i);
     std::sort(order.begin(), order.end(), [&](int a, int b) { return models_[a].LastNeed() < models_[b].LastNeed(); });
     for (int i : order) {
         if (gpuBytes + rt::Bytes() <= goal) break;
@@ -2515,7 +2516,7 @@ void WorldView::Draw(float w, float h) {
     want_.clear();
     wantPrio_.clear();
     for (auto& [d, m] : want) if (std::find(want_.begin(), want_.end(), m) == want_.end()) { want_.push_back(m); wantPrio_.push_back(d); if (want_.size() >= 64) break; }
-    if (evictDue_ && (gpuBytes + rt::Bytes() > kModelBudget || (frame_ & 31) == 0) || (frame_ % 32 == 0 && atlas::Short())) { Evict(); evictDue_ = false; }      // (looks through every model)
+    if (evictDue_ && ((frame_ & 7) == 0 && gpuBytes + rt::Bytes() > kModelBudget || (frame_ & 31) == 0) || (frame_ % 32 == 0 && atlas::Short())) { Evict(); evictDue_ = false; }      // (looks through every model)
     for (int i : casters) models_[ents_[i].model].castUse = frame_;
     if (frame_ % 16 == 0) loaded = failed = 0;
     if (frame_ % 16 == 0) for (auto& m : models_) { loaded += m.state == WorldModel::Loaded; failed += m.state == WorldModel::Failed && !m.empty; }
