@@ -105,6 +105,7 @@ void Give(const Piece& p) {                    // back into its block, joined wi
 }
 void Drop(ID3D12Resource*& r) { if (r) { garbage.push_back({fenceValue, r}); r = nullptr; } }   // after the last submitted work
 void Collect() {
+    if (!fence) return;
     uint64_t done = fence->GetCompletedValue();
     size_t k = 0;
     for (auto& g : garbage) { if (g.after <= done) g.r->Release(); else garbage[k++] = g; }
@@ -120,7 +121,7 @@ void WaitFor(uint64_t v) {
     WaitForSingleObject(fenceEvent, INFINITE);
 }
 void WaitIdle() {
-    if (!queue) return;
+    if (!queue || !fence || !fenceEvent) return;         // Init gave up before anything was sent
     queue->Signal(fence, ++fenceValue);
     WaitFor(fenceValue);
 }
@@ -136,7 +137,7 @@ bool Init(ID3D11Device* d11, ID3D11DeviceContext* c11, void* adapter, const wcha
     D3D12_COMMAND_QUEUE_DESC qd0 = {}; qd0.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
     if (FAILED(dev->CreateCommandQueue(&qd0, IID_PPV_ARGS(&queue)))) { status = "command queue failed"; return false; }
     D3D12_FEATURE_DATA_D3D12_OPTIONS5 o5 = {};
-    if (FAILED(dev->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS5, &o5, sizeof o5)) || o5.RaytracingTier < D3D12_RAYTRACING_TIER_1_1) {
+    if (FAILED(dev->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS5, &o5, sizeof o5)) || o5.RaytracingTier < D3D12_RAYTRACING_TIER_1_1 || getenv("TTPF_NO_DXR")) {      // (testing aid)
         status = std::string("no DXR 1.1 on ") + name; return false;
     }
     D3D12_FEATURE_DATA_FORMAT_SUPPORT fs = {DXGI_FORMAT_R8G8B8A8_UNORM};
