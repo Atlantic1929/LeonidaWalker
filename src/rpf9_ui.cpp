@@ -1,5 +1,6 @@
 // The game's archives: tree, previews, textures and models; the world and the model viewer. The files are read by service.h and native_mesh.h.
 #include "app_common.h"
+#include <shellapi.h>
 #include "rt_shadow.h"
 extern std::string g_gpuName, g_apiName;
 #include <commdlg.h>
@@ -232,18 +233,41 @@ int AddNode(const json::Value& r, int parent) {
     S.nodes.push_back(std::move(n));
     return (int)S.nodes.size() - 1;
 }
+// A folder close to the one that was meant: the one with the file in it, or itself
+std::wstring Nearby(const std::wstring& chosen, const wchar_t* file, std::initializer_list<const wchar_t*> inside) {
+    std::error_code ec; const fs::path p = chosen; if (fs::exists(p / file, ec)) return chosen;
+    for (auto* i : inside) if (fs::exists(p / i / file, ec)) return (p / i).wstring();
+    if (fs::exists(p.parent_path() / file, ec)) return p.parent_path().wstring();
+    for (auto* i : inside) if (fs::exists(p.parent_path() / i / file, ec)) return (p.parent_path() / i).wstring();
+    int n = 0; for (auto& d : fs::directory_iterator(p, fs::directory_options::skip_permission_denied, ec)) { std::error_code e2; if (++n > 200) break; if (!d.is_directory(e2)) continue; for (auto* i : inside) if (fs::exists(d.path() / i / file, e2)) return (d.path() / i).wstring(); if (fs::exists(d.path() / file, e2)) return d.path().wstring(); }
+    return chosen;
+}
+// The game's archives by name, as rpf9::Archives finds them; whether one's table of contents is there (it starts with the archive's first 64 bytes)
+std::map<std::string, std::wstring> ArchivesIn(const std::wstring& game) {
+    std::map<std::string, std::wstring> o; std::error_code ec;
+    for (fs::recursive_directory_iterator it(game, fs::directory_options::skip_permission_denied, ec), end; !ec && it != end; it.increment(ec)) if (it->path().extension() == L".rpf") o.try_emplace(Utf8(it->path().stem().wstring()), it->path().wstring());
+    return o;
+}
+bool TableThere(const std::string& name, const std::wstring& archive) {
+    char a[64] = {}, b[64] = {}; std::ifstream t(fs::path(NativeMeshes::TocDir()) / Wide(name) / L"000000000000.toc.bin", std::ios::binary), f(fs::path(archive), std::ios::binary);
+    return t.read(a, 64) && f.read(b, 64) && !memcmp(a, b, 64);
+}
 void StartFiles() {
     ResetTree(); S.started = true; S.native.reset(); S.files.reset(); S.meshes.reset(); S.filesError.clear();
-    crypt::Settings(S.cfg.b.exe, S.cfg.b.cryptCfg, S.cfg.b.keybank); atlas::Start(S.cfg.b.game);
-    std::error_code ec; const world_index::Paths paths = IndexPaths();
-    if (S.cfg.b.game.empty() || !fs::is_directory(S.cfg.b.game, ec)) { S.filesError = "The game folder is not set or not there. Choose it in the settings."; S.cmdOpen.clear(); return; }
+    std::error_code ec; auto& game = S.cfg.b.game;
+    if (!game.empty()) game = Nearby(game, L"common.rpf", {L"game", L"Content"});      // the textures are looked for right in it
+    if (!game.empty() && !fs::exists(S.cfg.b.exe, ec)) S.cfg.b.exe = (fs::path(game) / L"game_scarlett_master.exe").wstring();
+    crypt::Settings(S.cfg.b.exe, S.cfg.b.cryptCfg, S.cfg.b.keybank); atlas::Start(game);
+    const world_index::Paths paths = IndexPaths();
+    if (game.empty() || !fs::is_regular_file(fs::path(game) / L"common.rpf", ec)) { S.filesError = "The game folder is not set or not there. Choose it in the settings."; S.cmdOpen.clear(); return; }
     try { S.meshes = std::make_shared<NativeMeshes>(paths); } catch (std::exception& e) { S.filesError = e.what(); return; }
     if (S.meshes->files().List().empty()) { S.filesError = "No .rpf archives in " + Utf8(S.cfg.b.game); S.cmdOpen.clear(); S.meshes.reset(); return; }
     if (!crypt::Ready()) {        // tables of contents have to be there already
-        if (!fs::is_directory(NativeMeshes::TocDir(), ec) || fs::is_empty(NativeMeshes::TocDir(), ec)) { S.filesError = "The archives' tables of contents are not there yet. Make them with OpenVI's rpf9_nested.py (see the README); they belong in " + Utf8(NativeMeshes::TocDir()); S.cmdOpen.clear(); S.meshes.reset(); S.native.reset(); return; }
+        std::string none; for (auto& [name, path] : ArchivesIn(S.cfg.b.game)) if ((name == "common" || name == "levels") && !TableThere(name, path)) none = name;
+        if (!none.empty()) { S.filesError = "The archives' tables of contents are not there yet (" + none + "). RPF9 > Settings says how to make them."; S.cmdOpen.clear(); S.meshes.reset(); S.native.reset(); return; }
         S.status = "Encrypted files stay closed in this build";
     }
-    else if (!fs::exists(paths.names, ec)) S.status = "The list of names is missing (rpf9_names.tsv): files are shown by their numbers. Set its folder in the settings.";
+    if (!fs::exists(paths.names, ec)) S.status = "The list of names is missing (rpf9_names.tsv): files are shown by their numbers. Set its folder in the settings.";
     S.native = std::make_unique<NativePool>(S.meshes); S.files = std::make_unique<Service>(S.meshes, paths);
     Ask("shared", "", [](Reply& r) {      // same textures under other names, noise images
         if (!r.ok) { S.status = "Could not read the shared textures: " + r.error; return; }
@@ -1960,39 +1984,78 @@ void DrawRight() {
     for (int i = 0; i < 6; i++) { ImGui::ColorButton(legend[i], ImGui::ColorConvertU32ToFloat4(cols[i]), ImGuiColorEditFlags_NoTooltip, ImVec2(10, 10)); ImGui::SameLine(); ImGui::TextColored(C_DIM, "%s", legend[i]); }
 }
 
+// What a first start needs, and which of it is there
+struct SetupState { std::string key; double when = -1; bool game = false, names = false; int archives = 0; std::vector<std::string> missing; } g_setup;
+void LookAtSetup() {
+    const std::string key = std::string(S.sGame) + "|" + S.sLists; SetupState& s = g_setup;
+    if (s.key == key && s.when >= 0 && ImGui::GetTime() - s.when < 2) return;
+    s = SetupState(); s.key = key; s.when = ImGui::GetTime(); std::error_code ec;
+    s.names = S.sLists[0] && fs::is_regular_file(fs::path(Wide(S.sLists)) / L"rpf9_names.tsv", ec);
+    s.game = S.sGame[0] && fs::is_regular_file(fs::path(Wide(S.sGame)) / L"common.rpf", ec); if (!s.game) return;
+    for (auto& [name, path] : ArchivesIn(Wide(S.sGame))) { s.archives++; if (!TableThere(name, path)) s.missing.push_back(name); }
+}
 void DrawSettings() {
     if (S.settingsOpen) {
         auto& b = S.cfg.b;
-        CopyField(S.sLists, b.lists); CopyField(S.sGame, b.game);
+        CopyField(S.sLists, b.lists); CopyField(S.sGame, b.game.empty() ? b.game : Nearby(b.game, L"common.rpf", {L"game", L"Content"}));
         CopyField(S.sExe, b.exe); CopyField(S.sKeybank, b.keybank); CopyField(S.sCrypt, b.cryptCfg);
-        ImGui::OpenPopup("RPF9 settings"); S.settingsOpen = false;
+        g_setup.when = -1; ImGui::OpenPopup("Set up"); S.settingsOpen = false;
     }
-    ImGui::SetNextWindowSize(ImVec2(760, 0), ImGuiCond_Appearing);
-    if (ImGui::BeginPopupModal("RPF9 settings", nullptr)) {
-        ImGui::PushTextWrapPos(0);
-        const bool crypt = crypt::Ready();
-        if (!crypt) ImGui::TextColored(C_DIM, "Two things come from OpenVI (github.com/PhialsBasement/OpenVI): its data folder with the lists of names, and the archives' tables of contents, which its rpf9_nested.py puts into %s.", Utf8(NativeMeshes::TocDir()).c_str());
-        else ImGui::TextColored(C_DIM, "Encrypted files are opened with the game's own program file and your key files. OpenVI's README says how those are recovered (find_keybank, cryptfind, rpf9_roles).");
-        ImGui::PopTextWrapPos();
-        auto field = [](const char* label, char* buf) { ImGui::TextColored(C_DIM, "%s", label); ImGui::SetNextItemWidth(-1); ImGui::PushID(label); ImGui::InputText("##", buf, 512); ImGui::PopID(); };
-        field("Lists of names (OpenVI's data folder, holds rpf9_names.tsv)", S.sLists);
-        field("Game folder (RPF9_GAME, holds the .rpf files)", S.sGame);
-        if (crypt) {
-        field("Game executable (RPF9_EXE)", S.sExe);
-        field("Key packages (RPF9_KEYBANK)", S.sKeybank);
-        field("Crypt config (RPF9_CRYPT_CFG)", S.sCrypt);
-        }
-        ImGui::Spacing();
-        if (ImGui::Button("Save and restart")) {
-            auto& b = S.cfg.b;
-            b.lists = Wide(S.sLists); b.game = Wide(S.sGame);
-            b.exe = Wide(S.sExe); b.keybank = Wide(S.sKeybank); b.cryptCfg = Wide(S.sCrypt);
-            SaveSettings(); StartFiles(); ImGui::CloseCurrentPopup();
-        }
-        ImGui::SameLine(); if (ImGui::Button("Cancel")) ImGui::CloseCurrentPopup();
-        ImGui::SameLine(); ImGui::TextColored(C_DIM, "%s", Utf8(S.cfg.file).c_str());
-        ImGui::EndPopup();
+    ImGui::SetNextWindowSize(ImVec2(860, 0), ImGuiCond_Appearing);
+    ImGui::SetNextWindowPos(ImGui::GetMainViewport()->GetCenter(), ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
+    if (!ImGui::BeginPopupModal("Set up", nullptr)) return;
+    LookAtSetup(); const SetupState& s = g_setup; const bool crypt = crypt::Ready(), tables = s.game && (crypt || s.missing.empty()); std::wstring pick;
+    auto text = [](const ImVec4& c, const std::string& t) { ImGui::PushTextWrapPos(0); ImGui::TextColored(c, "%s", t.c_str()); ImGui::PopTextWrapPos(); };
+    auto field = [&](const char* label, char* buf, const wchar_t* title) {
+        ImGui::PushID(label); const float w = ImGui::CalcTextSize("Browse...").x + ImGui::GetStyle().FramePadding.x * 2 + ImGui::GetStyle().ItemSpacing.x; bool chosen = false;
+        ImGui::SetNextItemWidth(title ? -w : -1); ImGui::InputText("##", buf, 512);
+        if (title) { ImGui::SameLine(); if (ImGui::Button("Browse...")) { pick = PickFolderDialog(title); chosen = !pick.empty(); } }
+        ImGui::PopID(); return chosen;
+    };
+    text(C_DIM, "The map, the models and the archives need the three things below. Texture packs (.ttpf) open without them: \"TTPF textures\", top right.");
+
+    ImGui::Spacing(); ImGui::SeparatorText("1  The game's folder");
+    if (field("game", S.sGame, L"Choose the game's folder")) CopyField(S.sGame, Nearby(pick, L"common.rpf", {L"game", L"Content"}));
+    text(s.game ? C_OK : C_BAD, s.game ? "OK: " + std::to_string(s.archives) + " archives" : S.sGame[0] ? "common.rpf is not in this folder." : "Choose the folder that holds common.rpf and the other .rpf archives of your own copy of the game.");
+
+    ImGui::Spacing(); ImGui::SeparatorText("2  The lists of names, from OpenVI");
+    if (field("names", S.sLists, L"Choose OpenVI's folder")) CopyField(S.sLists, Nearby(pick, L"rpf9_names.tsv", {L"data", L"OpenVI\\data"}));
+    text(s.names ? C_OK : C_BAD, s.names ? "OK" : "rpf9_names.tsv is not here. Download OpenVI (Code > Download ZIP), unpack it and choose its folder.");
+    if (!s.names && ImGui::Button("Open OpenVI's page")) ShellExecuteW(g_hwnd, L"open", L"https://github.com/PhialsBasement/OpenVI", nullptr, nullptr, SW_SHOWNORMAL);
+
+    ImGui::Spacing(); ImGui::SeparatorText("3  The archives' tables of contents");
+    if (!s.game) text(C_DIM, "Looked at once the game's folder is right.");
+    else if (crypt) text(s.missing.empty() ? C_OK : C_DIM, s.missing.empty() ? "OK" : "Made by the program when it starts, with the files below.");
+    else if (s.missing.empty()) text(C_OK, "OK: all " + std::to_string(s.archives));
+    else {
+        text(C_BAD, std::to_string(s.missing.size()) + " of " + std::to_string(s.archives) + " are not there yet, or belong to another version of the game.");
+        text(C_DIM, "They are encrypted, and this program does not decrypt: OpenVI makes them, once. Set OpenVI up as its README says, then run this in PowerShell. This window sees by itself when they are there.");
+        static std::string cmd; const fs::path here = fs::path(S.exeDir), script = fs::exists(here / L"make_tables.py") ? here / L"make_tables.py" : here / L"tools" / L"make_tables.py";
+        cmd = "python \"" + Utf8(script.wstring()) + "\" \"" + (s.names ? Utf8(fs::path(Wide(S.sLists)).parent_path().wstring()) : "<OpenVI's folder>") + "\" \"" + S.sGame + "\"";
+        ImGui::PushID("cmd"); const float w = ImGui::CalcTextSize("Copy").x + ImGui::GetStyle().FramePadding.x * 2 + ImGui::GetStyle().ItemSpacing.x; ImGui::SetNextItemWidth(-w);
+        ImGui::InputText("##", cmd.data(), cmd.size() + 1, ImGuiInputTextFlags_ReadOnly); ImGui::SameLine(); if (ImGui::Button("Copy")) ImGui::SetClipboardText(cmd.c_str()); ImGui::PopID();
     }
+    if (crypt) {
+        ImGui::Spacing(); ImGui::SeparatorText("Encrypted files");
+        text(C_DIM, "Opened with the game's own program file and your key files. OpenVI's README says how those are recovered (find_keybank, cryptfind, rpf9_roles).");
+        ImGui::TextColored(C_DIM, "Game executable (RPF9_EXE)"); field("exe", S.sExe, nullptr);
+        ImGui::TextColored(C_DIM, "Key packages (RPF9_KEYBANK)"); field("keys", S.sKeybank, nullptr);
+        ImGui::TextColored(C_DIM, "Crypt config (RPF9_CRYPT_CFG)"); field("cfg", S.sCrypt, nullptr);
+    }
+    ImGui::Spacing(); ImGui::Separator(); ImGui::Spacing();
+    ImGui::BeginDisabled(!tables || !s.names);
+    if (ImGui::Button("Save and start")) {
+        auto& b = S.cfg.b;
+        if (b.game != Wide(S.sGame) && b.exe == Wide(S.sExe)) CopyField(S.sExe, (fs::path(Wide(S.sGame)) / L"game_scarlett_master.exe").wstring());
+        b.lists = Wide(S.sLists); b.game = Wide(S.sGame);
+        b.exe = Wide(S.sExe); b.keybank = Wide(S.sKeybank); b.cryptCfg = Wide(S.sCrypt);
+        SaveSettings(); StartFiles(); S.worldAuto = S.worldAuto || S.inWorld; ImGui::CloseCurrentPopup();
+    }
+    ImGui::EndDisabled();
+    ImGui::SameLine(); if (ImGui::Button("Save and close")) { S.cfg.b.lists = Wide(S.sLists); S.cfg.b.game = Wide(S.sGame); S.cfg.b.exe = Wide(S.sExe); S.cfg.b.keybank = Wide(S.sKeybank); S.cfg.b.cryptCfg = Wide(S.sCrypt); SaveSettings(); ImGui::CloseCurrentPopup(); }
+    ImGui::SameLine(); if (ImGui::Button("Cancel")) { if (!fs::exists(S.cfg.file)) SaveSettings(); ImGui::CloseCurrentPopup(); }      // (not asked again)
+    ImGui::SameLine(); ImGui::TextColored(C_DIM, "kept in rpf9_settings.ini beside the program");
+    ImGui::EndPopup();
 }
 } // namespace
 
@@ -2028,7 +2091,7 @@ void Rpf9WorldCommandLine(const std::wstring& tile, const std::wstring& cam) {
 }
 
 static void Rpf9Frame() {
-    if (!S.started) StartFiles();
+    if (!S.started) { StartFiles(); std::error_code ec; if (!S.files || !fs::exists(IndexPaths().names, ec) || getenv("TTPF_SETUP")) S.settingsOpen = true; }      // the first start: what is missing
     if (!S.meshInit) { S.mesh.Init(g_dev, g_ctx); S.meshInit = true; }
     if (!S.worldInit) { S.world.Init(g_dev, g_ctx); S.worldInit = true; if (const char* fl = getenv("TTPF_FINEST")) S.world.finestLevel = atoi(fl); }   // testing aid
     if (S.files) S.files->Poll();

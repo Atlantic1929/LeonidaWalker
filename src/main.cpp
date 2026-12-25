@@ -133,10 +133,10 @@ static std::vector<std::wstring> OpenFilesDialog() {
     while (*p) { out.push_back(dir + L"\\" + p); p += wcslen(p) + 1; }
     return out;
 }
-static std::wstring PickFolderDialog() {
+std::wstring PickFolderDialog(const wchar_t* title) {
     std::wstring res; IFileOpenDialog* d = nullptr;
     if (SUCCEEDED(CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_ALL, IID_PPV_ARGS(&d)))) {
-        DWORD fl; d->GetOptions(&fl); d->SetOptions(fl | FOS_PICKFOLDERS); d->SetTitle(L"Choose a folder containing .ttpf files");
+        DWORD fl; d->GetOptions(&fl); d->SetOptions(fl | FOS_PICKFOLDERS); d->SetTitle(title);
         if (SUCCEEDED(d->Show(g_hwnd))) { IShellItem* it; if (SUCCEEDED(d->GetResult(&it))) { PWSTR s; if (SUCCEEDED(it->GetDisplayName(SIGDN_FILESYSPATH, &s))) { res = s; CoTaskMemFree(s); } it->Release(); } }
         d->Release();
     }
@@ -1192,6 +1192,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
     A.patternsFile = (fs::path(exe).parent_path() / L"ttpf_patterns.txt").wstring();
     LearnLoad(A.patternsFile);
     Rpf9Init(fs::path(exe).parent_path().wstring());
+    if (argc == 1 && !std::filesystem::exists(std::filesystem::path(exe).parent_path() / L"rpf9_settings.ini")) g_rpf9 = g_world = true;      // the first start: into the map, whose window asks for the folders
     if (!rpf9Open.empty() || !rpf9Tab.empty()) Rpf9CommandLine(rpf9Open, rpf9Tab, rpf9Lod);
     if (world) { g_model = false; Rpf9WorldCommandLine(worldTile, worldCam); }
     if (g_model) Rpf9ModelCommandLine(modelName, modelLod, modelCam, modelSign, modelStandins);

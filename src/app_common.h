@@ -12,6 +12,7 @@
 extern ID3D11Device* g_dev;
 extern ID3D11DeviceContext* g_ctx;
 extern HWND g_hwnd;
+std::wstring PickFolderDialog(const wchar_t* title = L"Choose a folder containing .ttpf files");
 
 struct GpuTex {
     ID3D11ShaderResourceView* srv = nullptr; int w = 0, h = 0;

@@ -71,8 +71,9 @@ Ready-made for Windows on the [releases page](https://github.com/Atlantic1929/Le
   shadows need DXR 1.1 and can be switched off.
 - Your own copy of the game.
 - For everything but texture packs: a checkout of [OpenVI](https://github.com/PhialsBasement/OpenVI), set up as its README says. Two things come from it:
-  the lists of names (its `data` folder), and the archives' tables of contents, which are encrypted: run its `rpf9_nested.py ARCHIVE "$RPF9_TOC_DIR/<archive name>"`
-  once per archive (they go to `~/.cache/openvi/toc`). This repository has nothing that decrypts, and no keys. After that no Python runs any more.
+  the lists of names (its `data` folder), and the archives' tables of contents, which are encrypted: `python make_tables.py OPENVI_FOLDER GAME_FOLDER`
+  (beside the program, in the source under `tools`) has OpenVI make them once, into `~/.cache/openvi/toc`. This repository has nothing that decrypts, and no keys.
+  After that no Python runs any more. The program's **Set up** window shows what is still missing.
   Without OpenVI the **TTPF textures** mode still works.
 
 ## Build
@@ -88,7 +89,8 @@ This makes `LeonidaWalker.exe`, which needs no further DLLs. Without `cargo` it 
 ## Run
 
 - `LeonidaWalker.exe` opens texture packs: **Open file**, **Open folder**, or drop them on the window.
-- **RPF9 archives**, **World** and **Model** are in the top-right corner. Set the paths once in **RPF9 > Settings**.
+- **RPF9 archives**, **World** and **Model** are in the top-right corner. At the first start a window asks for the folders and
+  says what is missing; later it is under **RPF9 > Settings**.
 - `LeonidaWorld.cmd` opens the world directly.
 
 The first start of the whole map builds an index with its interiors and lamps (under a minute, some 6 GB on the disk). It is kept in

@@ -54,7 +54,7 @@ Paths are set in **RPF9 > Settings** and stored in `rpf9_settings.ini` next to t
 
 - **Tree:** every archive, folder and nested archive, loaded as rows are expanded (arrow keys work).
 - **Search:** searches the names of every cached table; the first search builds the index (~10-30 s). To cache all
-  nested tables, run OpenVI's `rpf9_nested.py` once per archive.
+  nested tables, run `tools/make_tables.py`.
 - **Tabs:** Info, Hex (first 256 KB), Decoded (PSO / parsed resources / resource readers as a tree), Textures
   (texture dictionaries, v5), 3D, Text.
 - **3D:** models (v2/v3/v4) per LOD with the fragment's collision, bounds (v6), navmeshes (v79), stream vertices
@@ -201,7 +201,7 @@ city centre by default: the four terrain tiles around (0, 0) plus every city dis
 - A table that is missing, or whose first 64 bytes are not the archive's any more, is made again before the index: all 4,373 in 25 s.
 - `src/timecycle_files.cpp` reads weathers and timecycle modifiers (XML, not encrypted), kept in `native_timecycle.json` / `native_modifiers.json`.
 - `unicorn.dll` lies beside the program and is loaded when first needed. Without it, or built without the folder, encrypted files stay closed and missing tables cannot be made.
-- Without it the tables come from OpenVI's `rpf9_nested.py`, and the world lacks one model, `ip_slod_imposter`. Tried with an empty cache and only the tables there: the map is up in 45 s, the picture is the same.
+- Without it the tables come from OpenVI, called by `tools/make_tables.py` (its `rpf9_nested.py` makes the nested ones, not the archive's own), and the world lacks one model, `ip_slod_imposter`. Tried with an empty cache and only the tables there: the map is up in 45 s, the picture is the same.
 - Checked: 4,373 tables, 1,395 files, 24 weathers and 1,322 modifiers the same as Python's. From an empty cache the whole map is ready in 51 s.
 - Check: `--native-files <game folder> <rpf9_names.tsv> <file>` lists every encrypted member with a checksum.
 
