@@ -2,6 +2,7 @@
 // The atmosphere is the game's own model ("sky_new_*", its shaders CS_Transmittance, CS_MultipleScattering, CS_SkyView of
 // sky_scattering): S. Hillaire, "A Scalable and Production Ready Sky and Atmosphere Rendering Technique", 2020.
 #pragma once
+#include <future>
 #include <map>
 #include <string>
 #include <vector>
@@ -21,6 +22,7 @@ public:
         float sunDisc[4], moonDisc[4];      // light of the discs; sunDisc.w: stars, moonDisc.w: unused
         float lampGrid[4];                  // Lamps::Bind; w 1: lamps on
         float more[4];                      // x: exposure now / the one in the sky picture; y: part of the sky's light that gets into rooms
+        float cloud[4];                     // z: how much of a cloud's shadow counts (0: no clouds), w: the share of the direct light in the haze
     };
     static const int kW = 256, kH = 108;    // the sky picture: azimuth x elevation (finer towards the horizon)
 
@@ -31,12 +33,17 @@ public:
     std::vector<Modifier> modifiers;
     // recomputes when the hour, the weather or the modifiers (indices, -1: none) changed; true if so (the picture has to go to
     // the GPU again)
-    bool Update(float hour, int weather, int mod0 = -1, int mod1 = -1);
+    // place: where the camera is. The game's modules change some settings with the hour, the weather's own numbers, the height and
+    // masks laid over the map (over a city the air is dirtier and the night brighter); those are followed on a thread
+    bool Update(float hour, int weather, int mod0 = -1, int mod1 = -1, const float* place = nullptr);
     float Setting(const char* field, float def) const;      // a setting only the modifiers in force have
+    float Get(const char* field, float def) const { auto it = now_.find(field); return it == now_.end() ? def : it->second; }
+    const float* highLight() const { return r_.high; }        // direct light among the clouds, exposed
+    const float* skyUp() const { return r_.up; }            // light of the sky on level ground, exposed
     static void Studio(Consts& c);
-    const Consts& consts() const { return c_; }
-    const std::vector<float>& picture() const { return pic_; }      // kW x kH RGBA, light as in Consts
-    const float* lightDir() const { return light_; }                 // towards the sun, at night the moon
+    const Consts& consts() const { return r_.c; }
+    const std::vector<float>& picture() const { return r_.pic; }      // kW x kH RGBA, light as in Consts
+    const float* lightDir() const { return r_.light; }                 // towards the sun, at night the moon
     float ms = 0;                           // time the last change took
     float exposure = 1;
 
@@ -48,7 +55,14 @@ private:
     float At(int weather, const char* field, float hour, float def) const;
     int mod_[2] = {-1, -1};
     float hour_ = -1; int weather_ = -1; size_t loaded_ = 0, used_ = 0;
-    Consts c_ = {};
-    std::vector<float> pic_;
-    float light_[3] = {0.45f, 0.3f, 0.84f};
+    using Values = std::map<std::string, float>;
+    struct Result { Consts c = {}; std::vector<float> pic; float light[3] = {0.45f, 0.3f, 0.84f}, high[3] = {}, up[3] = {}, exposure = 1, ms = 0; } r_;
+    static Result Make(const Values& v, float hour, int threads);
+    // a timecycle module: rows of values along its first axis; the other axes choose between the rows
+    struct Module { struct Axis { std::string by; float lo = 0, hi = 1; }; std::vector<Axis> axes; std::vector<float> t; std::vector<std::vector<float>> alpha; std::map<std::string, std::vector<std::vector<float>>> v; };
+    struct Mask { std::string name; int w = 0, h = 0; float low[4], high[4], box[4], outside[4]; std::vector<uint8_t> px; };      // box: from x, y, to x, y; the picture's top is north
+    std::vector<Module> modules_; std::vector<Mask> masks_; std::vector<Values> vars_;
+    float By(const std::string& what) const;                // a module's axis now: 0 to 1
+    Values Settle() const;                                   // every setting now
+    float place_[3] = {}; Values now_, made_; std::future<Result> job_;
 };

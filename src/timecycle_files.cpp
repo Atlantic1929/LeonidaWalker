@@ -1,7 +1,10 @@
 #include "timecycle_files.h"
+#include "texdict.h"
 
 #include <algorithm>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <unordered_map>
 
 namespace timecycle_files {
@@ -22,7 +25,9 @@ static const char* const kWanted =
     "sky_scattering_moon_col_r sky_scattering_moon_col_g sky_scattering_moon_col_b "
     "sky_air_glow_base_color_r sky_air_glow_base_color_g sky_air_glow_base_color_b sky_air_glow_base_intensity "
     "sky_sun_disc_size sky_moon_disc_size sky_moon_col_r sky_moon_col_g sky_moon_col_b "
-    "local_atmosphere_fog_density local_atmosphere_fog_height local_atmosphere_fog_falloff local_atmosphere_haze_phase_anisotropy";
+    "local_atmosphere_fog_density local_atmosphere_fog_height local_atmosphere_fog_falloff local_atmosphere_haze_phase_anisotropy "
+    "local_atmosphere_cloud_height local_atmosphere_cloud_height_top local_atmosphere_cloud_sphere_radius_scale local_atmosphere_cloud_shadow_alpha "
+    "local_atmosphere_cloud_multi_scatter_radiance_scale";
 
 static Value Num(double n) { Value v; v.type = Value::Number; v.n = n; return v; }
 static Value Str(std::string s) { Value v; v.type = Value::String; v.s = std::move(s); return v; }
@@ -45,7 +50,60 @@ template <class F> static void Elements(const std::string& t, F f) {
     }
 }
 
-Value Weathers(rpf9::Archives& files) {
+// The modules that hold everywhere and always (group "base" or "weather low", bit 8 of userFlags) and set something we read
+static Value Modules(rpf9::Archives& files, const std::vector<std::string>& wanted) {
+    const std::string t = Text(files, std::string(kFolder) + "tc_mods_weather_modules.xml"); struct Found { int group, index; Value v; }; std::vector<Found> found;
+    auto numbers = [](const std::string& s) { Value a = List(); const char* c = s.c_str(); for (char* e;; c = e) { const double x = strtod(c, &e); if (e == c) break; a.arr.push_back(Num(x)); } return a; };
+    for (size_t p = 0; (p = t.find("<modifier", p)) != std::string::npos;) {
+        if (p + 9 >= t.size() || !isspace((unsigned char)t[p + 9])) { p++; continue; }
+        const size_t e = t.find('>', p), end = t.find("</modifier>", p); if (e != std::string::npos && t[e - 1] == '/') { p = e; continue; }
+        if (e == std::string::npos || end == std::string::npos) break; const std::string tag = t.substr(p, e - p), body = t.substr(e + 1, end - e - 1), group = Lower(Attribute(tag, "groupApplyTag")); p = end;
+        if (!(atoi(Attribute(tag, "userFlags").c_str()) & 8) || (group != "base" && group != "weather low")) continue;
+        Value m = Obj(), axes = List(), at = List(), alpha = List(), v = Obj(); auto take = [&](const std::string& part, bool plain) {
+            Elements(part, [&](const std::string& k, const std::string& text) {
+                Value n = numbers(text); if (n.arr.empty()) return; if (plain) n.arr.resize(1);       // (value, a second number)
+                if (k == "keyframe_t_value") at = n; else if (k == "keyframe_alpha_value") alpha.arr.push_back(n);
+                else if (std::find(wanted.begin(), wanted.end(), k) != wanted.end()) { Value* row = nullptr; for (auto& [name, x] : v.obj) if (name == k) row = &x; if (!row) { v.obj.push_back({k, List()}); row = &v.obj.back().second; } row->arr.push_back(n); }
+            });
+        };
+        size_t a = 0; bool any = false; while ((a = body.find("<axis", a)) != std::string::npos) {
+            const size_t q = body.find('>', a), z = body.find("</axis>", a); if (q == std::string::npos || z == std::string::npos) break; const std::string x = body.substr(a, q - a), lo = Attribute(x, "input_min"), hi = Attribute(x, "input_max"); any = true;
+            Value o = Obj(); o.obj = {{"by", Str(Lower(Attribute(x, "controlValue")))}, {"lo", Num(lo.empty() ? 0 : atof(lo.c_str()))}, {"hi", Num(hi.empty() ? 1 : atof(hi.c_str()))}}; axes.arr.push_back(o); take(body.substr(q + 1, z - q - 1), false); a = z;
+        }
+        if (!any) take(body, true); if (v.obj.empty()) continue;
+        m.obj = {{"name", Str(Attribute(tag, "name"))}, {"axes", axes}, {"t", at}, {"alpha", alpha}, {"v", v}}; found.push_back({group == "base" ? 0 : 1, atoi(Attribute(tag, "localApplyIndex").c_str()), m});
+    }
+    std::stable_sort(found.begin(), found.end(), [](auto& a, auto& b) { return a.group != b.group ? a.group < b.group : a.index < b.index; }); Value out = List(); for (auto& f : found) out.arr.push_back(std::move(f.v)); return out;
+}
+
+// The masks the modules ask for. Where each lies is said by a table that is encrypted: data/weathermaps.bin (tools/make_weathermaps.py)
+// has its numbers for those who cannot read it. The pictures are the game's
+static Value Masks(rpf9::Archives& files, const std::wstring& names, const Value& modules) {
+    struct Row { uint32_t name, tex, ch[4]; float low[4], high[4], box[4], outside[4]; }; static_assert(sizeof(Row) == 88); std::vector<Row> rows;
+    try {
+        const auto d = files.Read("data/data/weathermaps");
+        for (size_t at = 0x50; at + 0xA0 <= d.size(); at += 0xA0) { Row r; float f[34]; memcpy(&r, &d[at], 24); memcpy(f, &d[at + 24], sizeof f); if (!r.name || f[6] != 1 || !(f[22] > f[18])) break; memcpy(r.low, f + 10, 32); r.box[0] = f[18]; r.box[1] = f[19]; r.box[2] = f[22]; r.box[3] = f[23]; memcpy(r.outside, f + 26, 16); rows.push_back(r); }
+        if (rows.empty()) throw std::runtime_error("table of weather maps");
+    } catch (std::exception&) {
+        std::ifstream f(std::filesystem::path(names).parent_path() / L"weathermaps.bin", std::ios::binary); char mark[4]; uint32_t n = 0; Row r;
+        if (f.read(mark, 4) && !memcmp(mark, "LWW1", 4) && f.read((char*)&n, 4)) while (n-- && f.read((char*)&r, sizeof r)) rows.push_back(r);
+    }
+    Value out = List(); if (rows.empty()) return out; rpf9::Entry e; const auto d = files.Read("textures/textures/weathermaps/weathermaps", &e); const auto list = texdict::List(d, e.system);
+    std::vector<std::string> asked; for (auto& m : modules.arr) for (auto& a : m["axes"].arr) { const std::string by = a["by"].str(); if (by.find('.') != std::string::npos && std::find(asked.begin(), asked.end(), by) == asked.end()) asked.push_back(by); }
+    for (auto& by : asked) for (auto& r : rows) {
+        int c = -1; for (int k = 0; k < 4; k++) if (r.ch[k] == rpf9::Joaat(by)) c = k; if (c < 0) continue; const int as = std::string("rgba").find(by.back()) == std::string::npos ? 0 : (int)std::string("rgba").find(by.back());
+        for (auto& t : list) if (t.hash == r.tex) {
+            const auto p = texdict::Show(d, t); const int s = std::max(1, std::max(p.width, p.height) / 128), w = p.width / s, h = p.height / s; std::string px;
+            for (int y = 0; y < h; y++) for (int x = 0; x < w; x++) { int sum = 0; for (int j = 0; j < s; j++) for (int i = 0; i < s; i++) sum += p.rgba[((size_t)(y * s + j) * p.width + x * s + i) * 4 + c]; char b[9]; snprintf(b, sizeof b, "%02x", sum / (s * s)); for (int k = 0; k < 4; k++) px += k == as ? b : "00"; }
+            auto four = [](const float* f) { Value a = List(); for (int k = 0; k < 4; k++) a.arr.push_back(Num(f[k])); return a; }; auto moved = [&](const float* f) { float o[4] = {}; o[as] = f[c]; return four(o); };
+            Value m = Obj(); m.obj = {{"name", Str(by)}, {"w", Num(w)}, {"h", Num(h)}, {"low", moved(r.low)}, {"high", moved(r.high)}, {"box", four(r.box)}, {"outside", moved(r.outside)}, {"px", Str(px)}}; out.arr.push_back(std::move(m)); break;
+        }
+        break;
+    }
+    return out;
+}
+
+Value Weathers(rpf9::Archives& files, const std::wstring& namesFile) {
     std::vector<std::string> wanted; for (std::string w = kWanted; !w.empty();) { const size_t s = w.find(' '); wanted.push_back(w.substr(0, s)); w = s == std::string::npos ? "" : w.substr(s + 1); }
     Value out = Obj(), hours = List(), ease = List(), fields = List(), weathers = List();
     const std::string time = Text(files, "common/data/levels/americas/time.xml");
@@ -70,10 +128,12 @@ Value Weathers(rpf9::Archives& files) {
         Value v = List(); for (auto& w : wanted) { Value row = List(); for (double x : got[w]) row.arr.push_back(Num(x)); if (row.arr.size() == hours.arr.size()) v.arr.push_back(std::move(row)); }
         if (v.arr.size() != wanted.size()) continue;
         std::string title = n.substr(2); std::replace(title.begin(), title.end(), '_', ' '); if (!title.empty()) title[0] = (char)toupper((unsigned char)title[0]);
-        Value w = Obj(); w.obj = {{"name", Str(title)}, {"v", std::move(v)}}; weathers.arr.push_back(std::move(w));
+        Value vars = Obj(); if (const size_t q = body.find("<High_Level_Vars>"), z = body.find("</High_Level_Vars>"); q != std::string::npos && z != std::string::npos && z > q)
+            Elements(body.substr(q, z - q), [&](const std::string& k, const std::string& x) { vars.obj.push_back({Lower(k), Num(atof(x.c_str()))}); });
+        Value w = Obj(); w.obj = {{"name", Str(title)}, {"vars", std::move(vars)}, {"v", std::move(v)}}; weathers.arr.push_back(std::move(w));
     }
     if (weathers.arr.empty()) throw std::runtime_error("no weathers");
-    out.obj = {{"hours", hours}, {"ease", ease}, {"fields", fields}, {"weathers", weathers}}; return out;
+    out.obj = {{"hours", hours}, {"ease", ease}, {"fields", fields}, {"weathers", weathers}}; Value mods = Modules(files, wanted), masks = Masks(files, namesFile, mods); out.obj.push_back({"modules", std::move(mods)}); out.obj.push_back({"masks", std::move(masks)}); return out;
 }
 
 using Settings = std::vector<std::pair<std::string, double>>;

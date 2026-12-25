@@ -292,9 +292,30 @@ texture t28). The toolbar has a time slider and the weathers.
   sun, haze and water settings are used. Rooms' `light_interior_tint_*`, `light_intensity_mult` and `postfx_exposure_min` are used (see Lamps).
 - **Stand-ins:** the date (21 June) and the full moon opposite the sun; the overall brightness (the game's curve gives the change between day and night, the
   unit of its luminance is unknown); how `multiscattering_angle_offset` is applied; how the haze thins with height; stars (the game has textures); leaves lit from behind.
-- **Not done:** clouds (ray marched, `CS_Gather`), rain, the weathers' colour gradient (`postfx_grad_*`), modifiers of map areas. Missions' and cutscenes' are left out on purpose.
+- **Places:** the modules of `tc_mods_weather_modules.xml` that always hold (group `base` or `weather low`, bit 8 of `userFlags`) are laid over the weather in that order
+  (`Sky::Settle`). A module has a row of keys along its first axis and one or two more axes that choose between its 2 or 4 rows; the game mixes them linearly, and all
+  settings used here simply go over into the module's by its alpha (checked in the game's program). Axes: the hour (`season_adjusted_time`: sunrise at 0.25, sunset at 0.75), the
+  weather's own numbers (`High_Level_Vars`), the camera's height / 5000 m, and masks over the map (`skyPollution.g`: the city's air, `nightLighting.g`: its lamps).
+  Where a mask lies is said by `data/data/weathermaps`, which is encrypted: `data/weathermaps.bin` (`tools/make_weathermaps.py`) has its numbers. While the camera moves
+  the sky is computed again on two threads whenever a setting changed by 2 %.
+- **Not done:** rain, the weathers' colour gradient and colour temperature (`postfx_*`), box modifiers of map areas, the weathers' second region (URBAN: where the game uses it is
+  not known). Missions' and cutscenes' are left out on purpose.
 - The Model tab keeps the plain studio light (rooms too while their lamps are not loaded or switched off). Testing: `TTPF_HOUR`, `TTPF_WEATHER`; `--shots` takes hour and weather number as 10th and 11th value;
   `tools/shots/shots.sh` renders the eight test cameras.
+
+### Clouds
+`src/clouds.cpp`, after the game's compute shaders `CS_CloudDensityField`, `CS_CloudMultiScatteringCache`, `CS_DensityShadowMap` and `CS_Gather`; numbers from its
+`sts_config.xml` (`common/#62dea639e835bf6a`), textures from `textures/textures/graphics/graphics`. None of it is encrypted.
+
+- **Shape:** each weather names two 256 x 256 maps (`weather.xml`, `CloudMapA/B`) that say over 32 km, repeated, how much nimbus, cumulus, stratus and alto there is. A profile
+  texture turns amount and height into a density (3D, 256 x 256 x 64); noise of 4000, 1000 and 200 m eats into it, by each kind's own weights.
+- **Light:** a march of 4 to 8 steps towards the sun, the phase function of 5 micrometre droplets (Jendersie and d'Eon 2023), and light scattered often from a 3D cache filled in
+  8 directions, a few slices a frame. The sky's light on the ground, reflections and exposure follow the clouds (a small panorama, read back).
+- **Shadow:** 1024 x 1024 over the same 32 km; strength `local_atmosphere_cloud_shadow_alpha`. Thin clouds shade little: that is the game's `LightingDensityScale`.
+- **Picture:** half resolution, joined with the frames before. About 4 ms on an RTX 4070 Laptop at 2560 x 1440. Drift by the weather's wind, stopped with `TTPF_TIME`; `TTPF_CLOUDS=0` leaves them out.
+- **Films:** `TTPF_FILM=12` with `--shots` takes each camera of the list as the next picture of a film of 12 a second, without text; time stands still while something loads.
+- **Stand-ins:** the size of the cache (128 x 128 x 32), step lengths, the wind's speed (the middle of the weather's range) and that the planet curves away under the camera.
+- **Not done:** cirrus, rain shafts, the city's light on the clouds at night, the change from one weather to another.
 
 ### Lamps
 `tools/python_reference/openvi_lights.py` finds every lamp once (about 6 minutes, 10 to 12 processes; kept in `~/.cache/openvi/world/lights.npz`): 363,981 lights, 101,526

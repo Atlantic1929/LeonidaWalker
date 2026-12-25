@@ -11,7 +11,9 @@
 
 [What it does](#what-it-does) · [Requirements](#requirements) · [Build](#build) · [Run](#run) · [Technical notes](docs/TECHNICAL.md)
 
-<img src="docs/img/harbour.jpg" alt="The harbour in the morning, seen from the air, with a cruise ship and the city behind it" width="100%">
+<img src="docs/film/day.gif" alt="A whole day over downtown in eight seconds: dawn, moving light and shadows, sunset, street lamps at night" width="100%">
+
+<sub>A day downtown in eight seconds</sub>
 
 </div>
 
@@ -29,6 +31,19 @@ it is not connected to CodeWalker and uses none of its code.
 
 <table>
 <tr>
+<td width="50%"><img src="docs/film/city.gif" alt="Camera circling round the towers on the bay under big clouds"><br><sub>Round the towers on the bay</sub></td>
+<td width="50%"><img src="docs/film/sky.gif" alt="Above a sea of clouds, the city in a gap between them"><br><sub>Above the game's volumetric clouds</sub></td>
+</tr>
+<tr>
+<td><img src="docs/film/beach.gif" alt="Along the beach, seen from the sea, with hotels and clouds behind it"><br><sub>Along the beach</sub></td>
+<td><img src="docs/film/sunset.gif" alt="The sun going down behind clouds over winding rivers"><br><sub>Sunset over the wetlands</sub></td>
+</tr>
+</table>
+
+<img src="docs/img/harbour.jpg" alt="The harbour in the morning, seen from the air, with a cruise ship and the city behind it" width="100%">
+
+<table>
+<tr>
 <td width="50%"><img src="docs/img/sunset.jpg" alt="City streets at sunset with long shadows"><br><sub>Sunset downtown, ray traced shadows</sub></td>
 <td width="50%"><img src="docs/img/night.jpg" alt="The same streets at night under orange and white street lamps"><br><sub>The same place at night, lit by the map's own lamps</sub></td>
 </tr>
@@ -42,13 +57,13 @@ it is not connected to CodeWalker and uses none of its code.
 </tr>
 </table>
 
-<sub>Pictures of LeonidaWalker itself, not of the game. What they show is the property of its owners.</sub>
+<sub>Films and pictures of LeonidaWalker itself, not of the game. What they show is the property of its owners.</sub>
 
 ## What it does
 
 - **World:** the whole map (about 2.5 million objects and 25 million instances), loaded nearest first, with levels of detail that fade into each other,
   grass, far-away plant pictures, water, power lines, sign texts and building interiors.
-- **Light:** time of day, weather, haze and exposure from the game's own data, street and room lamps, ray traced sun shadows (DXR 1.1).
+- **Light:** time of day, weather, volumetric clouds with their shadows, haze and exposure from the game's own data, street and room lamps, ray traced sun shadows (DXR 1.1).
 - **Materials:** drawn by the rules of the game's materials: terrain and road blends, layered paint, decals, metal and gloss, vehicle paint and wear, foliage.
 - **Model:** one model on its own, by name or by right-clicking it in the world. OBJ export.
 - **Archives:** a tree of the game's archives with search, hex and decoded views, textures and 3D.
@@ -56,7 +71,7 @@ it is not connected to CodeWalker and uses none of its code.
 
 <img src="docs/img/window.jpg" alt="The program's window: toolbar, world view and information panel" width="100%">
 
-It is a viewer. It cannot edit or write game files. It shows the map, without traffic or people. Clouds are not drawn yet, and some effects are stand-ins; the
+It is a viewer. It cannot edit or write game files. It shows the map, without traffic or people. Rain is not drawn yet, and some effects are stand-ins; the
 [technical notes](docs/TECHNICAL.md) say which.
 
 ## Download
@@ -71,9 +86,9 @@ Ready-made for Windows on the [releases page](https://github.com/Atlantic1929/Le
   shadows need DXR 1.1 and can be switched off.
 - Your own copy of the game (build 1.0.2.1). The program asks once for its folder; nothing else has to be set up. Texture packs open without it.
 
-What comes along in `data`: lists of names from [OpenVI](https://github.com/PhialsBasement/OpenVI), `plants.bin`, which says which pictures plants far away show, and `places.bin`, which says where in the archives each
+What comes along in `data`: lists of names from [OpenVI](https://github.com/PhialsBasement/OpenVI), `plants.bin`, which says which pictures plants far away show, `weathermaps.bin`, which says where over the map the air is dirty or lit at night, and `places.bin`, which says where in the archives each
 file lies (a hash of its name, place, size and type). The archives' own tables of contents are encrypted; this repository has nothing that decrypts, no keys
-and no game files. After an update of the game `places.bin` and `plants.bin` have to be made again: look for a newer release, or have OpenVI, set up as its README says, make the
+and no game files. After an update of the game the three `.bin` files have to be made again: look for a newer release, or have OpenVI, set up as its README says, make the
 tables with `python make_tables.py OPENVI_FOLDER GAME_FOLDER` (`tools`); the **Set up** window tells when that is needed. The few files that are encrypted themselves stay closed.
 
 ## Build

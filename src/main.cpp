@@ -950,7 +950,7 @@ static void DrawFrame() {
             ImGui::EndMenu();
         }
         if (ImGui::BeginMenu("Help")) {
-            ImGui::TextColored(C_ACC, "LeonidaWalker 0.1.1");
+            ImGui::TextColored(C_ACC, "LeonidaWalker 0.1.2");
             ImGui::TextColored(C_DIM, "Map, model and texture explorer. Unofficial: not connected to Rockstar Games or Take-Two.");
             ImGui::TextColored(C_DIM, "Contains no game files; needs your own copy of the game.");
             ImGui::Separator();
@@ -1081,7 +1081,7 @@ static LRESULT WINAPI WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
 static LONG WINAPI Crashed(EXCEPTION_POINTERS* e) {
     wchar_t path[MAX_PATH]; GetModuleFileNameW(nullptr, path, MAX_PATH); if (wchar_t* s = wcsrchr(path, L'\\')) s[1] = 0; wcscat_s(path, L"LeonidaWalker_crash.txt");
     FILE* f = nullptr; if (_wfopen_s(&f, path, L"w")) return EXCEPTION_CONTINUE_SEARCH;
-    fprintf(f, "LeonidaWalker 0.1.1, %s\ncode %08lx", g_gpuName.c_str(), e->ExceptionRecord->ExceptionCode);
+    fprintf(f, "LeonidaWalker 0.1.2, %s\ncode %08lx", g_gpuName.c_str(), e->ExceptionRecord->ExceptionCode);
     if (e->ExceptionRecord->ExceptionCode == EXCEPTION_ACCESS_VIOLATION) fprintf(f, ", %s %p", e->ExceptionRecord->ExceptionInformation[0] ? "writing" : "reading", (void*)e->ExceptionRecord->ExceptionInformation[1]);
     fprintf(f, "\n"); CONTEXT c = *e->ContextRecord;
     for (int i = 0; i < 40 && c.Rip; i++) {
@@ -1158,7 +1158,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
                     o << r.path << "\t" << r.e.offset << "\t";
                     try { const auto d = f.Read(r.archive(), r.e); uint32_t h = 2166136261u; for (uint8_t b : d) h = (h ^ b) * 16777619u; o << d.size() << "\t" << h << "\n"; } catch (std::exception& e) { o << "error " << e.what() << "\n"; }
                 }
-                std::string t; json::Write(timecycle_files::Weathers(f), t); o << "WEATHERS\t" << t << "\n"; t.clear();
+                std::string t; json::Write(timecycle_files::Weathers(f, argv[i + 2]), t); o << "WEATHERS\t" << t << "\n"; t.clear();
                 std::vector<uint32_t> want; if (const char* w = getenv("TTPF_MODS")) for (const char* p = w; *p;) { char* e; want.push_back(strtoul(p, &e, 10)); p = *e ? e + 1 : e; }
                 json::Write(timecycle_files::Modifiers(f, argv[i + 2], want), t); o << "MODS\t" << t << "\n"; return 0;
             } catch (std::exception& e) { o << "FAILED\t" << e.what() << "\n"; return 1; }
@@ -1251,7 +1251,12 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
         Perf::Get().Begin(g_dev, g_ctx);
         QueryPerformanceCounter(&tk[1]);
 
-        ImGui_ImplDX11_NewFrame(); ImGui_ImplWin32_NewFrame(); ImGui::NewFrame();
+        ImGui_ImplDX11_NewFrame(); ImGui_ImplWin32_NewFrame();
+        // testing aid: TTPF_FILM=<pictures a second>: each of --shots is the next picture of a film. Drawn a few times (the clouds and the
+        // fading models need that), and time stands still while something loads
+        static const float film = getenv("TTPF_FILM") ? (float)atof(getenv("TTPF_FILM")) : 0; const int kTakes = 6; static bool rolling = false;
+        if (film > 0 && rolling) ImGui::GetIO().DeltaTime = frame >= captureFrames - kTakes ? 1 / film / kTakes : 1e-5f;
+        ImGui::NewFrame();
         DrawFrame();
         QueryPerformanceCounter(&tk[2]);
         PERF("after");
@@ -1261,11 +1266,11 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
         ImGui_ImplDX11_RenderDrawData(ImGui::GetDrawData());
         PERF("ui-draw");
         if (std::wstring lapse = Rpf9Lapse(); !lapse.empty()) CaptureBackbuffer(lapse);
-        static const int quiet = getenv("TTPF_QUIET") ? atoi(getenv("TTPF_QUIET")) : 20;      // testing aid: frames drawn once all is loaded
+        static const int asked = getenv("TTPF_QUIET") ? atoi(getenv("TTPF_QUIET")) : 20; const int quiet = rolling ? kTakes : asked;      // testing aid: frames drawn once all is loaded
         if (g_rpf9 && Rpf9Busy()) frame = std::min(frame, captureFrames - quiet);    // until all has been read
         if (!capture.empty() && ++frame >= captureFrames && !A.finding) {
             CaptureBackbuffer(capture);
-            if (shot < shots.size()) { capture = shots[shot].first; Rpf9WorldMoveTo(shots[shot++].second); frame = std::max(0, captureFrames - 90); }
+            if (shot < shots.size()) { capture = shots[shot].first; Rpf9WorldMoveTo(shots[shot++].second); frame = std::max(0, captureFrames - 90); if (film > 0) { rolling = true; frame = captureFrames - kTakes; } }
             else done = true;
         }
         QueryPerformanceCounter(&tk[3]);

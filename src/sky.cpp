@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cmath>
+#include <chrono>
 #include <cstring>
 #include <thread>
 
@@ -25,11 +26,12 @@ V3 Exp(V3 a) { return {expf(a.x), expf(a.y), expf(a.z)}; }
 float Lum(V3 c) { return 0.2125f * c.x + 0.7154f * c.y + 0.0721f * c.z; }     // the game's weights
 float Sat(float x) { return std::clamp(x, 0.0f, 1.0f); }
 
+thread_local int g_threads = 11;
 template <class F> void Parallel(int n, F f) {
     std::atomic<int> next{0};
     auto run = [&] { for (int i; (i = next++) < n;) f(i); };
     std::vector<std::thread> t;
-    for (int k = std::clamp((int)std::thread::hardware_concurrency() - 1, 0, 11); k > 0; k--) t.emplace_back(run);
+    for (int k = std::clamp((int)std::thread::hardware_concurrency() - 1, 0, g_threads); k > 0; k--) t.emplace_back(run);
     run();
     for (auto& x : t) x.join();
 }
@@ -146,6 +148,20 @@ void Sky::Load(const json::Value& v) {
         if (d.size() != fields_.size() * hours_.size() || smooth_.size() != hours_.size()) continue;
         names_.push_back(w["name"].str()); data_.push_back(std::move(d));
     }
+    auto floats = [](const json::Value& a, float* o, int n) { for (int i = 0; i < n; i++) o[i] = (float)a[i].num(); };
+    if (job_.valid()) job_.wait(); vars_.clear(); modules_.clear(); masks_.clear();
+    for (auto& w : v["weathers"].arr) { Values x; for (auto& [k, n] : w["vars"].obj) x[k] = (float)n.num(); vars_.push_back(std::move(x)); }
+    if (vars_.size() != data_.size()) vars_.assign(data_.size(), {});
+    for (auto& m : v["modules"].arr) {
+        Module x; for (auto& a : m["axes"].arr) x.axes.push_back({a["by"].str(), (float)a["lo"].num(0), (float)a["hi"].num(1)});
+        auto rows = [](const json::Value& a) { std::vector<std::vector<float>> o; for (auto& r : a.arr) { o.emplace_back(); for (auto& n : r.arr) o.back().push_back((float)n.num()); } return o; };
+        for (auto& n : m["t"].arr) x.t.push_back((float)n.num()); x.alpha = rows(m["alpha"]); for (auto& [k, a] : m["v"].obj) x.v[k] = rows(a); modules_.push_back(std::move(x));
+    }
+    for (auto& m : v["masks"].arr) {
+        Mask x; x.name = m["name"].str(); x.w = m["w"].i32(); x.h = m["h"].i32(); floats(m["low"], x.low, 4); floats(m["high"], x.high, 4); floats(m["box"], x.box, 4); floats(m["outside"], x.outside, 4);
+        const std::string p = m["px"].str(); for (size_t i = 0; i + 1 < p.size(); i += 2) { auto d = [](char c) { return c <= '9' ? c - '0' : c - 'a' + 10; }; x.px.push_back((uint8_t)(d(p[i]) << 4 | d(p[i + 1]))); }
+        if (x.w > 0 && x.h > 0 && x.px.size() == (size_t)x.w * x.h * 4 && x.box[2] > x.box[0] && x.box[3] > x.box[1]) masks_.push_back(std::move(x));
+    }
     loaded_++;
 }
 
@@ -168,17 +184,66 @@ float Sky::At(int weather, const char* field, float hour, float def) const {
     return d[i] + (d[(i + 1) % n] - d[i]) * t;
 }
 
+float Sky::By(const std::string& what) const {
+    if (what == "time") return hour_ / 24;
+    if (what == "season_adjusted_time") {                    // the sun rises at a quarter and sets at three quarters
+        const float noon = 13 - (-80.7f + 75) / 15, half = acosf(-tanf(25.8f * kPi / 180) * tanf(23.4f * kPi / 180)) * 12 / kPi; float x = hour_ - noon; if (x < -12) x += 24;
+        const float a = fabsf(x), t = a < half ? a / half * 0.25f : 0.25f + (a - half) / (12 - half) * 0.25f; return x < 0 ? 0.5f - t : 0.5f + t;
+    }
+    if (what == "height") return Sat(place_[2] / 5000);      // sky.tcMaxHeight
+    if (const size_t dot = what.find('.'); dot != std::string::npos && dot + 1 < what.size()) {
+        const int c = what[dot + 1] == 'r' ? 0 : what[dot + 1] == 'g' ? 1 : what[dot + 1] == 'b' ? 2 : 3;
+        for (auto& m : masks_) if (what == m.name) {
+            const float u = (place_[0] - m.box[0]) / (m.box[2] - m.box[0]), v = (m.box[3] - place_[1]) / (m.box[3] - m.box[1]); if (u < 0 || v < 0 || u > 1 || v > 1) return Sat(m.outside[c]);
+            const float x = std::clamp(u * m.w - 0.5f, 0.0f, m.w - 1.0f), y = std::clamp(v * m.h - 0.5f, 0.0f, m.h - 1.0f); const int a = std::min((int)x, m.w - 2), b = std::min((int)y, m.h - 2); const float s = x - a, t = y - b;
+            auto at = [&](int i, int j) { return m.px[((size_t)j * m.w + i) * 4 + c] / 255.0f; }; const float p = (at(a, b) * (1 - s) + at(a + 1, b) * s) * (1 - t) + (at(a, b + 1) * (1 - s) + at(a + 1, b + 1) * s) * t;
+            return Sat(m.low[c] + (m.high[c] - m.low[c]) * p);
+        }
+        return 0;
+    }
+    if (weather_ >= 0 && weather_ < (int)vars_.size()) if (auto it = vars_[weather_].find(what); it != vars_[weather_].end()) return Sat(it->second);
+    return 0;
+}
+
+Sky::Values Sky::Settle() const {
+    Values o; for (auto& f : fields_) o[f] = At(weather_, f.c_str(), hour_, 0);
+    for (auto& m : modules_) {
+        const size_t rows = std::max<size_t>(m.axes.size(), 1); std::vector<float> share(rows, 1.0f); size_t a = 0, b = 0; float s = 0;
+        for (size_t k = 1; (size_t)1 << (k - 1) < rows; k++) { const auto& x = m.axes[k]; const float c = Sat((By(x.by) - x.lo) / std::max(x.hi - x.lo, 1e-6f)); for (size_t r = 0; r < rows; r++) share[r] *= r >> (k - 1) & 1 ? c : 1 - c; }
+        if (!m.axes.empty() && !m.t.empty()) {
+            const float t = Sat((By(m.axes[0].by) - m.axes[0].lo) / std::max(m.axes[0].hi - m.axes[0].lo, 1e-6f)); while (b + 1 < m.t.size() && m.t[b] < t) b++; a = b && m.t[b] >= t ? b - 1 : b;
+            s = b > a ? Sat((t - m.t[a]) / std::max(m.t[b] - m.t[a], 1e-6f)) : 0;
+        }
+        auto get = [&](const std::vector<std::vector<float>>& v, float def) { float x = 0; for (size_t r = 0; r < rows; r++) { const auto* p = r < v.size() && v[r].size() > b ? &v[r] : v.empty() || v[0].size() <= b ? nullptr : &v[0]; x += share[r] * (p ? (*p)[a] + ((*p)[b] - (*p)[a]) * s : def); } return x; };
+        const float alpha = Sat(get(m.alpha, 1)); for (auto& [k, v] : m.v) { float& x = o[k]; x += (get(v, x) - x) * alpha; }
+    }
+    for (auto& [k, x] : o) if (const float over = Setting(k.c_str(), NAN); !std::isnan(over)) x = over;          // rooms
+    return o;
+}
+
 void Sky::Studio(Consts& c) {
     c = {};
     for (int a = 0; a < 3; a++) { c.sun[a] = 0.62f; c.amb[0][a] = 0.09f; }
-    c.sun[3] = 1;
+    c.sun[3] = 1; c.cloud[3] = 1;
 }
 
-bool Sky::Update(float hour, int weather, int mod0, int mod1) {
-    if (hour == hour_ && weather == weather_ && loaded_ == used_ && mod0 == mod_[0] && mod1 == mod_[1]) return false;
-    mod_[0] = mod0; mod_[1] = mod1; hour_ = hour; weather_ = weather; used_ = loaded_;
+bool Sky::Update(float hour, int weather, int mod0, int mod1, const float* place) {
+    const bool same = hour == hour_ && weather == weather_ && loaded_ == used_ && mod0 == mod_[0] && mod1 == mod_[1];
+    mod_[0] = mod0; mod_[1] = mod1; hour_ = hour; weather_ = weather; used_ = loaded_; if (place) memcpy(place_, place, 12);
+    now_ = Settle(); bool fresh = false;
+    if (!same) { if (job_.valid()) job_.get(); r_ = Make(now_, hour, 11); made_ = now_; fresh = true; }
+    else if (job_.valid()) { if (job_.wait_for(std::chrono::seconds(0)) == std::future_status::ready) { r_ = job_.get(); fresh = true; } }
+    else {
+        bool moved = false; for (auto& [k, x] : now_) if (k.compare(0, 22, "local_atmosphere_cloud")) { const float was = made_[k]; moved |= fabsf(x - was) > 0.02f * std::max(fabsf(was), 1e-6f); }
+        if (moved) { made_ = now_; job_ = std::async(std::launch::async, [v = now_, hour] { return Make(v, hour, 2); }); }
+    }
+    exposure = r_.exposure; ms = r_.ms; return fresh;
+}
+
+Sky::Result Sky::Make(const Values& all, float hour, int threads) {
+    Result out; Consts& c_ = out.c; auto& pic_ = out.pic; float *light_ = out.light, *high_ = out.high, *skyUp_ = out.up, &exposure = out.exposure, &ms = out.ms; g_threads = threads;
     LARGE_INTEGER q0, q1, qf; QueryPerformanceFrequency(&qf); QueryPerformanceCounter(&q0);
-    auto at = [&](const char* f, float def) { return At(weather, f, hour, def); };
+    auto at = [&](const char* f, float def) { auto it = all.find(f); return it == all.end() ? def : it->second; };
     auto col = [&](const char* f, V3 def) {
         std::string s = f;
         return V3{at((s + "_r").c_str(), def.x), at((s + "_g").c_str(), def.y), at((s + "_b").c_str(), def.z)};
@@ -237,7 +302,10 @@ bool Sky::Update(float hour, int weather, int mod0, int mod1) {
     exposure = 0.105f * powf(3.4f / lum, 1.15f * 0.693147f);
     for (size_t i = 0; i < pic_.size(); i += 4) for (int k = 0; k < 3; k++) pic_[i + k] *= exposure;
     auto put = [&](float* d, V3 v, float s) { d[0] = v.x * s; d[1] = v.y * s; d[2] = v.z * s; };
-    c_ = {};
+    c_ = {}; c_.cloud[3] = 1; put(skyUp_, sz, exposure);
+    {   // 1 km up, where the clouds are
+        V3 hi = air.Trans(air.R + 1, dir.z) * ((night ? moonE : sunE) * Sat((dir.z + 0.02f) / 0.04f)); put(high_, hi, exposure);
+    }
     put(c_.sun, direct, exposure / kPi);
     put(c_.amb[0], a0, exposure); put(c_.amb[1], ax, exposure); put(c_.amb[2], ay, exposure); put(c_.amb[3], az, exposure);
     c_.fog[0] = std::max(at("local_atmosphere_fog_density", 0.0002f), 0.0f); c_.fog[1] = at("local_atmosphere_fog_height", 100);
@@ -250,6 +318,6 @@ bool Sky::Update(float hour, int weather, int mod0, int mod1) {
     put(c_.moonDisc, col("sky_moon_col", {1, 1, 1}) * air.Trans(air.R + eye, std::max(moon.z, -0.02f)), 1.6f * Sat((0.1f - sun.z) / 0.2f));
     light_[0] = dir.x; light_[1] = dir.y; light_[2] = dir.z;
     QueryPerformanceCounter(&q1);
-    ms = (float)((q1.QuadPart - q0.QuadPart) * 1000.0 / qf.QuadPart);
-    return true;
+    ms = (float)((q1.QuadPart - q0.QuadPart) * 1000.0 / qf.QuadPart); g_threads = 11;
+    return out;
 }

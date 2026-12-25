@@ -15,6 +15,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include "clouds.h"
 #include "sky.h"
 #include "lamps.h"
 #include "effects.h"
@@ -215,6 +216,7 @@ public:
     bool detail = true;         // close-up detail textures
     size_t bulbFirst = 0; std::vector<uint32_t> bulbs;      // entities bulbFirst.. are lamps' bulbs: colour, a 1 outside, 2 in a room
     Lamps lamps; bool lampsOn = true;     // street lamps, room lamps, lit signs
+    Clouds clouds; bool cloudsOn = true;
     effects::Particles particles; bool particlesOn = true;      // falling and splashing water
     float exposureNow = 0;      // what the picture is exposed with
     bool interiors = true;      // draw what is inside buildings
@@ -332,6 +334,7 @@ private:
     void *imposterPs_ = nullptr, *imposterVs_ = nullptr;
     void* meterPs_ = nullptr;
     void* bulbPs_ = nullptr;                   // a bulb's light through its lamp's glass
+    bool cloudy_ = false; Clouds::View cloudView_ = {};
     void *skyVs_ = nullptr, *skyPs_ = nullptr, *skyCb_ = nullptr, *skyTex_ = nullptr, *skySrv_ = nullptr;
     void* noise_[2] = {};                     // SetNoise, made when first needed
     void MakeNoise();

@@ -1063,7 +1063,7 @@ void LoadWorld(bool rebuild) {
         });
     }
     };
-    if (S.world.timecycle.names().empty()) FromFiles("timecycle", "", [](rpf9::Archives& a, const world_index::Paths&) { return timecycle_files::Weathers(a); }, [](Reply& r) {
+    if (S.world.timecycle.names().empty()) FromFiles("timecycle", "regions 3", [](rpf9::Archives& a, const world_index::Paths& p) { return timecycle_files::Weathers(a, p.names); }, [](Reply& r) {
         if (!r.ok) return;
         auto& w = S.world; w.timecycle.Load(r.head);
         char want[64] = "Sunny", t[16] = "";
@@ -1072,6 +1072,11 @@ void LoadWorld(bool rebuild) {
         if (GetEnvironmentVariableA("TTPF_LOD", t, sizeof t)) w.lodScale = (float)atof(t);
         for (size_t i = 0; i < w.timecycle.names().size(); i++) if (!_stricmp(w.timecycle.names()[i].c_str(), want)) w.weather = (int)i;
     });
+    if (!S.world.clouds.Ready()) {
+        auto data = std::make_shared<std::shared_ptr<Clouds::Data>>();
+        S.fromFiles.push_back({std::async(std::launch::async, [p = IndexPaths(), data] { Reply r; try { rpf9::Archives a; a.Open(p.game, p.toc); a.Refresh(); *data = Clouds::Read(a); r.ok = true; } catch (std::exception& e) { r.ok = false; r.error = e.what(); } return r; }),
+            [data](Reply& r) { StartLog(r.ok ? "clouds read" : r.error.c_str()); if (r.ok) S.world.clouds.Set(*data); else S.status = "Could not read the clouds: " + r.error; }});
+    }
     auto put = [g](Reply& reply) {
         if (g != S.worldGen) return;
         if (!reply.ok) { S.worldLoading = false; S.worldErr = reply.error; return; }
@@ -1502,7 +1507,7 @@ void DrawWorld() {
             ImGui::EndCombo();
         }
         ImGui::EndDisabled();
-        if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) ImGui::SetTooltip("Light, sky colour and haze of one of the game's weathers (no clouds or rain are drawn)");
+        if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) ImGui::SetTooltip("Light, sky colour and haze of one of the game's weathers (no rain is drawn)");
     }
     ImGui::Checkbox("Textured", &w.textured);
     ImGui::SameLine(); ImGui::Checkbox("Wireframe", &w.wire);
@@ -1515,6 +1520,8 @@ void DrawWorld() {
     ImGui::SameLine(); ImGui::Checkbox("Lamps", &w.lampsOn);
     if (ImGui::IsItemHovered()) ImGui::SetTooltip("Street lamps, room lamps and lit signs. They matter after sunset and indoors");
     ImGui::SameLine(); ImGui::Checkbox("Fog", &w.fog);
+    ImGui::SameLine(); ImGui::Checkbox("Clouds", &w.cloudsOn);
+    if (ImGui::IsItemHovered()) ImGui::SetTooltip("The game's clouds for this weather, with their shadows");
     ImGui::SameLine(); ImGui::Checkbox("Water", &w.water);
     ImGui::SameLine(); ImGui::Checkbox("Decals", &w.decals);
     ImGui::SameLine(); ImGui::Checkbox("Grass", &w.grass);
@@ -1559,7 +1566,7 @@ void DrawWorld() {
         CenterMessage(dl, p0, sz, msg, S.worldErr.empty() ? IM_COL32(200, 205, 215, 255) : IM_COL32(230, 100, 107, 255));
         return;
     }
-    w.Draw(sz.x, sz.y);
+    w.Draw(sz.x, sz.y); static const bool film = getenv("TTPF_FILM") != nullptr; if (film) return;      // (no text in the picture)
     char st[256];
     snprintf(st, sizeof st, "%d visible   %d drawn   %d loading   %d draw calls   models %d / %zu loaded (%d failed)   %.0f MB",
              w.visible, w.drawn, w.waiting, w.draws, w.loaded, w.models().size(), w.failed, w.gpuBytes / 1048576.0);

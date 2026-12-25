@@ -152,15 +152,22 @@ Texture2D glowTex : register(t32);
 SamplerState smp : register(s0);
 // Sun, sky and haze (sky.h). Light is exposed; a room and the model viewer keep a plain studio light.
 cbuffer A : register(b4) { float4 aSun; float4 aAmb[4]; float4 aFog; float4 aRay; float4 aFwd; float4 aRight; float4 aUp;
-    float4 aSunDir; float4 aMoonDir; float4 aSunDisc; float4 aMoonDisc; float4 aLampGrid; float4 aMore; };
+    float4 aSunDir; float4 aMoonDir; float4 aSunDisc; float4 aMoonDisc; float4 aLampGrid; float4 aMore; float4 aCloud; };
+Texture2D cloudShade : register(t34);           // clouds.cpp
 Texture2D skyTex : register(t28);
 Buffer<float4> lampT : register(t29);                // lamps.cpp: 4 texels a lamp, then the planes that stop their light
 Buffer<uint> lampAt : register(t30);                 // per cell of the view: first << 8 | how many of ...
 Buffer<uint> lampList : register(t31);
 static bool room = false;
+static float cloudLight = 1;                          // what the clouds let through of the direct light, here
 bool Studio() { return aSun.w > 0.5 || (room && aLampGrid.w < 0.5); }      // (a room without its lamps)
 float3 SunDir() { return Studio() ? float3(0.45025, 0.30017, 0.84047) : sun.xyz; }
-float3 SunL() { return Studio() ? 0.62 : room ? 0 : aSun.rgb; }
+float3 SunL() { return Studio() ? 0.62 : room ? 0 : aSun.rgb * cloudLight; }
+void UnderClouds(float3 w) {
+    if (aCloud.z <= 0 || Studio()) return;
+    float3 l = sun.xyz; l.z = max(l.z, 0.06); float3 c = cloudShade.SampleLevel(smp, (w.xy - l.xy / l.z * w.z) / 32000 + 0.5, 0).rgb;
+    cloudLight = lerp(1, w.z >= c.x ? 1 : exp(-min(c.z, c.y * (c.x - w.z) / l.z)), aCloud.z);
+}
 float Hemi(float3 n) { return lerp(0.22, 0.42, n.z * 0.5 + 0.5); }
 // daylight in a room: a stand-in, the same share of the light outside everywhere, from above rather than from below
 float3 Amb(float3 n) { return Studio() ? pow(Hemi(n), 2.2) : room ? dot(aAmb[0].rgb + 0.3 * aSun.rgb, float3(0.2125, 0.7154, 0.0721)) * aMore.y * pow(Hemi(n), 2.2) * float3(12.8, 12.5, 12.1) : max(aAmb[0].rgb + aAmb[1].rgb * n.x + aAmb[2].rgb * n.y + aAmb[3].rgb * n.z, 0); }
@@ -186,7 +193,7 @@ float Forward(float g, float c) { return (1 - g * g) / pow(max(1 + g * g - 2 * g
 // ground haze (thins with the height) and the blue of the air between the camera and a point
 float HazeSum(float z) { return z < aFog.y ? z - aFog.y : aFog.z * (1 - exp((aFog.y - z) / aFog.z)); }
 float3 HazeOver(float3 col, float3 d, float3 ray, float mist) {
-    float c = dot(d, sun.xyz); float3 e = ray + mist, E = 3.14159265 * aSun.rgb;
+    float c = dot(d, sun.xyz); float3 e = ray + mist, E = 3.14159265 * aSun.rgb * aCloud.w;
     float3 s = ray * (E * 0.0596831 * (1 + c * c) + aAmb[0].rgb) + mist * (E * Forward(aFog.w, c) + aAmb[0].rgb);
     return col * exp(-e) + s / max(e, 1e-6) * (1 - exp(-e));
 }
@@ -410,7 +417,7 @@ float3 Glow(VO i, float nv) {
     return e * aMore.z;
 }
 PO ps(VO i) {
-    PO o; o.d = 0;
+    PO o; o.d = 0; UnderClouds(i.w);
     if (!SOLID && i.fd != 0) {          // LOD cross-fade: a 4x4 ordered dither; the incoming and outgoing models use
         uint2 q = uint2(i.p.xy) & 3;                              // complementary pixels, so nothing shows through
         const float bayer[16] = {0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5};
@@ -772,7 +779,7 @@ VO cvs(VI i) {
     return o;
 }
 PO cps(VO i) {
-    PO o;
+    PO o; UnderClouds(i.w);
     float3 v = normalize(cam.xyz - i.w), side = normalize(i.n), up = normalize(cross(i.tg.xyz, side));
     if (dot(up, v) < 0) up = -up;
     float x = clamp(i.uv.x, -0.98, 0.98);
@@ -875,7 +882,7 @@ PI ips(IO i) {
     float3 at = i.w - ray * t;
     float4 h = mul(float4(at, 1), viewProj);
     o.z = saturate(h.z / h.w);
-    float3 S = SunDir(), amb = lin * Amb(n), dir = lin * SunL() * saturate(dot(n, S) * 0.6 + 0.4);
+    UnderClouds(at); float3 S = SunDir(), amb = lin * Amb(n), dir = lin * SunL() * saturate(dot(n, S) * 0.6 + 0.4);
     o.c = float4(Tone(Haze(amb + dir, at)), 1);
     o.d = float4(max(o.c.rgb - Tone(Haze(amb, at)), 0), 1);
     float r = frac(52.9829189 * frac(dot(i.p.xy, float2(0.0671106, 0.00583715))));
@@ -925,7 +932,7 @@ float3 Mirror(float3 w, float3 n, float3 toCam, float dist) {
     return mir;
 }
 PO wps(VO i) {
-    PO o; o.d = 0;
+    PO o; o.d = 0; UnderClouds(i.w);
     float3 toCam = cam.xyz - i.w; float dist = length(toCam); toCam /= dist;
     // the medium: the material's own, else the world's map (as the game: fine tiles near, one coarse map beyond)
     float3 ss = colour2, st = float3(nrmScale, tdLow, tdHigh);
@@ -1005,7 +1012,7 @@ VO fvs(VI i) {
     return vs(i);
 }
 PO fps(VO i) {
-    PO o;
+    PO o; UnderClouds(i.w);
     float3 toCam = cam.xyz - i.w; float dist = length(toCam); toCam /= dist;
     float T = mat.w; float2 uv = i.uv, raw = i.uv1;
     float3 n0 = normalize(i.n), tg = i.tg.xyz; if (dot(tg, tg) < 1e-6) tg = float3(1, 0, 0);
@@ -1112,7 +1119,7 @@ PV pvs(uint v : SV_VertexID) {
     o.p = mul(float4(o.w, 1), viewProj); return o;
 }
 PO pps(PV i) {
-    PO o; SP s = parts[i.id]; float3 w = i.w; float2 q = i.q; int2 px = int2(i.p.xy);
+    PO o; UnderClouds(i.w); SP s = parts[i.id]; float3 w = i.w; float2 q = i.q; int2 px = int2(i.p.xy);
     float here = mul(float4(i.w, 1), viewProj).w, back = ViewW(depth.Load(px, 0)); float a = s.colour.a;
     float3 R = normalize(s.right), U = normalize(s.up), N = normalize(cross(R, U));
     if (lies > 0.5) {
@@ -1207,6 +1214,9 @@ bool Compile(const char* src, const char* entry, const char* target, ID3DBlob** 
     if (err) { OutputDebugStringA((const char*)err->GetBufferPointer()); err->Release(); }
     return SUCCEEDED(hr);
 }
+} // namespace
+bool CompileShader(const char* src, const char* entry, const char* target, ID3DBlob** out) { return Compile(src, entry, target, out); }
+namespace {
 const int kLineCap = 65536;
 const UINT kStride = 64;     // model vertex: position, normal, uv, RGBA8 blend weights, SNORM8 tangent, uv1, RGBA8 tint, uv2, tint off
 const size_t kVF = kStride / 4;
@@ -1489,7 +1499,7 @@ void WorldView::Release() {
 }
 
 void WorldView::Shutdown() {
-    Clear(); Release();
+    Clear(); Release(); clouds.Release(true);
     lamps.Release(); REL(ID3D11PixelShader, meterPs_); REL(ID3D11PixelShader, rtDepthPs_);
     REL(ID3D11PixelShader, imposterPs_); REL(ID3D11VertexShader, imposterVs_);
     REL(ID3D11PixelShader, waterPs_); REL(ID3D11PixelShader, flowPs_); REL(ID3D11PixelShader, partPs_); REL(ID3D11VertexShader, partVs_); REL(ID3D11Buffer, partCb_); REL(ID3D11ShaderResourceView, partSrv_); REL(ID3D11Buffer, partBuf_); partCap_ = 0; REL(ID3D11VertexShader, flowVs_); REL(ID3D11PixelShader, cablePs_); REL(ID3D11VertexShader, cableVs_); REL(ID3D11VertexShader, skyVs_); REL(ID3D11PixelShader, skyPs_); REL(ID3D11Buffer, skyCb_); REL(ID3D11ShaderResourceView, skySrv_); REL(ID3D11Texture2D, skyTex_); for (auto& n : noise_) REL(ID3D11ShaderResourceView, n); REL(ID3D11PixelShader, foliagePs_); for (auto& k : kindPs_) REL(ID3D11PixelShader, k); for (auto& w : waterMap_) REL(ID3D11ShaderResourceView, w);
@@ -2700,7 +2710,7 @@ void WorldView::Draw(float w, float h) {
         else {
             room = interiors ? RoomAt(cam) : -1;
             const int m0 = room >= 0 ? (int)rooms[room].mod[0] : -1, m1 = room >= 0 ? (int)rooms[room].mod[1] : -1;
-            if (timecycle.Update(hour, weather, m0, m1) || !skySrv_) {
+            if (timecycle.Update(hour, weather, m0, m1, cam) || !skySrv_) {
                 if (!skyTex_) {
                     D3D11_TEXTURE2D_DESC td = {}; td.Width = Sky::kW; td.Height = Sky::kH; td.MipLevels = td.ArraySize = 1; td.Format = DXGI_FORMAT_R32G32B32A32_FLOAT;
                     td.SampleDesc.Count = 1; td.Usage = D3D11_USAGE_DEFAULT; td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
@@ -2717,10 +2727,25 @@ void WorldView::Draw(float w, float h) {
             float dark = std::clamp((0.12f - sc.sunDir[2]) / 0.14f, 0.0f, 1.0f); dark = dark * dark * (3 - 2 * dark);
             if (room >= 0) dark = 1;
             meter = lit && dark > 0;
-            exposureNow = timecycle.exposure;
+            exposureNow = timecycle.exposure; sc.cloud[3] = 1;
+            const std::string kind = weather >= 0 && weather < (int)timecycle.names().size() ? timecycle.names()[weather] : "";
+            static const bool kNoClouds = [] { const char* v = getenv("TTPF_CLOUDS"); return v && *v == '0'; }();      // testing aid
+            cloudy_ = cloudsOn && !kNoClouds && textured && !wire && depthSrv_ && sceneSrv_ && clouds.Ready() && clouds.Has(kind);
+            if (float sky[4][4], open; cloudy_ && clouds.Ambient(sky, open)) {         // the light of the sky with its clouds, and the sun's behind them
+                auto lum = [](const float* c) { return 0.2125f * c[0] + 0.7154f * c[1] + 0.0721f * c[2]; };
+                const float pi = 3.14159265f, up0 = std::max(timecycle.lightDir()[2], 0.0f); float ground[3], clear[3], direct[3];
+                for (int a = 0; a < 3; a++) { direct[a] = sc.sun[a] * pi; clear[a] = timecycle.skyUp()[a]; ground[a] = (direct[a] * open * up0 + sky[3][a]) * (0.2f / pi); }
+                for (int a = 0; a < 3; a++) {
+                    sc.amb[0][a] = (sky[0][a] + ground[a] * 2 * pi) / (4 * pi); sc.amb[1][a] = sky[1][a] / (2 * pi); sc.amb[2][a] = sky[2][a] / (2 * pi); sc.amb[3][a] = (sky[3][a] - ground[a] * pi) / (2 * pi);
+                }
+                exposureNow *= powf(std::clamp((lum(direct) * 0.5f * open + lum(sky[3])) / std::max(lum(direct) * 0.5f + lum(clear), 1e-9f), 0.02f, 4.0f), -1.15f * 0.693147f);
+                sc.cloud[2] = timecycle.Get("local_atmosphere_cloud_shadow_alpha", 0.8f); sc.cloud[3] = open;
+            }
+            const float dayExposure = exposureNow;
             if (meter) {
-                float e = lamps.Exposure(ctx, std::min(timecycle.exposure, 200.0f), timecycle.Setting("postfx_exposure_min", -11), io.DeltaTime);
-                exposureNow = expf(logf(timecycle.exposure) * (1 - dark) + logf(e) * dark);
+                static const bool kFilm = getenv("TTPF_FILM") != nullptr;      // (a day in seconds: the eye has to keep up)
+                float e = lamps.Exposure(ctx, std::min(dayExposure, 200.0f), timecycle.Setting("postfx_exposure_min", -11), io.DeltaTime * (kFilm ? 60 : 1));
+                exposureNow = expf(logf(dayExposure) * (1 - dark) + logf(e) * dark);
             } else lamps.Reset();
             sc.more[0] = exposureNow / timecycle.exposure; sc.more[1] = 0.008f;
             sc.more[2] = lampsOn && !kNoLamps ? exposureNow * 1e-3f : 0; sc.more[3] = std::clamp((sc.sunDir[2] + 0.02f) / 0.14f, 0.0f, 1.0f);
@@ -2736,6 +2761,17 @@ void WorldView::Draw(float w, float h) {
         }
         float ty = tanf(kFov / 2), u[3] = {-sinf(pitch) * cosf(yaw), -sinf(pitch) * sinf(yaw), cosf(pitch)};
         for (int a = 0; a < 3; a++) { sc.fwd[a] = f[a]; sc.right[a] = rgt[a] * ty * W / H; sc.up[a] = u[a] * ty; }
+        cloudy_ = cloudy_ && !orbit;
+        if (cloudy_) {
+            Clouds::View& q = cloudView_; q = {}; static const bool still = getenv("TTPF_TIME") != nullptr;
+            q.depth = (ID3D11ShaderResourceView*)depthSrv_; q.scene = (ID3D11ShaderResourceView*)sceneSrv_; q.sky = (ID3D11ShaderResourceView*)skySrv_; q.target = rtvs[0]; q.direct = nRt > 1 ? rtvs[1] : nullptr; q.width = W; q.height = H;
+            for (int a = 0; a < 3; a++) { q.cam[a] = cam[a]; q.fwd[a] = f[a]; q.right[a] = sc.right[a]; q.up[a] = sc.up[a]; q.light[a] = timecycle.lightDir()[a]; q.energy[a] = timecycle.highLight()[a] * sc.more[0]; q.sun[a] = sc.sun[a] * sc.cloud[3]; q.amb[a] = sc.amb[0][a]; }
+            memcpy(q.haze, sc.fog, 16); memcpy(q.ray, sc.ray, 16); q.base = timecycle.Get("local_atmosphere_cloud_height", 200); q.top = std::max(timecycle.Get("local_atmosphere_cloud_height_top", 1500), q.base + 100);
+            q.radius = timecycle.Get("sky_new_planet_radius", 6360) * 1000 * std::max(timecycle.Get("local_atmosphere_cloud_sphere_radius_scale", 0.05f), 0.01f); q.multi = timecycle.Get("local_atmosphere_cloud_multi_scatter_radiance_scale", 1);
+            q.skyGain = sc.more[0]; q.time = FlowTime(); q.still = still;
+            clouds.Prepare(dev_, ctx, timecycle.names()[weather], q);
+            ID3D11ShaderResourceView* sh = clouds.shadow(); ctx->PSSetShaderResources(34, 1, &sh);
+        }
         D3D11_MAPPED_SUBRESOURCE mp;
         if (SUCCEEDED(ctx->Map((ID3D11Buffer*)skyCb_, 0, D3D11_MAP_WRITE_DISCARD, 0, &mp))) { memcpy(mp.pData, &sc, sizeof sc); ctx->Unmap((ID3D11Buffer*)skyCb_, 0); }
         ctx->PSSetConstantBuffers(4, 1, (ID3D11Buffer**)&skyCb_);
@@ -2784,6 +2820,7 @@ void WorldView::Draw(float w, float h) {
         ctx->OMSetDepthStencilState((ID3D11DepthStencilState*)dsLine_, 0); ctx->RSSetState((ID3D11RasterizerState*)rsSolid_);
         ctx->Draw(3, 0);
     }
+    if (cloudy_) if (ID3D11ShaderResourceView* s = clouds.sky()) ctx->PSSetShaderResources(28, 1, &s);        // what mirrors the sky mirrors its clouds
 
     PERF("light");
     static const char* kWear = getenv("TTPF_WEAR");      // testing aid
@@ -3290,6 +3327,11 @@ void WorldView::Draw(float w, float h) {
             ctx->Draw((UINT)lines.size(), 0);
         }
     }
+    if (cloudy_) {
+        ctx->OMSetRenderTargets(0, nullptr, nullptr); ctx->CopyResource((ID3D11Texture2D*)depthCopy_, (ID3D11Texture2D*)depthTex_); ctx->ResolveSubresource((ID3D11Texture2D*)sceneTex_, 0, (ID3D11Texture2D*)msaaTex_, 0, DXGI_FORMAT_R8G8B8A8_UNORM);
+        clouds.Draw(ctx, cloudView_); ctx->OMSetRenderTargets(nRt, rtvs, (ID3D11DepthStencilView*)dsv_); boundCb = nullptr;
+    }
+    PERF("clouds");
     if (samples_ > 1) ctx->ResolveSubresource((ID3D11Texture2D*)resolveTex_, 0, (ID3D11Texture2D*)msaaTex_, 0, DXGI_FORMAT_R8G8B8A8_UNORM);
     else ctx->CopyResource((ID3D11Texture2D*)resolveTex_, (ID3D11Texture2D*)msaaTex_);
     if (meter) { ctx->RSSetState((ID3D11RasterizerState*)rsSolid_); lamps.Meter(dev_, ctx, skyVs_, meterPs_, srv_, exposureNow); }

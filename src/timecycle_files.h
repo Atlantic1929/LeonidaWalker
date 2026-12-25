@@ -6,6 +6,6 @@
 #include "rpf9.h"
 
 namespace timecycle_files {
-json::Value Weathers(rpf9::Archives& files);                                                                  // for Sky::Load
+json::Value Weathers(rpf9::Archives& files, const std::wstring& names);                                                                  // for Sky::Load
 json::Value Modifiers(rpf9::Archives& files, const std::wstring& names, const std::vector<uint32_t>& wanted);        // {"mods": [{"hash", "name", "v": {setting: value}}]}
 }
