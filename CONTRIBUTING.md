@@ -17,6 +17,8 @@ The camera is the text at the top left of the world view, such as `--world-cam -
 How things look is taken from the game's own data and shaders where possible. If something is a guess, say so in the pull request;
 [docs/TECHNICAL.md](docs/TECHNICAL.md) lists what is known and what is still a stand-in.
 
+GitHub builds every pull request by itself and starts the result once, without the game; the finished program lies with the run, under "Artifacts".
+
 An accepted change may be put in by hand rather than with the merge button, because this repository is made from a working copy. You are named as the author either way.
 
 ## Never put these in an issue or a pull request

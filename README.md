@@ -62,7 +62,8 @@ It is a viewer. It cannot edit or write game files. Clouds, traffic and people a
 ## Download
 
 Ready-made for Windows on the [releases page](https://github.com/Atlantic1929/LeonidaWalker/releases): unpack the zip into a folder you can write to and start
-`LeonidaWalker.exe`. It is not signed, so Windows may warn before the first start. What it needs besides is listed next.
+`LeonidaWalker.exe`. GitHub builds it from the source here
+([log](https://github.com/Atlantic1929/LeonidaWalker/actions)). It is not signed, so Windows may warn before the first start. What it needs besides is listed next.
 
 ## Requirements
 
