@@ -1,18 +1,52 @@
+<div align="center">
+
 # LeonidaWalker
 
-A map, model and texture explorer for the PC files of Grand Theft Auto VI: fly through the whole map as it streams in, look at single models, and
-browse archives and texture packs. Written in C++ with Direct3D and [Dear ImGui](https://github.com/ocornut/imgui).
+**Fly through the whole map of Grand Theft Auto VI, look at every model, browse every archive.**
+
+![Windows](https://img.shields.io/badge/Windows-10%20%7C%2011-0078D6)
+![C++17](https://img.shields.io/badge/C%2B%2B-17-00599C)
+![Direct3D](https://img.shields.io/badge/Direct3D-11%20%2B%20DXR%201.1-5C2D91)
+[![Licence: MIT](https://img.shields.io/badge/licence-MIT-green)](LICENSE)
+
+[What it does](#what-it-does) · [Requirements](#requirements) · [Build](#build) · [Run](#run) · [Technical notes](docs/TECHNICAL.md)
+
+<img src="docs/img/harbour.jpg" alt="The harbour in the morning, seen from the air, with a cruise ship and the city behind it" width="100%">
+
+</div>
+
+LeonidaWalker is a map, model and texture explorer for the PC files of the game. The map streams in around you as you fly. It is written in C++
+with Direct3D and [Dear ImGui](https://github.com/ocornut/imgui).
 
 The name is a nod to [CodeWalker](https://github.com/dexyfex/CodeWalker), which showed how good such a tool can be. This is a separate project:
 it is not connected to CodeWalker and uses none of its code.
 
 > **Unofficial.** Not affiliated with, endorsed by or supported by Rockstar Games or Take-Two Interactive. This repository contains no game files,
-> textures, models or keys, and it does not run, unlock or modify the game. You need your own copy of the game. For learning and
+> texture files, models or keys, and it does not run, unlock or modify the game. You need your own copy of the game. For learning and
 > interoperability.
+
+## Gallery
+
+<table>
+<tr>
+<td width="50%"><img src="docs/img/sunset.jpg" alt="City streets at sunset with long shadows"><br><sub>Sunset downtown, ray traced shadows</sub></td>
+<td width="50%"><img src="docs/img/night.jpg" alt="The same streets at night under orange and white street lamps"><br><sub>The same place at night, lit by the map's own lamps</sub></td>
+</tr>
+<tr>
+<td><img src="docs/img/golf.jpg" alt="Mini golf course with a giant alligator and waterfalls"><br><sub>Mini golf: rock, foliage, flowing water</sub></td>
+<td><img src="docs/img/beach.jpg" alt="Beach with sunshades in front of hotels"><br><sub>The beach</sub></td>
+</tr>
+<tr>
+<td><img src="docs/img/marina.jpg" alt="Boats on storage racks at a marina"><br><sub>Marina: vehicle paint and wear</sub></td>
+<td><img src="docs/img/kitchen.jpg" alt="Modern kitchen inside an apartment"><br><sub>Inside an apartment</sub></td>
+</tr>
+</table>
+
+<sub>Pictures of LeonidaWalker itself, not of the game. What they show is the property of its owners.</sub>
 
 ## What it does
 
-- **World:** the whole map (about 1.7 million objects and 25 million instances), loaded nearest first, with levels of detail that fade into each other,
+- **World:** the whole map (about 2.5 million objects and 25 million instances), loaded nearest first, with levels of detail that fade into each other,
   grass, far-away plant pictures, water, power lines, sign texts and building interiors.
 - **Light:** time of day, weather, haze and exposure from the game's own data, street and room lamps, ray traced sun shadows (DXR 1.1).
 - **Materials:** drawn by the rules of the game's materials: terrain and road blends, layered paint, decals, metal and gloss, vehicle paint and wear, foliage.
@@ -20,7 +54,10 @@ it is not connected to CodeWalker and uses none of its code.
 - **Archives:** a tree of the game's archives with search, hex and decoded views, textures and 3D.
 - **Textures:** `.ttpf` texture packs: preview, channels, mips, PNG export.
 
-It is a viewer. It cannot edit or write game files.
+<img src="docs/img/window.jpg" alt="The program's window: toolbar, world view and information panel" width="100%">
+
+It is a viewer. It cannot edit or write game files. Clouds, traffic and people are not drawn, and some effects are stand-ins; the
+[technical notes](docs/TECHNICAL.md) say which.
 
 ## Requirements
 
