@@ -1,0 +1,42 @@
+name: Something is wrong
+description: A crash, or something that is missing or does not look like it does in the game
+body:
+  - type: markdown
+    attributes:
+      value: Please attach no game files and no keys. Pictures of LeonidaWalker's own window are fine.
+  - type: textarea
+    id: what
+    attributes:
+      label: What happens, and what should happen?
+      description: Drag pictures into this box.
+    validations:
+      required: true
+  - type: input
+    id: camera
+    attributes:
+      label: Camera
+      description: If it is a place on the map, the text at the top left of the world view.
+      placeholder: --world-cam -744,-1165,11,355,-46
+  - type: input
+    id: object
+    attributes:
+      label: Object
+      description: Right-click it in the world; its name is in the panel on the right.
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to see it again
+  - type: input
+    id: pc
+    attributes:
+      label: Graphics card and Windows version
+      placeholder: RTX 4070 Laptop, Windows 11
+    validations:
+      required: true
+  - type: checkboxes
+    id: rules
+    attributes:
+      label: Before sending
+      options:
+        - label: I attached no game files, nothing taken out of them, and no keys
+          required: true

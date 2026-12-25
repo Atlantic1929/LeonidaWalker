@@ -103,6 +103,12 @@ If it stutters, switch off **RT shadows** and close other programs that use vide
 [docs/TECHNICAL.md](docs/TECHNICAL.md) has the file formats, material rules, what is still a stand-in, and the testing options. Some comments in the source are
 in Turkish.
 
+## Contributing
+
+Found a bug, or something that does not look right? **Pull requests are welcome.** If you cannot fix it yourself,
+[open an issue](https://github.com/Atlantic1929/LeonidaWalker/issues/new/choose). [CONTRIBUTING.md](CONTRIBUTING.md) says what helps, and what must stay out
+(game files, keys).
+
 ## Thanks
 
 Much of what reads the archives here (tables of contents, models, textures, PSO files and other formats) is a C++ port of
