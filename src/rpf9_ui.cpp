@@ -239,7 +239,10 @@ void StartFiles() {
     if (S.cfg.b.game.empty() || !fs::is_directory(S.cfg.b.game, ec)) { S.filesError = "The game folder is not set or not there. Choose it in the settings."; S.cmdOpen.clear(); return; }
     try { S.meshes = std::make_shared<NativeMeshes>(paths); } catch (std::exception& e) { S.filesError = e.what(); return; }
     if (S.meshes->files().List().empty()) { S.filesError = "No .rpf archives in " + Utf8(S.cfg.b.game); S.cmdOpen.clear(); S.meshes.reset(); return; }
-    if (!crypt::Ready()) S.status = "Encrypted files cannot be opened: unicorn.dll is missing or the program was built without third_party/rpf9crypt";
+    if (!crypt::Ready()) {        // tables of contents have to be there already
+        if (!fs::is_directory(NativeMeshes::TocDir(), ec) || fs::is_empty(NativeMeshes::TocDir(), ec)) { S.filesError = "The archives' tables of contents are not there yet. Make them with OpenVI's rpf9_nested.py (see the README); they belong in " + Utf8(NativeMeshes::TocDir()); S.cmdOpen.clear(); S.meshes.reset(); S.native.reset(); return; }
+        S.status = "Encrypted files stay closed in this build";
+    }
     else if (!fs::exists(paths.names, ec)) S.status = "The list of names is missing (rpf9_names.tsv): files are shown by their numbers. Set its folder in the settings.";
     S.native = std::make_unique<NativePool>(S.meshes); S.files = std::make_unique<Service>(S.meshes, paths);
     Ask("shared", "", [](Reply& r) {      // same textures under other names, noise images
@@ -1967,14 +1970,18 @@ void DrawSettings() {
     ImGui::SetNextWindowSize(ImVec2(760, 0), ImGuiCond_Appearing);
     if (ImGui::BeginPopupModal("RPF9 settings", nullptr)) {
         ImGui::PushTextWrapPos(0);
-        ImGui::TextColored(C_DIM, "Encrypted files are opened with the game's own program file and your key files. OpenVI's README says how those are recovered (find_keybank, cryptfind, rpf9_roles).");
+        const bool crypt = crypt::Ready();
+        if (!crypt) ImGui::TextColored(C_DIM, "Two things come from OpenVI (github.com/PhialsBasement/OpenVI): its data folder with the lists of names, and the archives' tables of contents, which its rpf9_nested.py puts into %s.", Utf8(NativeMeshes::TocDir()).c_str());
+        else ImGui::TextColored(C_DIM, "Encrypted files are opened with the game's own program file and your key files. OpenVI's README says how those are recovered (find_keybank, cryptfind, rpf9_roles).");
         ImGui::PopTextWrapPos();
         auto field = [](const char* label, char* buf) { ImGui::TextColored(C_DIM, "%s", label); ImGui::SetNextItemWidth(-1); ImGui::PushID(label); ImGui::InputText("##", buf, 512); ImGui::PopID(); };
         field("Lists of names (OpenVI's data folder, holds rpf9_names.tsv)", S.sLists);
         field("Game folder (RPF9_GAME, holds the .rpf files)", S.sGame);
+        if (crypt) {
         field("Game executable (RPF9_EXE)", S.sExe);
         field("Key packages (RPF9_KEYBANK)", S.sKeybank);
         field("Crypt config (RPF9_CRYPT_CFG)", S.sCrypt);
+        }
         ImGui::Spacing();
         if (ImGui::Button("Save and restart")) {
             auto& b = S.cfg.b;

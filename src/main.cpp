@@ -949,7 +949,7 @@ static void DrawFrame() {
             ImGui::EndMenu();
         }
         if (ImGui::BeginMenu("Help")) {
-            ImGui::TextColored(C_ACC, "LeonidaWalker");
+            ImGui::TextColored(C_ACC, "LeonidaWalker 0.1.0");
             ImGui::TextColored(C_DIM, "Map, model and texture explorer. Unofficial: not connected to Rockstar Games or Take-Two.");
             ImGui::TextColored(C_DIM, "Contains no game files; needs your own copy of the game.");
             ImGui::Separator();

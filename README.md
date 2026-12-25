@@ -59,6 +59,11 @@ it is not connected to CodeWalker and uses none of its code.
 It is a viewer. It cannot edit or write game files. Clouds, traffic and people are not drawn, and some effects are stand-ins; the
 [technical notes](docs/TECHNICAL.md) say which.
 
+## Download
+
+Ready-made for Windows on the [releases page](https://github.com/Atlantic1929/LeonidaWalker/releases): unpack the zip into a folder you can write to and start
+`LeonidaWalker.exe`. It is not signed, so Windows may warn before the first start. What it needs besides is listed next.
+
 ## Requirements
 
 - Windows 10 or 11 (64-bit) and a Direct3D 11 graphics card. 8 GB of video memory is what it was made on (RTX 4070 Laptop, 32 GB of RAM). Ray traced
