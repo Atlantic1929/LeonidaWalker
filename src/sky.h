@@ -24,7 +24,7 @@ public:
     };
     static const int kW = 256, kH = 108;    // the sky picture: azimuth x elevation (finer towards the horizon)
 
-    void Load(const json::Value& v);        // reply of the bridge's "timecycle"
+    void Load(const json::Value& v);        // timecycle_files::Weathers
     const std::vector<std::string>& names() const { return names_; }
     // A timecycle modifier: settings laid over the weather's while it holds. Rooms name theirs
     struct Modifier { std::string name; std::map<std::string, float> v; };

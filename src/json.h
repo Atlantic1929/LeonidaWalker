@@ -1,4 +1,4 @@
-// Küçük JSON okuyucu/yazıcı: OpenVI köprüsünün yanıtları için yeterli kadar.
+// A small JSON reader and writer.
 #pragma once
 #include <cstdint>
 #include <cstdio>
@@ -37,6 +37,8 @@ struct Value {
     int i32(int def = 0) const { return type == Number ? (int)n : def; }
     bool boolean(bool def = false) const { return type == Bool ? b : type == Number ? n != 0 : def; }
 };
+
+void Write(const Value& v, std::string& out);      // (native_mesh.cpp)
 
 class Parser {
 public:

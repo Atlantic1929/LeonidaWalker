@@ -188,7 +188,7 @@ std::unordered_set<uint64_t> normals;             // AsNormal
 
 void DecodeLoop() {
     // Loading keeps every core busy. At the drawing's own priority it took the turns of the drawing and of the graphics driver: the
-    // card stood idle and frames took up to a second. The bridge's processes are held back the same way (bridge.cpp)
+    // card stood idle and frames took up to a second.
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST);
     for (;;) {
         uint64_t hash;

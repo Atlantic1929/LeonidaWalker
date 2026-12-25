@@ -64,8 +64,10 @@ It is a viewer. It cannot edit or write game files. Clouds, traffic and people a
 - Windows 10 or 11 (64-bit) and a Direct3D 11 graphics card. 8 GB of video memory is what it was made on (RTX 4070 Laptop, 32 GB of RAM). Ray traced
   shadows need DXR 1.1 and can be switched off.
 - Your own copy of the game.
-- For everything but texture packs: Python 3 and a checkout of [OpenVI](https://github.com/PhialsBasement/OpenVI), set up as its README says.
-  It reads the archives; it is a separate project, not part of this repository. Without it the **TTPF textures** mode still works.
+- For everything but texture packs: a checkout of [OpenVI](https://github.com/PhialsBasement/OpenVI), set up as its README says. Two things come from it:
+  the lists of names (its `data` folder), and the archives' tables of contents, which are encrypted: run its `rpf9_nested.py ARCHIVE "$RPF9_TOC_DIR/<archive name>"`
+  once per archive (they go to `~/.cache/openvi/toc`). This repository has nothing that decrypts, and no keys. After that no Python runs any more.
+  Without OpenVI the **TTPF textures** mode still works.
 
 ## Build
 
@@ -80,10 +82,10 @@ This makes `LeonidaWalker.exe`, which needs no further DLLs. Without `cargo` it 
 ## Run
 
 - `LeonidaWalker.exe` opens texture packs: **Open file**, **Open folder**, or drop them on the window.
-- **RPF9 archives (OpenVI)**, **World** and **Model** are in the top-right corner. Set the paths once in **RPF9 > Settings**.
+- **RPF9 archives**, **World** and **Model** are in the top-right corner. Set the paths once in **RPF9 > Settings**.
 - `LeonidaWorld.cmd` opens the world directly.
 
-The first start of the whole map builds an index (about 7 minutes, some 6 GB of memory); interiors take another 5 to 6 minutes once. Both are kept in
+The first start of the whole map builds an index with its interiors and lamps (under a minute, some 6 GB on the disk). It is kept in
 `~/.cache/openvi/world/`.
 
 | World controls | |
@@ -101,9 +103,15 @@ If it stutters, switch off **RT shadows** and close other programs that use vide
 [docs/TECHNICAL.md](docs/TECHNICAL.md) has the file formats, material rules, what is still a stand-in, and the testing options. Some comments in the source are
 in Turkish.
 
+## Thanks
+
+Much of what reads the archives here (tables of contents, models, textures, PSO files and other formats) is a C++ port of
+**[OpenVI](https://github.com/PhialsBasement/OpenVI)** by Phial, published with the author's kind permission. The world view and its materials
+were built on top of it.
+
 ## Licence
 
 [MIT](LICENSE). Included third-party code keeps its own licence: Dear ImGui (MIT, `third_party/imgui/LICENSE.txt`) and bcpack-rs (MIT or
-Apache-2.0, with further notices in `third_party/bcpack-rs`).
+Apache-2.0, with further notices in `third_party/bcpack-rs`). Parts derived from OpenVI and from AMD's addrlib: [NOTICES.md](NOTICES.md).
 
 Grand Theft Auto and all related names are trademarks of their owners.

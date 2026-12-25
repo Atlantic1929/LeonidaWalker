@@ -1,4 +1,4 @@
-// RPF9 arşiv gezgini: OpenVI köprüsü üzerinden ağaç, önizleme, dokular ve 3D model görüntüleme.
+// The game's archives: tree, previews, textures and models; the world and the model viewer. The files are read by service.h and native_mesh.h.
 #include "app_common.h"
 #include "rt_shadow.h"
 extern std::string g_gpuName, g_apiName;
@@ -19,7 +19,11 @@ extern std::string g_gpuName, g_apiName;
 #include <unordered_map>
 
 #include "atlas.h"
-#include "bridge.h"
+#include "service.h"
+#include "crypt.h"
+#include "native_mesh.h"
+#include "timecycle_files.h"
+#include "world_index.h"
 #include <memory>
 #include <thread>
 #include "mesh_view.h"
@@ -46,7 +50,7 @@ const char* kDefaultTile = "levels/levels/americas/map/terrain/n01_e01_n04_e04;l
 const char* kLodLevelNames[] = {"HD", "LOD", "SLOD1", "SLOD2", "SLOD3", "SLOD4", "instances", "?"};
 
 struct Node {
-    int bid = -1;                // köprüdeki düğüm kimliği
+    int bid = -1;                // its number at the service (service.h)
     std::string label, path, type, alias;   // alias: kaynağın kendi içindeki adı (ad hash'i bilinmeyenlerde)
     int kind = K_MEMBER;
     int64_t size = -1;
@@ -69,21 +73,18 @@ struct Preview {
 };
 
 struct Settings {
-    BridgeSettings b;
+    struct { std::wstring lists, game, exe, keybank, cryptCfg; } b;      // lists: the folder with OpenVI's lists of names
     std::wstring file;
-    int loadThreads = 0;       // world models decoded by this many Python processes at once (0: chosen from the CPU)
+    int loadThreads = 0;       // world models read by this many threads at once (0: chosen from the CPU)
 };
 int DefaultLoadThreads() { return std::clamp((int)std::thread::hardware_concurrency() / 2, 1, 8); }
 
 struct State {
     std::wstring exeDir;
     Settings cfg;
-    Bridge bridge;
-    // world model loaders: the main bridge (0) and extra bridge processes (1..), each decoding models on its own core
-    std::vector<std::unique_ptr<Bridge>> loaders;
-    std::vector<std::future<std::unique_ptr<Bridge>>> loadersStarting;
+    std::unique_ptr<Service> files; std::shared_ptr<NativeMeshes> meshes; std::string filesError;      // files: null when it could not start
     std::future<std::function<void()>> worldBuild;         // the map being put together; what to do with it on the main thread
-    std::vector<std::vector<int>> loaderModels;      // models asked of each loader (0 = main bridge), not answered yet
+    std::unique_ptr<struct NativePool> native; int nativeDone = 0, nativeFailed = 0;       // the threads that read the world's models
     bool started = false;
     std::vector<Node> nodes;
     std::vector<int> roots;
@@ -109,10 +110,12 @@ struct State {
     char hexGo[24] = ""; int hexJump = -1;
     std::string status;
     bool settingsOpen = false;
-    char sPython[512], sScript[512], sOpenvi[512], sGame[512], sExe[512], sKeybank[512], sCrypt[512];
+    char sLists[512], sGame[512], sExe[512], sKeybank[512], sCrypt[512];
     // komut satırı testleri
     std::wstring cmdOpen; int cmdTab = -1, cmdLod = 0;
     // world
+    struct FromFile { std::future<Reply> f; std::function<void(Reply&)> done; }; std::vector<FromFile> fromFiles;      // small things made from the game's files
+    std::future<Reply> worldIndex; world_index::Progress worldSteps; std::function<void(Reply&)> worldIndexed;
     WorldView world; bool worldInit = false, worldLoading = false, worldAuto = false;
     struct TileInfo { std::string name; float mn[2], mx[2]; int maps; bool sel; };
     std::vector<TileInfo> tiles; bool tilesAsked = false, tilesOpen = false;
@@ -127,10 +130,29 @@ struct State {
     std::vector<ModelPart> mvParts; std::vector<int> mvLods; std::vector<std::string> mvDrawables, mvTexts;
     int mvLod = 0, mvLodShown = 0, mvSample = 0, mvBoards = 0, mvHidden = 0, mvGen = 0, mvLoading = 0; bool mvStandins = false, mvAuto = false;
     std::string mvErr; float mvMin[3] = {}, mvMax[3] = {}; size_t mvVerts = 0, mvTris = 0;
-    std::string mvSign;      // texts of the entity picked in the world view (JSON), until the bridge has found them
+    std::string mvSign;      // texts of the entity picked in the world view (JSON), until the service has found them
     bool mvCamSet = false; float mvCam[6] = {110, -12, 0};      // command line: yaw, pitch, distance (0: fit), point looked at
 };
 State S;
+
+// Threads that read the world's models (native_mesh.h). They stay behind the drawing thread
+struct NativePool {
+    struct Job { int gen, model, drawable; std::string path, sign; };
+    struct Done { int gen, model, lod = 0; bool ok = false; std::vector<WorldPart> parts; };
+    explicit NativePool(std::shared_ptr<NativeMeshes> m) : meshes(std::move(m)) {}
+    ~NativePool() { { std::lock_guard<std::mutex> l(m); quit = true; jobs.clear(); } cv.notify_all(); for (auto& t : threads) t.join(); }
+    void Threads(int n) {
+        { std::lock_guard<std::mutex> l(m); limit = n; }
+        while ((int)threads.size() < n) threads.emplace_back([this, k = (int)threads.size()] { Loop(k); });
+        cv.notify_all();
+    }
+    int Room() { std::lock_guard<std::mutex> l(m); return limit * 2 - (int)jobs.size() - busy - (int)done.size(); }
+    void Add(Job j) { { std::lock_guard<std::mutex> l(m); jobs.push_back(std::move(j)); } cv.notify_all(); }
+    bool Next(Done& d) { std::lock_guard<std::mutex> l(m); if (done.empty()) return false; d = std::move(done.front()); done.pop_front(); return true; }
+private:
+    void Loop(int k);
+    std::shared_ptr<NativeMeshes> meshes; std::vector<std::thread> threads; std::mutex m; std::condition_variable cv; std::deque<Job> jobs; std::deque<Done> done; int limit = 0, busy = 0; bool quit = false;
+};
 
 void PushMono() { if (MonoFont()) ImGui::PushFont(MonoFont(), ImGui::GetStyle().FontSizeBase - 2.5f); }
 void PopMono() { if (MonoFont()) ImGui::PopFont(); }
@@ -157,8 +179,7 @@ void LoadSettings() {
     fs::path exe = S.exeDir, up = exe.parent_path();
     S.cfg.file = (exe / L"rpf9_settings.ini").wstring();
     // varsayılanlar: ortam değişkenleri, sonra exe'nin yanındaki klasörler
-    b.script = FirstExisting({exe / L"scripts" / L"openvi_bridge.py", up / L"scripts" / L"openvi_bridge.py"});
-    b.openvi = FirstExisting({exe / L"OpenVI", up / L"OpenVI"});
+    b.lists = EnvW(L"OPENVI_DIR"); if (!b.lists.empty()) b.lists = (fs::path(b.lists) / L"data").wstring(); else b.lists = FirstExisting({exe / L"names", up / L"names", exe / L"OpenVI" / L"data", up / L"OpenVI" / L"data"});
     b.game = EnvW(L"RPF9_GAME");
     b.exe = EnvW(L"RPF9_EXE");
     b.keybank = EnvW(L"RPF9_KEYBANK"); if (b.keybank.empty()) b.keybank = FirstExisting({up / L"openvi_keys" / L"keybank", exe / L"openvi_keys" / L"keybank"});
@@ -169,7 +190,7 @@ void LoadSettings() {
         if (!line.empty() && line.back() == '\r') line.pop_back();
         size_t eq = line.find('='); if (eq == std::string::npos || line[0] == '#') continue;
         std::string k = line.substr(0, eq); std::wstring v = Wide(line.substr(eq + 1));
-        if (k == "python") b.python = v; else if (k == "script") b.script = v; else if (k == "openvi") b.openvi = v;
+        if (k == "names") b.lists = v; else if (k == "openvi") b.lists = (fs::path(v) / L"data").wstring();          // (openvi: files of older versions)
         else if (k == "game") b.game = v; else if (k == "exe") b.exe = v; else if (k == "keybank") b.keybank = v; else if (k == "crypt_cfg") b.cryptCfg = v;
         else if (k == "load_threads") S.cfg.loadThreads = std::clamp(_wtoi(v.c_str()), 0, 64);
     }
@@ -178,15 +199,21 @@ void LoadSettings() {
 void SaveSettings() {
     auto& b = S.cfg.b;
     std::ofstream f{fs::path(S.cfg.file)};
-    f << "# LeonidaWalker - RPF9 (OpenVI) settings\n";
-    f << "python=" << Utf8(b.python) << "\nscript=" << Utf8(b.script) << "\nopenvi=" << Utf8(b.openvi) << "\ngame=" << Utf8(b.game)
+    f << "# LeonidaWalker - settings\n";
+    f << "names=" << Utf8(b.lists) << "\ngame=" << Utf8(b.game)
       << "\nexe=" << Utf8(b.exe) << "\nkeybank=" << Utf8(b.keybank) << "\ncrypt_cfg=" << Utf8(b.cryptCfg) << "\n";
     if (S.cfg.loadThreads > 0) f << "load_threads=" << S.cfg.loadThreads << "\n";
 }
 void CopyField(char* dst, const std::wstring& v) { strncpy_s(dst, 512, Utf8(v).c_str(), _TRUNCATE); }
 
-// ------------------------------------------------------------------ köprü
+// ------------------------------------------------------------------ the files
+// Asks the service; done runs on this thread
+void Ask(const std::string& cmd, const std::string& args, Service::Callback done, const std::string& tag = "") {
+    if (S.files) { S.files->Ask(cmd, args, std::move(done), tag); return; }
+    Reply r; r.error = S.filesError.empty() ? "the game's files are not open" : S.filesError; done(r);
+}
 void OpenPath(const std::string& path, int into);
+world_index::Paths IndexPaths();
 void ResetTree() {
     S.nodes.clear(); S.roots.clear(); S.rows.clear(); S.rowsDirty = true; S.sel = -1; S.results.clear(); S.searchMode = false;
     S.pv = Preview(); S.mesh.Clear(); S.tex.Release(); S.texFor = -1; S.meshFor = -1;
@@ -205,13 +232,17 @@ int AddNode(const json::Value& r, int parent) {
     S.nodes.push_back(std::move(n));
     return (int)S.nodes.size() - 1;
 }
-void StartBridge() {
-    ResetTree();
-    if (S.cfg.b.script.empty()) { S.status = "openvi_bridge.py not found; set its path in RPF9 > Settings."; return; }
-    S.started = true;
-    atlas::Start(S.cfg.b.game);
-    S.bridge.Start(S.cfg.b, (fs::path(S.exeDir) / L"openvi_bridge.log").wstring());
-    S.bridge.Request("shared", "", [](BridgeResponse& r) {      // same textures under other names, noise images
+void StartFiles() {
+    ResetTree(); S.started = true; S.native.reset(); S.files.reset(); S.meshes.reset(); S.filesError.clear();
+    crypt::Settings(S.cfg.b.exe, S.cfg.b.cryptCfg, S.cfg.b.keybank); atlas::Start(S.cfg.b.game);
+    std::error_code ec; const world_index::Paths paths = IndexPaths();
+    if (S.cfg.b.game.empty() || !fs::is_directory(S.cfg.b.game, ec)) { S.filesError = "The game folder is not set or not there. Choose it in the settings."; S.cmdOpen.clear(); return; }
+    try { S.meshes = std::make_shared<NativeMeshes>(paths); } catch (std::exception& e) { S.filesError = e.what(); return; }
+    if (S.meshes->files().List().empty()) { S.filesError = "No .rpf archives in " + Utf8(S.cfg.b.game); S.cmdOpen.clear(); S.meshes.reset(); return; }
+    if (!crypt::Ready()) S.status = "Encrypted files cannot be opened: unicorn.dll is missing or the program was built without third_party/rpf9crypt";
+    else if (!fs::exists(paths.names, ec)) S.status = "The list of names is missing (rpf9_names.tsv): files are shown by their numbers. Set its folder in the settings.";
+    S.native = std::make_unique<NativePool>(S.meshes); S.files = std::make_unique<Service>(S.meshes, paths);
+    Ask("shared", "", [](Reply& r) {      // same textures under other names, noise images
         if (!r.ok) { S.status = "Could not read the shared textures: " + r.error; return; }
         size_t n = (size_t)r.head["same"].i64(), at = n * 16;
         if (r.bin.size() < at) return;
@@ -226,7 +257,7 @@ void StartBridge() {
             at += len;
         }
     });
-    S.bridge.Request("roots", "", [](BridgeResponse& r) {
+    Ask("roots", "", [](Reply& r) {
         if (!r.ok) { S.status = "Could not list archives: " + r.error; return; }
         for (auto& row : r.head["rows"].arr) S.roots.push_back(AddNode(row, -1));
         S.rowsDirty = true;
@@ -241,7 +272,7 @@ void LoadChildren(int i) {
     Node& n = S.nodes[i];
     if (n.loaded || n.loading) return;
     n.loading = true;
-    S.bridge.Request("ls", "\"node\":" + std::to_string(n.bid), [i](BridgeResponse& r) {
+    Ask("ls", "\"node\":" + std::to_string(n.bid), [i](Reply& r) {
         if (i >= (int)S.nodes.size()) return;
         S.nodes[i].loading = false; S.nodes[i].loaded = true;
         if (!r.ok) { S.status = S.nodes[i].label + ": " + r.error; return; }
@@ -266,7 +297,7 @@ void SelectNode(int i) {
     if (i < 0 || i >= (int)S.nodes.size()) return;
     S.sel = i; S.scrollToSel = true;
     Node& n = S.nodes[i];
-    if (n.bid < 0) { OpenPath(n.path, i); return; }     // arama sonucu: önce köprüde düğüm aç
+    if (n.bid < 0) { OpenPath(n.path, i); return; }     // known by its path only
     int g = ++S.gen;
     S.pv = Preview(); S.pv.node = i; S.arrayLimit.clear();
     S.mesh.Clear(); S.meshFor = -1; S.meshErr.clear(); S.lod = 0;
@@ -274,7 +305,7 @@ void SelectNode(int i) {
     if (n.kind != K_MEMBER) return;
     S.pv.loading = true;
     std::string args = "\"node\":" + std::to_string(n.bid) + ",\"path\":" + json::Quote(n.path) + ",\"label\":" + json::Quote(n.label);
-    S.bridge.Request("preview", args, [g, i](BridgeResponse& r) {
+    Ask("preview", args, [g, i](Reply& r) {
         if (g != S.gen) return;
         Preview& p = S.pv; p.loading = false;
         if (!r.ok) { p.error = r.error; S.forceTab = T_INFO; return; }
@@ -296,7 +327,7 @@ void SelectNode(int i) {
     }, "preview");
 }
 void OpenPath(const std::string& path, int into) {
-    S.bridge.Request("open_path", "\"path\":" + json::Quote(path), [path, into](BridgeResponse& r) {
+    Ask("open_path", "\"path\":" + json::Quote(path), [path, into](Reply& r) {
         if (!r.ok) { S.status = "Could not open: " + r.error; return; }
         int i = into;
         if (i < 0 || i >= (int)S.nodes.size()) { i = AddNode(r.head["row"], -1); S.nodes[i].depth = 0; }
@@ -315,7 +346,7 @@ void RequestMesh() {
     if (S.meshFor == S.pv.node * 64 + S.lod || S.meshLoading) return;
     S.meshLoading = true; S.meshErr.clear();
     int g = S.gen, key = S.pv.node * 64 + S.lod;
-    S.bridge.Request("mesh", "\"node\":" + std::to_string(S.nodes[S.pv.node].bid) + ",\"lod\":" + std::to_string(S.lod), [g, key](BridgeResponse& r) {
+    Ask("mesh", "\"node\":" + std::to_string(S.nodes[S.pv.node].bid) + ",\"lod\":" + std::to_string(S.lod), [g, key](Reply& r) {
         S.meshLoading = false;
         if (g != S.gen) { RequestMesh(); return; }
         S.meshFor = key;
@@ -349,7 +380,7 @@ void RequestTexture() {
     if (S.texFor == p.node * 4096 + S.texSel) return;
     S.texLoading = true; S.texErr.clear();
     int g = S.gen, key = p.node * 4096 + S.texSel, idx = p.textures[std::clamp(S.texSel, 0, (int)p.textures.size() - 1)].index;
-    S.bridge.Request("texture", "\"node\":" + std::to_string(S.nodes[p.node].bid) + ",\"index\":" + std::to_string(idx), [g, key](BridgeResponse& r) {
+    Ask("texture", "\"node\":" + std::to_string(S.nodes[p.node].bid) + ",\"index\":" + std::to_string(idx), [g, key](Reply& r) {
         S.texLoading = false;
         if (g != S.gen || key != S.pv.node * 4096 + S.texSel) { RequestTexture(); return; }
         S.texFor = key;
@@ -375,7 +406,7 @@ void ExtractRaw() {
     Node& n = S.nodes[S.pv.node];
     std::wstring out = SaveDialog(Wide(n.label), L"All files\0*.*\0", L"");
     if (out.empty()) return;
-    S.bridge.Request("extract", "\"node\":" + std::to_string(n.bid) + ",\"out\":" + json::Quote(Utf8(out)), [out](BridgeResponse& r) {
+    Ask("extract", "\"node\":" + std::to_string(n.bid) + ",\"out\":" + json::Quote(Utf8(out)), [out](Reply& r) {
         S.status = r.ok ? "Extracted: " + Utf8(out) + " (" + FmtBytes(r.head["written"].i64()) + ")" : "Extract failed: " + r.error;
     });
 }
@@ -513,7 +544,7 @@ void DrawRows(const std::vector<int>& rows, bool tree) {
         std::string ids;
         for (int i : needType) { S.nodes[i].typeAsked = true; ids += (ids.empty() ? "" : ",") + std::to_string(S.nodes[i].bid); }
         std::map<int, int> back; for (int i : needType) back[S.nodes[i].bid] = i;
-        S.bridge.Request("types", "\"nodes\":[" + ids + "]", [back](BridgeResponse& r) {
+        Ask("types", "\"nodes\":[" + ids + "]", [back](Reply& r) {
             if (!r.ok) return;
             for (auto& [k, v] : r.head["types"].obj) {
                 auto it = back.find(atoi(k.c_str()));
@@ -525,9 +556,9 @@ void DrawRows(const std::vector<int>& rows, bool tree) {
 
 void RunSearch() {
     if (!S.search[0] || S.searching) return;
-    S.searching = true; S.searchMode = true; S.searchInfo = "Searching... (the first search builds the name index, ~10-30 s)";
+    S.searching = true; S.searchMode = true; S.searchInfo = "Searching... (the first search reads every name)";
     std::string q = S.search;
-    S.bridge.Request("search", "\"text\":" + json::Quote(q), [q](BridgeResponse& r) {
+    Ask("search", "\"text\":" + json::Quote(q), [q](Reply& r) {
         S.searching = false;
         if (!r.ok) { S.searchInfo = "Search error: " + r.error; return; }
         S.results.clear();
@@ -535,8 +566,7 @@ void RunSearch() {
             Node n; n.path = row["path"].str();
             size_t sl = n.path.rfind('/'); n.label = sl == std::string::npos ? n.path : n.path.substr(sl + 1);
             n.size = row["size"].isNum() ? row["size"].i64() : -1; n.version = row["version"].isNum() ? row["version"].i32() : -1;
-            n.kind = K_MEMBER; n.typeAsked = true; n.type = n.version >= 0 ? "res.v" + std::to_string(n.version) : "";
-            n.bid = -1;
+            n.kind = row["kind"].str() == "archive" ? K_ARCHIVE : K_MEMBER; if (n.kind == K_ARCHIVE) n.type = "rpf9"; n.bid = row["id"].i32(-1);
             S.nodes.push_back(std::move(n)); S.results.push_back((int)S.nodes.size() - 1);
         }
         char b[160]; snprintf(b, sizeof b, "\"%s\": %d results%s (%s names indexed)", q.c_str(), (int)S.results.size(),
@@ -546,14 +576,12 @@ void RunSearch() {
 }
 
 void DrawLeft() {
-    auto st = S.bridge.state();
-    if (st == Bridge::Failed) {
-        ImGui::PushTextWrapPos(0); ImGui::TextColored(C_BAD, "The OpenVI bridge is not running:\n%s", S.bridge.error().c_str()); ImGui::PopTextWrapPos();
+    if (!S.files) {
+        ImGui::PushTextWrapPos(0); ImGui::TextColored(C_BAD, "%s", S.filesError.c_str()); ImGui::PopTextWrapPos();
         if (ImGui::Button("Settings...")) S.settingsOpen = true;
-        ImGui::SameLine(); if (ImGui::Button("Retry")) StartBridge();
+        ImGui::SameLine(); if (ImGui::Button("Retry")) StartFiles();
         return;
     }
-    if (st == Bridge::Starting || st == Bridge::Off) { ImGui::TextColored(C_DIM, "Starting OpenVI (loading the name table)..."); return; }
 
     ImGui::SetNextItemWidth(-1);
     if (ImGui::InputTextWithHint("##q", "Search all archives (Enter): ambulance, vehicles_...", S.search, sizeof S.search, ImGuiInputTextFlags_EnterReturnsTrue)) RunSearch();
@@ -795,6 +823,32 @@ static int BatchKind(const std::string& nm, std::string& stem) {
     if (nm.compare(0, 5, "prop_") == 0 && nm.size() > 10 && nm.compare(nm.size() - 5, 5, "_slod") == 0) { stem = nm.substr(0, nm.size() - 5); return 2; }
     return 0;
 }
+// What stands in for x (its imposter, its batchlod) stands exactly where x does: the lodDist of the x at the very place of each stand-in
+// (0: none there). Taken from the whole map's largest x instead, one far-reaching x anywhere left gaps everywhere else.
+static std::vector<float> OwnReach(const std::vector<WorldEntity>& ents, const std::vector<int>& stemOf, const std::vector<char>& standIn) {
+    struct Rec { uint64_t key; uint32_t at; float lod; }; constexpr int kRounds = 2, kBuckets = 64; std::vector<float> own(ents.size(), 0.0f);
+    for (int round = 0; round < kRounds; round++) {              // in rounds, to need less memory
+        std::mutex join; std::vector<std::vector<std::vector<Rec>>> parts[2];
+        ParallelRanges(ents.size(), [&](size_t from, size_t to) {
+            std::vector<std::vector<Rec>> mine[2]; mine[0].resize(kBuckets); mine[1].resize(kBuckets);
+            for (size_t i = from; i < to; i++) {
+                const WorldEntity& e = ents[i]; if (e.model < 0 || stemOf[e.model] < 0) continue; const bool in = standIn[e.model]; if (in && !e.hasM) continue;
+                uint32_t b[3]; memcpy(b, &e.m[3], 4); memcpy(b + 1, &e.m[7], 4); memcpy(b + 2, &e.m[11], 4);
+                uint64_t h = (uint64_t)stemOf[e.model] + 1; for (uint32_t v : b) { h = (h ^ v) * 0x9E3779B97F4A7C15ull; h ^= h >> 29; }
+                if ((int)(h % kRounds) != round) continue; mine[in][(h >> 8) % kBuckets].push_back({h, (uint32_t)i, e.lodDist});
+            }
+            std::lock_guard<std::mutex> l(join); for (int k = 0; k < 2; k++) parts[k].push_back(std::move(mine[k]));
+        });
+        std::atomic<int> next{0}; std::vector<std::thread> pool;
+        auto work = [&] { for (int b; (b = next++) < kBuckets;) {
+            std::vector<Rec> x; for (auto& q : parts[0]) { x.insert(x.end(), q[b].begin(), q[b].end()); std::vector<Rec>().swap(q[b]); }
+            std::sort(x.begin(), x.end(), [](const Rec& a, const Rec& c) { return a.key != c.key ? a.key < c.key : a.lod > c.lod; });       // the farthest of two first
+            for (auto& q : parts[1]) for (auto& r : q[b]) { auto it = std::lower_bound(x.begin(), x.end(), r.key, [](const Rec& a, uint64_t k) { return a.key < k; }); if (it != x.end() && it->key == r.key) own[r.at] = it->lod; }
+        } };
+        for (int k = 0; k < std::clamp((int)std::thread::hardware_concurrency() / 2, 1, 12); k++) pool.emplace_back(work); for (auto& t : pool) t.join();
+    }
+    return own;
+}
 static void BatchLodBands(std::vector<WorldEntity>& ents, std::vector<WorldModel>& models) {
     auto base = [](const std::string& p) { size_t s = p.find_last_of('/'); return s == std::string::npos ? p : p.substr(s + 1); };
     auto ends = [](const std::string& s, const char* t) { size_t n = strlen(t); return s.size() > n && s.compare(s.size() - n, n, t) == 0; };
@@ -802,7 +856,14 @@ static void BatchLodBands(std::vector<WorldEntity>& ents, std::vector<WorldModel
     for (size_t i = 0; i < models.size(); i++) names[i] = base(models[i].path);
     std::vector<int> kind(models.size()); std::vector<std::string> stem(models.size());
     for (size_t i = 0; i < models.size(); i++) kind[i] = BatchKind(names[i], stem[i]);
-    std::unordered_map<std::string, float> reach, batchReach;     // model name -> largest lodDist of its users
+    std::vector<int> stemOf(models.size(), -1); std::vector<char> standIn(models.size(), 0), imposter(models.size(), 0);
+    {
+        std::unordered_map<std::string, int> ids;
+        for (size_t i = 0; i < models.size(); i++) { imposter[i] = ends(names[i], "_imposter"); if (!imposter[i] && kind[i] != 1) continue; standIn[i] = 1; stemOf[i] = ids.try_emplace(imposter[i] ? names[i].substr(0, names[i].size() - 9) : stem[i], (int)ids.size()).first->second; }
+        for (size_t i = 0; i < models.size(); i++) if (!standIn[i]) if (auto it = ids.find(names[i]); it != ids.end()) stemOf[i] = it->second;
+    }
+    const std::vector<float> own = OwnReach(ents, stemOf, standIn);
+    std::unordered_map<std::string, float> reach;                 // model name -> largest lodDist of its users
     std::vector<float> most(models.size(), -1.0f);
     std::mutex join;
     ParallelRanges(ents.size(), [&](size_t from, size_t to) {
@@ -813,26 +874,37 @@ static void BatchLodBands(std::vector<WorldEntity>& ents, std::vector<WorldModel
     });
     for (size_t i = 0; i < models.size(); i++) {
         if (most[i] < 0) continue;
-        float& r = kind[i] == 1 ? batchReach[stem[i]] : reach[names[i]];
+        float& r = reach[names[i]];
         r = std::max(r, most[i]);
     }
-    std::vector<float> nearOf(models.size(), 0.0f);
-    for (size_t i = 0; i < models.size(); i++) {
-        const std::string& pre = stem[i];
-        if (kind[i] == 1) {
-            auto it = reach.find(pre);
-            if (it != reach.end()) nearOf[i] = it->second;
-        } else if (kind[i] == 2) {
-            for (auto& [b, r] : batchReach) if (b.compare(0, pre.size(), pre) == 0) nearOf[i] = std::max(nearOf[i], r);
-            if (nearOf[i] <= 0) {                                  // no batchlod between it and the prop
-                auto it = reach.find(pre);
-                if (it != reach.end()) nearOf[i] = it->second;
-            }
+    std::vector<float> nearOf(models.size(), 0.0f); std::vector<std::vector<int>> before(models.size());        // the models a stand-in follows
+    {
+        std::unordered_map<std::string, std::vector<int>> called; for (size_t i = 0; i < models.size(); i++) if (most[i] >= 0 && kind[i] != 1) called[names[i]].push_back((int)i);
+        std::map<std::string, std::vector<int>> batches; for (size_t i = 0; i < models.size(); i++) if (most[i] >= 0 && kind[i] == 1) batches[stem[i]].push_back((int)i);
+        for (size_t i = 0; i < models.size(); i++) {
+            const std::string& pre = stem[i]; if (!kind[i] || most[i] < 0) continue;
+            if (kind[i] == 2) for (auto it = batches.lower_bound(pre); it != batches.end() && !it->first.compare(0, pre.size(), pre); ++it) before[i].insert(before[i].end(), it->second.begin(), it->second.end());
+            if (before[i].empty()) if (auto it = called.find(pre); it != called.end()) before[i] = it->second;        // no batchlod between it and the prop
+            for (int m : before[i]) nearOf[i] = std::max(nearOf[i], most[m]);
         }
     }
-    // x_imposter: a few flat cards standing in for the plant x far away. Each instance sits where an instance of x
-    // does and only carries its outer lodDist (e.g. 275 against x's 80): it starts where x ends, so its near limit
-    // is its own lodDist scaled by x's / its own (instance scale changes both alike).
+    // the farthest-reaching of them around (cells of 1 km), for the stand-ins that are not at the place of one
+    std::vector<char> asked(models.size(), 0); for (auto& b : before) for (int m : b) asked[m] = 1;
+    auto cellOf = [](int model, int cx, int cy) { return (uint64_t)(uint32_t)model << 32 | (uint64_t)(uint16_t)cx << 16 | (uint16_t)cy; };
+    auto at = [](float v) { return (int)floorf(v / 1024); };
+    std::unordered_map<uint64_t, float> around;
+    ParallelRanges(ents.size(), [&](size_t from, size_t to) {
+        std::unordered_map<uint64_t, float> mine; uint64_t last = ~0ull; float* r = nullptr;       // (neighbours in the list are mostly of one cell)
+        for (size_t i = from; i < to; i++) { const WorldEntity& e = ents[i]; if (e.model < 0 || !asked[e.model]) continue; const uint64_t k = cellOf(e.model, at(e.px()), at(e.py())); if (k != last) { r = &mine[k]; last = k; } *r = std::max(*r, e.lodDist); }
+        std::lock_guard<std::mutex> l(join); for (auto& [k, v] : mine) { float& r = around[k]; r = std::max(r, v); }
+    });
+    auto nearby = [&](const WorldEntity& e, std::unordered_map<uint64_t, float>& known) {
+        const int cx = at(e.px()), cy = at(e.py()); auto [it, fresh] = known.try_emplace(cellOf(e.model, cx, cy), 0.0f); if (!fresh) return it->second; float r = 0;
+        for (int m : before[e.model]) for (int dx = -1; dx <= 1; dx++) for (int dy = -1; dy <= 1; dy++) if (auto q = around.find(cellOf(m, cx + dx, cy + dy)); q != around.end()) r = std::max(r, q->second);
+        return it->second = r > 0 ? r : nearOf[e.model];
+    };
+    // x_imposter: a few flat cards standing in for the plant x far away, each exactly where an x is: it starts where that x ends.
+    // The few without one: their own lodDist scaled by x's / the imposter's.
     std::vector<float> impRatio(models.size(), 0.0f);
     for (size_t i = 0; i < models.size(); i++) {
         const std::string& nm = names[i];
@@ -840,11 +912,11 @@ static void BatchLodBands(std::vector<WorldEntity>& ents, std::vector<WorldModel
         auto b = reach.find(nm.substr(0, nm.size() - 9)), me = reach.find(nm);
         if (b != reach.end() && me != reach.end() && me->second > 0) impRatio[i] = b->second / me->second;
     }
-    for (auto& e : ents) {
-        if (!e.hasM || e.model < 0 || impRatio[e.model] <= 0) continue;
-        float nearD = e.lodDist * impRatio[e.model];
-        if (nearD < e.lodDist) e.nearDist = nearD;
-    }
+    ParallelRanges(ents.size(), [&](size_t from, size_t to) { for (size_t i = from; i < to; i++) {
+        WorldEntity& e = ents[i]; if (!e.hasM || e.model < 0 || !imposter[e.model]) continue;
+        const float nearD = own[i] > 0 ? own[i] : e.lodDist * impRatio[e.model];
+        if (nearD > 0 && nearD < e.lodDist) e.nearDist = nearD;
+    } });
     for (size_t i = 0; i < models.size(); i++) models[i].batch = kind[i] != 0;
     // invisible helpers of the game: untextured shells for its global illumination, rain, effects, shadows and
     // collision (x_gi_proxy ...). Drawn, they cover the building they stand for. Other "proxy" models are real ones.
@@ -853,12 +925,11 @@ static void BatchLodBands(std::vector<WorldEntity>& ents, std::vector<WorldModel
     std::vector<char> helper(models.size(), 0);
     for (size_t i = 0; i < models.size(); i++)
         for (const char* h : kHelpers) if (names[i].find(h) != std::string::npos) { helper[i] = 1; break; }
-    for (auto& e : ents) if (e.model >= 0 && (size_t)e.model < helper.size() && helper[e.model]) e.model = -1;
-    for (auto& e : ents) {
-        if (!e.hasM || e.model < 0 || !models[e.model].batch) continue;
-        float nearD = nearOf[e.model] > 0 ? nearOf[e.model] : 0.3f * e.lodDist;
+    ParallelRanges(ents.size(), [&](size_t from, size_t to) { std::unordered_map<uint64_t, float> known; for (size_t i = from; i < to; i++) {
+        WorldEntity& e = ents[i]; if (e.model >= 0 && helper[e.model]) e.model = -1; if (!e.hasM || e.model < 0 || !models[e.model].batch) continue;
+        float nearD = own[i] > 0 ? own[i] : before[e.model].empty() ? 0 : nearby(e, known); if (nearD <= 0) nearD = 0.3f * e.lodDist;
         if (nearD < e.lodDist) e.nearDist = nearD;
-    }
+    } });
 }
 
 // testing aid: TTPF_START_LOG=<file> gets the seconds since the program's start at which each step of opening the map was done
@@ -870,34 +941,72 @@ static void StartLog(const char* what) {
     fprintf(f, "%6.2f  %s\n", t(n) - t(a), what); fflush(f);
 }
 
+world_index::Paths IndexPaths() {
+    const wchar_t* home = _wgetenv(L"USERPROFILE");
+    return {S.cfg.b.game, NativeMeshes::TocDir(), (fs::path(S.cfg.b.lists) / L"rpf9_names.tsv").wstring(), (fs::path(home ? home : L".") / L".cache" / L"openvi" / L"world").wstring()};
+}
+
+// Something the game's files hold, made on a thread by `make` and kept beside the index until the game changes
+void FromFiles(const char* name, const std::string& args, std::function<json::Value(rpf9::Archives&, const world_index::Paths&)> make, std::function<void(Reply&)> done) {
+    const world_index::Paths p = IndexPaths(); const std::string cmd = name;
+    auto f = std::async(std::launch::async, [p, cmd, args, make] {
+        Reply r;
+        try {
+            const fs::path file = fs::path(p.cache) / ("native_" + cmd + ".json"); const std::string stamp = world_index::Stamp(p) + " " + std::to_string(rpf9::Joaat(args));
+            { std::ifstream in(file, std::ios::binary); std::string s; if (in && std::getline(in, s) && s == stamp) { try { r.head = json::Parse(std::string(std::istreambuf_iterator<char>(in), {})); r.ok = true; return r; } catch (std::exception&) {} } }
+            rpf9::Archives a; a.Open(p.game, p.toc); a.Refresh(); r.head = make(a, p); r.ok = true;
+            std::string text = stamp + "\n"; json::Write(r.head, text); std::error_code ec; fs::create_directories(p.cache, ec);
+            const fs::path part = file.wstring() + L".part"; { std::ofstream o(part, std::ios::binary); o << text; o.close(); if (!o) return r; } fs::rename(part, file, ec);
+        } catch (std::exception& e) { r.ok = false; r.error = e.what(); }
+        return r;
+    });
+    S.fromFiles.push_back({std::move(f), [cmd, done](Reply& r) { if (!r.ok) { StartLog((cmd + ": " + r.error).c_str()); S.status = "Could not read the " + cmd + ": " + r.error; } done(r); }});
+}
+
+// The areas of the tiles in the field (metres; the names say them: n01_e01_n04_e04 = rows and columns of 512 m); none: the whole map
+struct Area { float lo[2], hi[2]; };
+std::vector<Area> ChosenAreas() {
+    std::vector<Area> o; std::string s = std::string(S.worldTile) + ";";
+    for (size_t at = 0, e; (e = s.find(';', at)) != std::string::npos; at = e + 1) {
+        std::string t = s.substr(at, e - at); while (!t.empty() && (t.back() == ' ' || t.back() == '/')) t.pop_back(); t = t.substr(t.rfind('/') + 1); char c[4]; int v[4];
+        if (sscanf(t.c_str(), "%1c%d_%1c%d_%1c%d_%1c%d", &c[0], &v[0], &c[1], &v[1], &c[2], &v[2], &c[3], &v[3]) != 8) continue; Area a;
+        for (int k = 0; k < 2; k++) { const bool up = c[1 - k] == 'n' || c[1 - k] == 'e'; a.lo[k] = (up ? v[1 - k] - 1 : -v[3 - k]) * 512.0f; a.hi[k] = (up ? v[3 - k] : 1 - v[1 - k]) * 512.0f; } o.push_back(a);
+    }
+    return o;
+}
+
 void LoadWorld(bool rebuild) {
-    StartLog("bridge ready");
+    StartLog("asked for the map");
     if (S.worldLoading) return;
     if (!S.worldTile[0]) snprintf(S.worldTile, sizeof S.worldTile, "%s", kDefaultTile);
     S.worldLoading = true; S.worldErr.clear(); S.worldGen++; S.worldInflight = 0;
-    for (auto& v : S.loaderModels) v.clear();
     int g = S.worldGen;
-    std::string args = "\"tile\":" + json::Quote(S.worldTile) + (rebuild ? ",\"rebuild\":true" : "");
     auto later = [] {       // what the map can do without for a moment: asked for after it
-    if (!S.world.HasWaterMap()) S.bridge.Request("world_water", "", [](BridgeResponse& r) {
+    if (!S.world.HasWaterMap()) Ask("world_water", "", [](Reply& r) {
         if (r.ok) S.world.SetWaterMap(r.bin.data(), r.bin.size(), (int)r.head["width"].i64(), (int)r.head["height"].i64());
     });
-    if (S.world.lamps.empty()) S.bridge.Request("lights", "", [](BridgeResponse& r) {      // (searched for once: about 6 minutes)
-        if (r.ok) S.world.lamps.Set(r.bin.data(), r.bin.size(), (size_t)r.head["lights"].i64(), (size_t)r.head["cuts"].i64());
-    });
-    if (S.world.rooms.empty()) S.bridge.Request("rooms", "", [](BridgeResponse& r) {      // (searched for once: about 40 s)
-        if (!r.ok) return;
-        auto& w = S.world; w.timecycle.modifiers.clear();
-        for (auto& m : r.head["mods"].arr) {
-            Sky::Modifier x; x.name = m["name"].str();
-            for (auto& [k, v] : m["v"].obj) x.v[k] = (float)v.num();
-            w.timecycle.modifiers.push_back(std::move(x));
-        }
-        w.rooms.resize(r.bin.size() / sizeof(WorldView::Room));
-        if (!w.rooms.empty()) memcpy(w.rooms.data(), r.bin.data(), w.rooms.size() * sizeof(WorldView::Room));
-    });
+    if (world_index::Lights l; S.world.lamps.empty() && world_index::ReadLights(IndexPaths(), l)) S.world.lamps.Set(l.data.data(), l.data.size(), l.lights, l.cuts);
+    if (world_index::Rooms q; S.world.rooms.empty() && world_index::ReadRooms(IndexPaths(), q) && !q.names.empty()) {
+        std::set<uint32_t> want; for (size_t i = 0; i < q.names.size(); i++) if (i % 3 < 2 && q.names[i]) want.insert(q.names[i]);
+        std::string list; for (uint32_t h : want) list += (list.empty() ? "" : ",") + std::to_string(h);
+        FromFiles("modifiers", "\"hashes\":[" + list + "]", [hashes = std::vector<uint32_t>(want.begin(), want.end())](rpf9::Archives& a, const world_index::Paths& p) { return timecycle_files::Modifiers(a, p.names, hashes); }, [q = std::move(q)](Reply& r) {
+            if (!r.ok) return;
+            auto& w = S.world; std::unordered_map<uint32_t, int> at; w.timecycle.modifiers.clear();
+            for (auto& m : r.head["mods"].arr) {
+                Sky::Modifier x; x.name = m["name"].str(); at[(uint32_t)m["hash"].i64()] = (int)w.timecycle.modifiers.size();
+                for (auto& [k, v] : m["v"].obj) x.v[k] = (float)v.num();
+                w.timecycle.modifiers.push_back(std::move(x));
+            }
+            static_assert(sizeof(WorldView::Room) == 80); const size_t n = q.names.size() / 3; w.rooms.resize(n);
+            for (size_t i = 0; i < n; i++) {
+                float f[20]; memcpy(f, &q.rows[i * 18], 72);
+                for (int k = 0; k < 2; k++) { auto it = at.find(q.names[i * 3 + k]); f[18 + k] = it == at.end() ? -1.0f : (float)it->second; }
+                memcpy((void*)&w.rooms[i], f, 80);
+            }
+        });
+    }
     };
-    if (S.world.timecycle.names().empty()) S.bridge.Request("timecycle", "", [](BridgeResponse& r) {
+    if (S.world.timecycle.names().empty()) FromFiles("timecycle", "", [](rpf9::Archives& a, const world_index::Paths&) { return timecycle_files::Weathers(a); }, [](Reply& r) {
         if (!r.ok) return;
         auto& w = S.world; w.timecycle.Load(r.head);
         char want[64] = "Sunny", t[16] = "";
@@ -906,14 +1015,14 @@ void LoadWorld(bool rebuild) {
         if (GetEnvironmentVariableA("TTPF_LOD", t, sizeof t)) w.lodScale = (float)atof(t);
         for (size_t i = 0; i < w.timecycle.names().size(); i++) if (!_stricmp(w.timecycle.names()[i].c_str(), want)) w.weather = (int)i;
     });
-    S.bridge.Request("world_tile", args, [g](BridgeResponse& reply) {
+    auto put = [g](Reply& reply) {
         if (g != S.worldGen) return;
         if (!reply.ok) { S.worldLoading = false; S.worldErr = reply.error; return; }
         // 27 million records: put together on threads, the window stays alive
-        auto kept = std::make_shared<BridgeResponse>(std::move(reply));
+        auto kept = std::make_shared<Reply>(std::move(reply));
         const bool turned = S.world.invertRot;
-        S.worldBuild = std::async(std::launch::async, [kept, g, turned]() -> std::function<void()> {
-        BridgeResponse& r = *kept;
+        S.worldBuild = std::async(std::launch::async, [kept, g, turned, areas = ChosenAreas()]() -> std::function<void()> {
+        Reply& r = *kept;
         StartLog("map's index came");
         std::vector<WorldModel> models;
         for (auto& m : r.head["models"].arr) {
@@ -923,7 +1032,7 @@ void LoadWorld(bool rebuild) {
         const size_t rec = 84;     // openvi_world.ENTITY: 17 floats + 4 ints
         const size_t irec = 80;    // openvi_world.INSTANCE: 12 + 1 + 6 floats + 1 int
         size_t n = (size_t)r.head["entities"].i64(), ni = (size_t)r.head["instances"].i64();
-        // the index comes as its cache file (mapped, read once) or, from older bridges, as the reply's data
+        // the index comes as its cache file (mapped, read once) or, as the reply's data
         struct Mapped {
             HANDLE fh = INVALID_HANDLE_VALUE, mh = nullptr; void* view = nullptr; size_t size = 0;
             void Open(const std::string& file) {
@@ -994,25 +1103,43 @@ void LoadWorld(bool rebuild) {
             if (e < n && m >= 0 && m < (int)models.size()) ents[e].model = m;
         }
         StartLog("records read");
+        size_t bulbAt = nrec;
+        if (!areas.empty()) {                        // only some tiles: what stands in them, and what stands for it from far away
+            std::vector<uint8_t> in(ents.size()); std::vector<int32_t> to(ents.size(), -1); size_t k = 0, nk = 0, bk = 0, ik = 0;
+            for (size_t i = 0; i < ents.size(); i++) for (auto& a : areas) if (ents[i].m[3] >= a.lo[0] && ents[i].m[3] < a.hi[0] && ents[i].m[7] >= a.lo[1] && ents[i].m[7] < a.hi[1]) in[i] = 1;
+            for (size_t i = 0; i < ents.size(); i++) if (in[i]) for (int p = ents[i].parent; p >= 0 && p < (int)ents.size() && in[p] != 2; p = ents[p].parent) in[p] = 2;
+            for (size_t i = 0; i < ents.size(); i++) {
+                if (i == nrec) bk = k; if (i == n) nk = k; if (!in[i]) continue; if (i >= nrec && i < n) bulbColour[k - bk] = bulbColour[i - nrec]; if (i >= n) ik++;
+                to[i] = (int32_t)k; if (i < n) src[k] = src[i]; ents[k++] = ents[i];
+            }
+            if (ents.size() == n) nk = k; bulbAt = bk; bulbColour.resize(nk - bk); src.resize(nk); ents.resize(k); for (auto& e : ents) e.children = 0;
+            for (auto& e : ents) if (e.parent >= 0) { e.parent = to[e.parent]; if (e.parent >= 0) ents[e.parent].children++; }
+            n = nk; ni = ik;
+        }
         BatchLodBands(ents, models);
         StartLog("distance bands");
         float mn[3], mx[3];
         for (int a = 0; a < 3; a++) { mn[a] = (float)r.head["min"][a].num(); mx[a] = (float)r.head["max"][a].num(); }
         if (r.head["area"].arr.size() == 2)          // home / outline: the tile itself, not every district map around it
             for (int a = 0; a < 2; a++) { mn[a] = (float)r.head["area"][0][a].num(); mx[a] = (float)r.head["area"][1][a].num(); }
+        for (size_t i = 0; i < areas.size(); i++) for (int a = 0; a < 2; a++) { mn[a] = i ? std::min(mn[a], areas[i].lo[a]) : areas[i].lo[a]; mx[a] = i ? std::max(mx[a], areas[i].hi[a]) : areas[i].hi[a]; }
         auto built = std::make_shared<WorldView>();
         built->invertRot = turned;
         built->SetWorld(std::move(ents), std::move(src), std::move(models), mn, mx);
-        built->bulbFirst = nrec; built->bulbs = std::move(bulbColour);
+        built->bulbFirst = bulbAt; built->bulbs = std::move(bulbColour);
         StartLog("tree and grid");
-        return [kept, built, g, n, ni, nx] {
+        return [kept, built, g, n, ni, nx, areas] {
         if (g != S.worldGen) return;
-        BridgeResponse& r = *kept;
+        Reply& r = *kept;
         S.world.Adopt(*built);
         StartLog("map there");
+        if (std::vector<effects::Placed> fx; S.meshes && effects::Read(IndexPaths(), fx)) {
+            std::vector<std::string> paths; std::vector<int> which; for (auto& m : r.head["models"].arr) { paths.push_back(m["path"].str()); which.push_back((int)m["drawable"].i64()); }
+            S.world.particles.Start(S.meshes); S.world.particles.Set(std::move(fx), std::move(paths), std::move(which));
+        }
         if (S.worldCamSet) S.world.SetCamera(S.worldCam[0], S.worldCam[1], S.worldCam[2], S.worldCam[3], S.worldCam[4]);
         std::string gfile = r.head["grass_file"].str();
-        if (!gfile.empty()) S.world.SetGrassFile(Wide(gfile));
+        if (!gfile.empty()) { S.world.SetGrassFile(Wide(gfile)); std::vector<float> boxes; for (auto& a : areas) boxes.insert(boxes.end(), {a.lo[0], a.lo[1], a.hi[0], a.hi[1]}); S.world.KeepGrass(boxes); }
         char t[160]; snprintf(t, sizeof t, "%zu entities, %zu instances, %zu models, %d maps%s", n, ni, S.world.models().size(),
                               (int)r.head["maps"].i64(), r.head["cached"].boolean() ? " (index from cache)" : "");
         S.worldInfo = t;
@@ -1023,42 +1150,19 @@ void LoadWorld(bool rebuild) {
         if (!ds.empty()) S.worldInfo += "\ndistricts: " + ds;
         };
         });
-    }, "world_tile");
-    later();
+    };
+    S.worldSteps.all = S.worldSteps.done = 0;
+    const world_index::Paths paths = IndexPaths(); std::error_code ec;
+    if (!S.files || !fs::exists(paths.names, ec)) { S.worldLoading = false; S.worldErr = !S.files ? S.filesError : "The list of names (rpf9_names.tsv) is missing: set its folder in the settings."; return; }
+    S.worldIndex = std::async(std::launch::async, [paths, rebuild]() -> Reply {
+        Reply r;
+        try { if (!rebuild) r = world_index::Kept(paths); if (!r.ok) r = world_index::Build(paths, &S.worldSteps); } catch (std::exception& e) { r = {}; r.error = e.what(); }
+        return r;
+    });
+    S.worldIndexed = [g, put, later](Reply& r) { if (g != S.worldGen) return; const bool ok = r.ok; put(r); if (ok) later(); };
 }
 
 int LoadThreads() { return g_loadThreadsArg > 0 ? g_loadThreadsArg : S.cfg.loadThreads > 0 ? S.cfg.loadThreads : DefaultLoadThreads(); }
-
-// Starts or stops extra loader processes so that main bridge + extras = the chosen number of threads.
-// A stopped loader's unanswered models are asked again (by another loader).
-void SyncLoaders() {
-    size_t want = (size_t)std::max(0, LoadThreads() - 1);
-    if (S.bridge.state() != Bridge::Ready) return;
-    S.loaderModels.resize(1 + std::max(want, S.loaders.size()));
-    while (S.loaders.size() > want) {
-        size_t k = S.loaders.size();          // loader k is S.loaders[k - 1]
-        S.loaders.back()->Stop(); S.loaders.pop_back();
-        for (int m : S.loaderModels[k]) { S.world.Unrequest(m); S.worldInflight--; }
-        S.loaderModels[k].clear();
-    }
-    // starting a process takes a third of a second: on threads of their own, four at a time (and only four until the map is
-    // there, as making its index needs the memory)
-    auto& starting = S.loadersStarting;
-    for (size_t i = 0; i < starting.size();) {
-        if (starting[i].wait_for(std::chrono::seconds(0)) != std::future_status::ready) { i++; continue; }
-        S.loaders.push_back(starting[i].get());
-        starting.erase(starting.begin() + (std::ptrdiff_t)i);
-    }
-    if (S.worldLoading) want = std::min(want, (size_t)4);
-    static int serial = 0;
-    while (S.loaders.size() + starting.size() < want && starting.size() < 4)
-        starting.push_back(std::async(std::launch::async, [s = S.cfg.b, log = (fs::path(S.exeDir) / (L"openvi_loader_" + std::to_wstring(serial++ % 64 + 1) + L".log")).wstring()] {
-            auto b = std::make_unique<Bridge>();
-            b->Start(s, log);
-            return b;
-        }));
-    S.loaderModels.resize(1 + std::max(want, S.loaders.size()));
-}
 
 static void WearSlider(WorldView& w) {
     ImGui::SetNextItemWidth(130);
@@ -1067,7 +1171,7 @@ static void WearSlider(WorldView& w) {
 }
 
 // the parts of a world_mesh reply; throws when the data does not match its description
-static std::vector<WorldPart> ParseParts(BridgeResponse& r) {
+static std::vector<WorldPart> ParseParts(Reply& r) {
     std::vector<WorldPart> parts;
     size_t off = 0; const uint8_t* b = r.bin.data(); size_t n = r.bin.size();
     auto take = [&](std::vector<float>& v, size_t count) {
@@ -1158,7 +1262,7 @@ static std::vector<WorldPart> ParseParts(BridgeResponse& r) {
         }
         if (off + nt * 12 > n) throw std::runtime_error("short index data");
         p.idx.resize(nt * 3); memcpy(p.idx.data(), b + off, nt * 12); off += nt * 12;
-        // the bridge says how many bytes it wrote: a mismatch means it sends fields this build does
+        // native_mesh.cpp says how many bytes it wrote: a mismatch means it sends fields this build does
         // not know (scripts newer than the exe), and reading on would turn the mesh into garbage
         if (pi["bytes"].i64() && (size_t)pi["bytes"].i64() != off - start)
             throw std::runtime_error("mesh layout mismatch: rebuild the viewer");
@@ -1167,38 +1271,40 @@ static std::vector<WorldPart> ParseParts(BridgeResponse& r) {
     return parts;
 }
 
-void PumpWorld() {
-    SyncLoaders();
-    const int perLoader = 2;                  // requests waiting at each loader (one decoding, one queued)
+void NativePool::Loop(int k) {
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
     for (;;) {
-        // the least busy ready loader
-        int best = -1; size_t bestN = perLoader;
-        for (size_t k = 0; k <= S.loaders.size(); k++) {
-            Bridge& b = k ? *S.loaders[k - 1] : S.bridge;
-            if (b.state() != Bridge::Ready || S.loaderModels[k].size() >= bestN) continue;
-            best = (int)k; bestN = S.loaderModels[k].size();
+        Job j;
+        {
+            std::unique_lock<std::mutex> l(m); cv.wait(l, [&] { return quit || (k < limit && !jobs.empty()); });
+            if (quit) return;
+            j = std::move(jobs.front()); jobs.pop_front(); busy++;
         }
-        if (best < 0) break;
-        int m = S.world.NextRequest();
-        if (m < 0) break;
-        auto& wm = S.world.models()[m];
-        S.worldInflight++;
-        S.loaderModels[best].push_back(m);
-        int g = S.worldGen;
-        std::string args = "\"path\":" + json::Quote(wm.path) + ",\"drawable\":" + std::to_string(wm.drawable) + ",\"lod\":0" + (wm.sign.empty() ? "" : ",\"sign\":" + json::Quote(wm.sign));
-        Bridge& b = best ? *S.loaders[best - 1] : S.bridge;
-        b.Request("world_mesh", args, [g, m, best](BridgeResponse& r) {
-            if (g != S.worldGen) return;
-            S.worldInflight--;
-            if (best < (int)S.loaderModels.size()) {
-                auto& v = S.loaderModels[best];
-                v.erase(std::remove(v.begin(), v.end(), m), v.end());
-            }
-            if (!r.ok) { S.world.OnFailed(m); return; }
-            std::vector<WorldPart> parts;
-            try { parts = ParseParts(r); } catch (...) { S.world.OnFailed(m); return; }
-            S.world.OnMesh(m, std::move(parts), (int)r.head["lod"].i64());
-        });
+        Done d; d.gen = j.gen; d.model = j.model;
+        try { Reply r = meshes->Mesh({j.path, j.drawable, 0, j.sign}); d.parts = ParseParts(r); d.lod = r.head["lod"].i32(); d.ok = true; } catch (std::exception& e) { d.parts.clear(); static const char* tell = getenv("TTPF_FAILED"); if (tell) { std::lock_guard<std::mutex> l(m); std::ofstream(tell, std::ios::app) << j.path << "\t" << j.drawable << "\t" << e.what() << "\n"; } }        // (testing aid)
+        std::lock_guard<std::mutex> l(m); busy--; done.push_back(std::move(d));
+    }
+}
+
+// models the program's own threads have read, some `ms` of them
+static double TakeNative(double ms) {
+    if (!S.native) return 0;
+    const auto t0 = std::chrono::steady_clock::now(); double took = 0; NativePool::Done d;
+    while (took < ms && S.native->Next(d)) {
+        if (d.gen != S.worldGen) continue;
+        if (d.ok) { S.worldInflight--; S.nativeDone++; S.world.OnMesh(d.model, std::move(d.parts), d.lod); } else { S.worldInflight--; S.nativeFailed++; S.world.OnFailed(d.model); }
+        took = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    }
+    return took;
+}
+
+void PumpWorld() {
+    if (!S.native) return;
+    S.native->Threads(LoadThreads());
+    for (int room = S.native->Room(); room > 0; room--) {
+        const int m = S.world.NextRequest(); if (m < 0) break;
+        auto& wm = S.world.models()[m]; S.worldInflight++;
+        S.native->Add({S.worldGen, m, wm.drawable, wm.path, wm.sign});
     }
 }
 
@@ -1260,8 +1366,8 @@ void DrawTilePicker() {
             LoadWorld(false);
         }
         if (ImGui::IsItemHovered())
-            ImGui::SetTooltip("Every terrain tile and city district. The first build takes about 20 minutes and\n"
-                              "about 3 GB of memory; then it loads from the cache. The viewer holds ~2 GB for it.");
+            ImGui::SetTooltip("Every terrain tile and city district. The first build takes about a minute; then it loads\n"
+                              "from the cache (6 GB on the disk). The viewer holds ~2 GB for it.");
         ImGui::SameLine();
         if (ImGui::Button("Clear")) for (auto& t : S.tiles) t.sel = false;
         ImGui::SameLine();
@@ -1280,7 +1386,7 @@ void OpenTilePicker() {
     if (!S.tiles.empty()) { mark(); return; }
     if (S.tilesAsked) return;
     S.tilesAsked = true;
-    S.bridge.Request("world_tiles", "", [mark](BridgeResponse& r) {
+    Ask("world_tiles", "", [mark](Reply& r) {
         S.tilesAsked = false;
         if (!r.ok) return;
         for (auto& t : r.head["tiles"].arr) {
@@ -1298,7 +1404,7 @@ void DrawWorld() {
     if (!S.worldTile[0]) snprintf(S.worldTile, sizeof S.worldTile, "%s", kDefaultTile);
     ImGui::AlignTextToFramePadding(); ImGui::TextColored(C_DIM, "Tile"); ImGui::SameLine();
     ImGui::SetNextItemWidth(380); ImGui::InputText("##tile", S.worldTile, sizeof S.worldTile);
-    ImGui::SameLine(); ImGui::BeginDisabled(S.worldLoading || S.bridge.state() != Bridge::Ready);
+    ImGui::SameLine(); ImGui::BeginDisabled(S.worldLoading || !S.files);
     if (ImGui::Button("Tiles...")) OpenTilePicker();
     if (ImGui::IsItemHovered()) ImGui::SetTooltip("Choose the terrain tiles to load on a map");
     ImGui::SameLine();
@@ -1307,7 +1413,7 @@ void DrawWorld() {
     if (ImGui::IsItemHovered()) ImGui::SetTooltip("Reads the tile's map data again instead of the cached index");
     ImGui::EndDisabled();
     static bool pickerEnv = GetEnvironmentVariableW(L"TTPF_OPEN_TILES", nullptr, 0) > 0;   // testing aid
-    if (pickerEnv && S.bridge.state() == Bridge::Ready && !w.empty()) { pickerEnv = false; OpenTilePicker(); }
+    if (pickerEnv && S.files && !w.empty()) { pickerEnv = false; OpenTilePicker(); }
     DrawTilePicker();
     ImGui::SameLine(); ImGui::TextColored(C_DIM, "LOD distance"); ImGui::SameLine(); ImGui::SetNextItemWidth(110);
     ImGui::SliderFloat("##lods", &w.lodScale, 0.25f, 4.0f, "x%.2f", ImGuiSliderFlags_Logarithmic);
@@ -1342,6 +1448,7 @@ void DrawWorld() {
     ImGui::SameLine(); ImGui::Checkbox("Water", &w.water);
     ImGui::SameLine(); ImGui::Checkbox("Decals", &w.decals);
     ImGui::SameLine(); ImGui::Checkbox("Grass", &w.grass);
+    ImGui::SameLine(); ImGui::Checkbox("Particles", &w.particlesOn);
     if (ImGui::IsItemHovered()) ImGui::SetTooltip("Grass, weeds and ground litter from the maps' grass batches,\nfaded out at the batches' own distances");
     ImGui::SameLine(); ImGui::Checkbox("Normal maps", &w.normalMaps); ImGui::SameLine(); ImGui::Checkbox("Detail", &w.detail);
     ImGui::SameLine(); WearSlider(w);
@@ -1357,10 +1464,7 @@ void DrawWorld() {
         if (ImGui::SliderInt("##loadthreads", &lt, 1, maxT, "Load threads %d")) { S.cfg.loadThreads = lt; g_loadThreadsArg = 0; }
         if (ImGui::IsItemDeactivatedAfterEdit()) SaveSettings();
         if (ImGui::IsItemHovered()) {
-            int ready = S.bridge.state() == Bridge::Ready;
-            for (auto& b : S.loaders) ready += b->state() == Bridge::Ready;
-            ImGui::SetTooltip("Models are decoded by this many Python processes at once (%d ready, %d CPU threads).\n"
-                              "Each one past the first is a separate process and needs its own memory (about 300-500 MB).", ready, (int)std::thread::hardware_concurrency());
+            ImGui::SetTooltip("Models are read by this many threads at once (%d CPU threads).\n%d read so far, %d could not be read.", (int)std::thread::hardware_concurrency(), S.nativeDone, S.nativeFailed);
         }
     }
     if (ImGui::IsItemHovered()) ImGui::SetTooltip("Blend soft-alpha parts (stains, puddles, tyre marks) over the ground instead of cutting them");
@@ -1377,6 +1481,7 @@ void DrawWorld() {
         std::string msg = S.worldLoading ? "Indexing the tile and the city districts over it... (the first time takes several minutes; later loads use the cache)"
                         : !S.worldErr.empty() ? "Could not load the tile: " + S.worldErr
                         : "Press Load to stream this tile's map. Models are placed from the tile's map data (pres.v73).";
+        if (const int all = S.worldSteps.all; S.worldLoading && all) msg = "Making the map's index (once for this version of the game): file " + std::to_string((int)S.worldSteps.done) + " of " + std::to_string(all);
         CenterMessage(dl, p0, sz, msg, S.worldErr.empty() ? IM_COL32(200, 205, 215, 255) : IM_COL32(230, 100, 107, 255));
         return;
     }
@@ -1481,7 +1586,7 @@ static void ModelLoad(bool reframe) {
     S.mvLoading++; S.mvErr.clear();
     std::string args = "\"path\":" + json::Quote(S.mvModel.path) + ",\"drawable\":" + std::to_string(S.mvModel.drawable) + ",\"lod\":" + std::to_string(S.mvLod) +
                        (S.mvSign.empty() ? "" : ",\"sign\":" + json::Quote(S.mvSign)) + ",\"sample\":" + std::to_string(S.mvSample) + ",\"text\":" + json::Quote(S.mvText) + (S.mvStandins ? ",\"standins\":true" : "");
-    S.bridge.Request("model_mesh", args, [g, reframe](BridgeResponse& r) {
+    Ask("model_mesh", args, [g, reframe](Reply& r) {
         S.mvLoading--;
         if (g != S.mvGen) return;
         S.mvParts.clear(); S.mvLods.clear(); S.mvDrawables.clear(); S.mvTexts.clear(); S.mvVerts = S.mvTris = 0;
@@ -1534,7 +1639,7 @@ static void ModelOpen(const State::ModelRow& row, const std::string& sign = "") 
 static void ModelFind(bool openFirst) {
     if (!S.mvFind[0] || S.mvFinding) return;
     S.mvFinding = true; S.mvOpenFirst = openFirst; S.mvFound = "Searching...";
-    S.bridge.Request("model_find", "\"text\":" + json::Quote(S.mvFind) + (S.mvAll ? ",\"all\":true" : ""), [](BridgeResponse& r) {
+    Ask("model_find", "\"text\":" + json::Quote(S.mvFind) + (S.mvAll ? ",\"all\":true" : ""), [](Reply& r) {
         S.mvFinding = false; S.mvRows.clear();
         if (!r.ok) { S.mvFound = "Search error: " + r.error; return; }
         for (auto& row : r.head["rows"].arr) S.mvRows.push_back({row["name"].str(), row["path"].str(), row["drawable"].i32(-1)});
@@ -1625,7 +1730,7 @@ static void DrawModelList() {
     ImGui::SetNextItemWidth(-60);
     bool go = ImGui::InputTextWithHint("##mfind", "name or full path", S.mvFind, sizeof S.mvFind, ImGuiInputTextFlags_EnterReturnsTrue);
     ImGui::SameLine();
-    ImGui::BeginDisabled(S.bridge.state() != Bridge::Ready || S.mvFinding);
+    ImGui::BeginDisabled(!S.files || S.mvFinding);
     if (ImGui::Button("Find") || go) { bool path = strchr(S.mvFind, '/') != nullptr; if (path) { S.mvLod = S.mvSample = 0; S.mvText[0] = 0; } ModelFind(path); }
     ImGui::EndDisabled();
     ImGui::Checkbox("Search every archive", &S.mvAll);
@@ -1749,6 +1854,7 @@ void DrawRight() {
             }
         } else ImGui::TextColored(C_DIM, "outside");
         ImGui::Text("%d lamps in view (%.1f ms)", w.lamps.lit, w.lamps.ms);
+    if (w.particles.emitters) ImGui::TextUnformatted((std::to_string(w.particles.alive) + " particles from " + std::to_string(w.particles.emitters) + " emitters (" + std::to_string(w.particles.ms).substr(0, 4) + " ms)").c_str());
         ImGui::TextColored(C_DIM, "sky computed in %.0f ms", w.timecycle.ms);
         SectionTitle("WORLD");
         ImGui::TextWrapped("%s", S.worldTile);
@@ -1854,19 +1960,17 @@ void DrawRight() {
 void DrawSettings() {
     if (S.settingsOpen) {
         auto& b = S.cfg.b;
-        CopyField(S.sPython, b.python); CopyField(S.sScript, b.script); CopyField(S.sOpenvi, b.openvi); CopyField(S.sGame, b.game);
+        CopyField(S.sLists, b.lists); CopyField(S.sGame, b.game);
         CopyField(S.sExe, b.exe); CopyField(S.sKeybank, b.keybank); CopyField(S.sCrypt, b.cryptCfg);
         ImGui::OpenPopup("RPF9 settings"); S.settingsOpen = false;
     }
     ImGui::SetNextWindowSize(ImVec2(760, 0), ImGuiCond_Appearing);
     if (ImGui::BeginPopupModal("RPF9 settings", nullptr)) {
         ImGui::PushTextWrapPos(0);
-        ImGui::TextColored(C_DIM, "RPF9 archives are opened with OpenVI. Keys are recovered from the game's own executable (OpenVI README: find_keybank, cryptfind, rpf9_roles).");
+        ImGui::TextColored(C_DIM, "Encrypted files are opened with the game's own program file and your key files. OpenVI's README says how those are recovered (find_keybank, cryptfind, rpf9_roles).");
         ImGui::PopTextWrapPos();
         auto field = [](const char* label, char* buf) { ImGui::TextColored(C_DIM, "%s", label); ImGui::SetNextItemWidth(-1); ImGui::PushID(label); ImGui::InputText("##", buf, 512); ImGui::PopID(); };
-        field("Python (path to python.exe or a name on PATH)", S.sPython);
-        field("Bridge script (openvi_bridge.py)", S.sScript);
-        field("OpenVI folder", S.sOpenvi);
+        field("Lists of names (OpenVI's data folder, holds rpf9_names.tsv)", S.sLists);
         field("Game folder (RPF9_GAME, holds the .rpf files)", S.sGame);
         field("Game executable (RPF9_EXE)", S.sExe);
         field("Key packages (RPF9_KEYBANK)", S.sKeybank);
@@ -1874,9 +1978,9 @@ void DrawSettings() {
         ImGui::Spacing();
         if (ImGui::Button("Save and restart")) {
             auto& b = S.cfg.b;
-            b.python = Wide(S.sPython); b.script = Wide(S.sScript); b.openvi = Wide(S.sOpenvi); b.game = Wide(S.sGame);
+            b.lists = Wide(S.sLists); b.game = Wide(S.sGame);
             b.exe = Wide(S.sExe); b.keybank = Wide(S.sKeybank); b.cryptCfg = Wide(S.sCrypt);
-            SaveSettings(); StartBridge(); ImGui::CloseCurrentPopup();
+            SaveSettings(); StartFiles(); ImGui::CloseCurrentPopup();
         }
         ImGui::SameLine(); if (ImGui::Button("Cancel")) ImGui::CloseCurrentPopup();
         ImGui::SameLine(); ImGui::TextColored(C_DIM, "%s", Utf8(S.cfg.file).c_str());
@@ -1917,21 +2021,29 @@ void Rpf9WorldCommandLine(const std::wstring& tile, const std::wstring& cam) {
 }
 
 static void Rpf9Frame() {
-    if (!S.started) StartBridge();
+    if (!S.started) StartFiles();
     if (!S.meshInit) { S.mesh.Init(g_dev, g_ctx); S.meshInit = true; }
     if (!S.worldInit) { S.world.Init(g_dev, g_ctx); S.worldInit = true; if (const char* fl = getenv("TTPF_FINEST")) S.world.finestLevel = atoi(fl); }   // testing aid
-    S.bridge.Poll();
+    if (S.files) S.files->Poll();
+    // the decryption's memory (some 170 MB) goes back when nobody has needed the files for a while
+    static double used = 0; static bool held = false; if ((S.files && S.files->busy()) || !S.fromFiles.empty() || S.worldIndex.valid()) { used = ImGui::GetTime(); held = true; } else if (held && ImGui::GetTime() - used > 20) { static std::future<void> gone; gone = std::async(std::launch::async, crypt::Release); held = false; }      // (takes 60 ms)
+    for (size_t i = 0; i < S.fromFiles.size();) {
+        if (S.fromFiles[i].f.wait_for(std::chrono::seconds(0)) != std::future_status::ready) { i++; continue; }
+        auto x = std::move(S.fromFiles[i]); S.fromFiles.erase(S.fromFiles.begin() + i); Reply r = x.f.get(); x.done(r);
+    }
+    if (S.worldIndex.valid() && S.worldIndex.wait_for(std::chrono::seconds(0)) == std::future_status::ready) { Reply r = S.worldIndex.get(); S.worldIndexed(r); }
     if (S.worldBuild.valid() && S.worldBuild.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
         auto show = S.worldBuild.get(); S.worldLoading = false; show();
     }
-    // models as they come from the loaders: some 8 ms of them a frame, starting with another loader each time
-    static size_t first = 0; double left = 8;
-    for (size_t k = 0, n = S.loaders.size(); k < n && left > 0 && k < S.loaders.size(); k++) left -= S.loaders[(first + k) % S.loaders.size()]->Poll(left);
-    first++;
+    TakeNative(8);              // some 8 ms of models a frame
     PERF("panels");
     atlas::Poll();
     PERF("poll");
-    if (S.worldAuto && S.bridge.state() == Bridge::Ready) { S.worldAuto = false; LoadWorld(false); }
+    if (S.worldAuto) { S.worldAuto = false; LoadWorld(false); }
+    // testing aid: TTPF_FIND=<text> searches and opens the first member found; TTPF_EXPAND=<archive>/<folder>/... opens these in the tree
+    static const char* find = getenv("TTPF_FIND"); static const char* expand = getenv("TTPF_EXPAND"); static bool asked = false;
+    if (find && !S.roots.empty()) { if (!asked) { snprintf(S.search, sizeof S.search, "%s", find); asked = true; RunSearch(); } else if (!S.searching) { for (int i : S.results) if (S.nodes[i].kind == K_MEMBER) { SelectNode(i); break; } find = nullptr; } }
+    if (expand) { const std::string way = std::string(expand) + "/"; for (size_t i = 0; i < S.nodes.size(); i++) if (!S.nodes[i].open && !way.compare(0, S.nodes[i].path.size() + 1, S.nodes[i].path + "/")) { S.nodes[i].open = true; S.rowsDirty = true; LoadChildren((int)i); } }
 }
 
 void Rpf9ModelCommandLine(const std::wstring& name, int lod, const std::wstring& cam, const std::wstring& sign, bool standins) {
@@ -1943,13 +2055,13 @@ void Rpf9ModelCommandLine(const std::wstring& name, int lod, const std::wstring&
 
 void Rpf9ModelDraw(float h) {
     S.inWorld = false; S.inModel = true;
-    if (!S.mvInit) {                     // before the bridge is polled: its answer may bring a mesh
+    if (!S.mvInit) {                     // before the answers are taken: its answer may bring a mesh
         S.mv.Init(g_dev, g_ctx); S.mvInit = true;
         S.mv.orbit = true; S.mv.allowRt = S.mv.rtShadows = false; S.mv.fog = S.mv.water = S.mv.grass = false;
     }
     Rpf9Frame();
-    if (S.mvAuto && S.bridge.state() == Bridge::Ready) { S.mvAuto = false; ModelFind(true); }
-    if (S.world.pickNew && S.bridge.state() == Bridge::Ready) ModelOpenPicked();
+    if (S.mvAuto) { S.mvAuto = false; ModelFind(true); }
+    if (S.world.pickNew && S.files) ModelOpenPicked();
     float leftW = 330, rightW = 330, sp = ImGui::GetStyle().ItemSpacing.x;
     ImGui::BeginChild("mleft", ImVec2(leftW, h), ImGuiChildFlags_Borders); DrawModelList(); ImGui::EndChild();
     ImGui::SameLine();
@@ -1974,7 +2086,7 @@ void Rpf9WorldDraw(float h) {
     DrawRight();
     ImGui::EndChild();
     DrawSettings();
-    if (!S.world.empty()) PumpWorld(); else if (S.worldLoading) SyncLoaders();
+    if (!S.world.empty()) PumpWorld();
     static bool toModel = GetEnvironmentVariableW(L"TTPF_TO_MODEL", nullptr, 0) > 0;     // testing aid: on to the Model tab
     if (toModel && S.world.pickNew) { toModel = false; g_modelRequest = true; }
 }
@@ -2010,21 +2122,19 @@ void Rpf9Draw(float h) {
     DrawRight();
     ImGui::EndChild();
     DrawSettings();
-    if (!S.world.empty()) PumpWorld(); else if (S.worldLoading) SyncLoaders();      // keeps streaming in the background
+    if (!S.world.empty()) PumpWorld();      // keeps streaming in the background
 }
 
 void Rpf9StatusBar() {
-    auto st = S.bridge.state();
-    const char* s = st == Bridge::Ready ? "OpenVI ready" : st == Bridge::Starting ? "OpenVI starting" : st == Bridge::Failed ? "OpenVI error" : "OpenVI off";
-    ImGui::TextColored(st == Bridge::Ready ? C_OK : st == Bridge::Failed ? C_BAD : C_WARN, "%s", s);
-    if (S.bridge.busy()) { ImGui::SameLine(); ImGui::TextColored(C_WARN, "  working: %s", S.bridge.busyWhat().c_str()); }
+    ImGui::TextColored(S.files ? C_OK : S.started ? C_BAD : C_WARN, "%s", S.files ? "Game files open" : S.started ? "Game files not open" : "Game files");
+    if (S.files && S.files->busy()) { ImGui::SameLine(); ImGui::TextColored(C_WARN, "  working: %s", S.files->busyWhat().c_str()); }
     if (S.sel >= 0 && S.sel < (int)S.nodes.size()) { ImGui::SameLine(0, 24); ImGui::TextColored(C_DIM, "%s", S.nodes[S.sel].path.c_str()); }
     if (!S.status.empty()) { ImGui::SameLine(0, 24); ImGui::TextColored(C_ACC, "%s", S.status.c_str()); }
 }
 
 void Rpf9MenuItems() {
     if (ImGui::MenuItem("Settings...")) S.settingsOpen = true;
-    if (ImGui::MenuItem("Restart OpenVI")) StartBridge();
+    if (ImGui::MenuItem("Open the files again")) StartFiles();
     ImGui::Separator();
     bool member = S.pv.ready;
     if (ImGui::MenuItem("Extract raw...", nullptr, false, member)) ExtractRaw();
@@ -2054,6 +2164,7 @@ std::wstring Rpf9Lapse() {
         if (a3) a3->Release(); if (ad) ad->Release(); if (dd) dd->Release();
         int a = 0, b = 0, c = 0, n = 0; atlas::Counts(a, b, c);
         for (auto& m : S.world.models()) n += m.state == WorldModel::Loaded;
+        fprintf(log, "read %d failed %d ", S.nativeDone, S.nativeFailed);
         fprintf(log, "%3d s  visible %6d  drawn %6d  waiting %5d  grey parts %5d  holes %d + %d  models %5d  textures %5d (%.0f MB)  %.0f fps, cpu %.1f ms, sent %.0f MB in %d (again %d), dropped %d, models %.0f MB, card %.0f of %.0f MB\n", sec, S.world.visible,
                 S.world.drawn, S.world.waiting, S.world.grey, S.world.holes, S.world.holesTex, n, a, atlas::GpuBytes() / 1048576.0, ImGui::GetIO().Framerate, S.world.cpuMs, tr.sent / 1048576.0, tr.uploads, tr.again, tr.dropped, S.world.gpuBytes / 1048576.0,
                 vm.CurrentUsage / 1048576.0, vm.Budget / 1048576.0);
@@ -2079,19 +2190,17 @@ std::wstring Rpf9Lapse() {
 }
 
 bool Rpf9Busy() {
-    return !S.started || S.bridge.state() == Bridge::Starting || S.bridge.busy() || S.pv.loading || S.meshLoading || S.texLoading || !S.cmdOpen.empty() ||
-           (S.tab == T_3D && S.mesh.shade == SHADE_TEXTURED && !S.mesh.empty() && atlas::Busy()) || S.worldAuto ||
+    return !S.started || (S.files && S.files->busy()) || S.pv.loading || S.meshLoading || S.texLoading || !S.cmdOpen.empty() ||
+           (S.tab == T_3D && S.mesh.shade == SHADE_TEXTURED && !S.mesh.empty() && atlas::Busy()) || S.worldAuto || !S.fromFiles.empty() ||
            (S.inModel && (S.mvAuto || S.mvFinding || S.mvLoading || (S.mv.textured && atlas::Busy()))) ||
            (S.inWorld && (S.world.pickAt[0] >= 0 || S.worldLoading || S.worldInflight > 0 || (S.world.textured && atlas::Busy())));
 }
 
 void Rpf9Shutdown() {
+    S.worldSteps.stop = true; for (auto& x : S.fromFiles) x.f.wait();
+    if (S.worldIndex.valid()) S.worldIndex.wait();
     if (S.worldBuild.valid()) S.worldBuild.wait();
-    S.bridge.Stop();
-    for (auto& f : S.loadersStarting) S.loaders.push_back(f.get());
-    S.loadersStarting.clear();
-    for (auto& b : S.loaders) b->Stop();
-    S.loaders.clear();
+    S.native.reset(); S.files.reset(); S.meshes.reset();
     if (S.meshInit) S.mesh.Shutdown();
     if (S.worldInit) S.world.Shutdown();
     if (S.mvInit) S.mv.Shutdown();

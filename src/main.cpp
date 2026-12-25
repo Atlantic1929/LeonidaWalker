@@ -23,6 +23,12 @@
 #include "imgui.h"
 #include "imgui_impl_win32.h"
 #include "imgui_impl_dx11.h"
+#include "native_mesh.h"
+#include "service.h"
+#include "timecycle_files.h"
+#include <fstream>
+#include "pres.h"
+#include "world_index.h"
 #include "ttpf.h"
 #include "app_common.h"
 #include "rt_shadow.h"
@@ -953,7 +959,7 @@ static void DrawFrame() {
         // mod seçici
         ImGui::SameLine(ImGui::GetWindowWidth() - 470);
         if (ImGui::MenuItem("TTPF textures", nullptr, !g_rpf9)) { g_rpf9 = g_world = g_model = false; }
-        if (ImGui::MenuItem("RPF9 archives (OpenVI)", nullptr, g_rpf9 && !g_world && !g_model)) { g_rpf9 = true; g_world = g_model = false; }
+        if (ImGui::MenuItem("RPF9 archives", nullptr, g_rpf9 && !g_world && !g_model)) { g_rpf9 = true; g_world = g_model = false; }
         if (ImGui::MenuItem("World", nullptr, g_world)) { g_rpf9 = true; g_world = true; g_model = false; }
         if (ImGui::MenuItem("Model", nullptr, g_model)) { g_rpf9 = g_model = true; g_world = false; }
         ImGui::EndMenuBar();
@@ -1118,6 +1124,28 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
                 return SavePNG(argv[i + 3], d.width, d.height, d.rgba.data()) ? 0 : 3;
             } catch (...) { return 4; }
         }
+        else if (a == L"--native-world" && i + 3 < argc) {      // <game> <names.tsv> <folder> [round]: makes the whole map's index there; round: four decimals, as the Python scripts
+            pres::g_round = i + 4 < argc && !wcscmp(argv[i + 4], L"round");
+            try { world_index::Build({argv[i + 1], NativeMeshes::TocDir(), argv[i + 2], argv[i + 3]}); return 0; } catch (std::exception& e) { FILE* f = _wfopen((std::wstring(argv[i + 3]) + L"\\failed.txt").c_str(), L"w"); if (f) { fputs(e.what(), f); fclose(f); } return 1; }
+        }
+        else if (a == L"--native-files" && i + 3 < argc) {      // <game> <names.tsv> <file>: every encrypted member read here, with a checksum; the weathers and modifiers
+            std::ofstream o(argv[i + 3], std::ios::binary);
+            try {
+                rpf9::Archives f; f.Open(argv[i + 1], NativeMeshes::TocDir());
+                std::vector<int> all{-1}; for (int v = 0; v < 256; v++) all.push_back(v);
+                for (auto& r : f.All(all, argv[i + 2])) if (r.e.crypt) {
+                    o << r.path << "\t" << r.e.offset << "\t";
+                    try { const auto d = f.Read(r.archive(), r.e); uint32_t h = 2166136261u; for (uint8_t b : d) h = (h ^ b) * 16777619u; o << d.size() << "\t" << h << "\n"; } catch (std::exception& e) { o << "error " << e.what() << "\n"; }
+                }
+                std::string t; json::Write(timecycle_files::Weathers(f), t); o << "WEATHERS\t" << t << "\n"; t.clear();
+                std::vector<uint32_t> want; if (const char* w = getenv("TTPF_MODS")) for (const char* p = w; *p;) { char* e; want.push_back(strtoul(p, &e, 10)); p = *e ? e + 1 : e; }
+                json::Write(timecycle_files::Modifiers(f, argv[i + 2], want), t); o << "MODS\t" << t << "\n"; return 0;
+            } catch (std::exception& e) { o << "FAILED\t" << e.what() << "\n"; return 1; }
+        }
+        else if ((a == L"--native-check" || a == L"--service-check") && i + 3 < argc) {      // <game> <list> <folder> [threads]
+            const std::filesystem::path openvi = getenv("OPENVI_DIR") ? _wgetenv(L"OPENVI_DIR") : L"../OpenVI", home = _wgetenv(L"USERPROFILE");
+            return (a == L"--native-check" ? NativeCheck : ServiceCheck)({argv[i + 1], NativeMeshes::TocDir(), (openvi / L"data" / L"rpf9_names.tsv").wstring(), (home / L".cache" / L"openvi" / L"world").wstring()}, argv[i + 2], argv[i + 3], i + 4 < argc ? _wtoi(argv[i + 4]) : 8);
+        }
         else if (a == L"--check-chunks" && i + 2 < argc) {
             // Test: dosyadaki sıkıştırılmış her parçayı açmayı dener, sonucu bir metin dosyasına yazar
             std::wstring in = argv[i + 1], outp = argv[i + 2];
@@ -1205,7 +1233,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
         ImGui_ImplDX11_RenderDrawData(ImGui::GetDrawData());
         if (std::wstring lapse = Rpf9Lapse(); !lapse.empty()) CaptureBackbuffer(lapse);
         static const int quiet = getenv("TTPF_QUIET") ? atoi(getenv("TTPF_QUIET")) : 20;      // testing aid: frames drawn once all is loaded
-        if (g_rpf9 && Rpf9Busy()) frame = std::min(frame, captureFrames - quiet);    // köprü bitene kadar bekle
+        if (g_rpf9 && Rpf9Busy()) frame = std::min(frame, captureFrames - quiet);    // until all has been read
         if (!capture.empty() && ++frame >= captureFrames && !A.finding) {
             CaptureBackbuffer(capture);
             if (shot < shots.size()) { capture = shots[shot].first; Rpf9WorldMoveTo(shots[shot++].second); frame = std::max(0, captureFrames - 90); }

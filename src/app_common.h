@@ -38,7 +38,7 @@ void Rpf9StatusBar();
 void Rpf9MenuItems();                   // "RPF9" menüsünün içeriği
 void Rpf9Shutdown();
 std::wstring Rpf9Lapse();
-bool Rpf9Busy();                        // test yakalaması için: köprü çalışıyor mu
+bool Rpf9Busy();                        // for the test pictures: is something still being read
 void Rpf9CommandLine(const std::wstring& openPath, const std::wstring& tab, int lod);
 void Rpf9WorldDraw(float height);         // World mode: streaming map viewer
 void Rpf9WorldMoveTo(const std::wstring& cam);

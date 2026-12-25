@@ -18,9 +18,8 @@ add_custom_command(
 add_executable(LeonidaWalker WIN32
     src/main.cpp
     src/ttpf.cpp
-    src/bridge.cpp
     src/mesh_view.cpp
-    src/rpf9_ui.cpp src/atlas.cpp src/world_view.cpp src/sky.cpp src/lamps.cpp src/rt_shadow.cpp
+    src/rpf9_ui.cpp src/atlas.cpp src/world_view.cpp src/sky.cpp src/lamps.cpp src/rt_shadow.cpp src/rpf9.cpp src/native_mesh.cpp src/special.cpp src/world_index.cpp src/timecycle_files.cpp src/pso.cpp src/readers.cpp src/texdict.cpp src/service.cpp src/effects.cpp
     ${CMAKE_BINARY_DIR}/rt_shadow_cs.h
     src/app.rc
     ${IMGUI}/imgui.cpp
@@ -35,6 +34,19 @@ target_compile_definitions(LeonidaWalker PRIVATE UNICODE _UNICODE _CRT_SECURE_NO
 target_compile_options(LeonidaWalker PRIVATE /utf-8 /W3)
 target_link_libraries(LeonidaWalker PRIVATE d3d11 d3d12 dxgi pdh d3dcompiler windowscodecs ole32 shell32 comdlg32)
 target_link_options(LeonidaWalker PRIVATE /MANIFEST:NO /MAP)
+
+# Encrypted tables and files (crypt.h). Its own small library: its headers need C++20. Without the folder the bridge does this part.
+add_library(leonida_crypt STATIC src/crypt.cpp)
+target_compile_options(leonida_crypt PRIVATE /utf-8 /W3)
+if(EXISTS ${CMAKE_SOURCE_DIR}/third_party/rpf9crypt/CMakeLists.txt)
+    add_subdirectory(third_party/rpf9crypt)
+    target_compile_definitions(leonida_crypt PRIVATE LW_CRYPT)
+    target_link_libraries(leonida_crypt PRIVATE rpf9crypt)
+    target_link_libraries(LeonidaWalker PRIVATE delayimp)
+    target_link_options(LeonidaWalker PRIVATE /DELAYLOAD:unicorn.dll)     # the program starts without it too
+    rpf9crypt_copy_runtime(LeonidaWalker)
+endif()
+target_link_libraries(LeonidaWalker PRIVATE leonida_crypt)
 
 # İsteğe bağlı BCPack + BC6H çözücüsü: bcpack-rs (MIT OR Apache-2.0), build.bat tarafından derlenir
 if(BCPACK_LIB AND EXISTS "${BCPACK_LIB}")

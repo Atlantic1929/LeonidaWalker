@@ -902,8 +902,9 @@ float2 Slope(float2 p, float2 dx, float2 dy) {
 }
 // what a mirrored ray meets: the picture on screen, else the sky
 float3 Mirror(float3 w, float3 n, float3 toCam, float dist) {
-    float3 r = reflect(-toCam, n); r.z = max(r.z, 0.01); r = normalize(r);
-    float3 mir = Studio() ? 0.3 : SkyHazed(r);
+    float3 r = reflect(-toCam, n); if (params.w < 1.5) r.z = max(r.z, 0.01); r = normalize(r);
+    float3 mir = Studio() ? 0.3 : SkyHazed(normalize(float3(r.xy, max(r.z, 0.01))));
+    if (r.z < 0.05 && !Studio()) mir = lerp(Amb(r), mir, smoothstep(-0.05, 0.05, r.z));       // a falling sheet also mirrors what is below: the light from there
     uint W, H, S; depth.GetDimensions(W, H, S);
     float t = 0.15 + dist * 0.01, step = t;
     for (int k = 0; k < 28; k++) {
@@ -958,7 +959,9 @@ PO wps(VO i) {
     float3 col = bed * T + up;
     // mirror: sky, or what the ray meets on screen
     float2 dx = ddx(i.w.xy), dy = ddy(i.w.xy);
-    float2 sl = (Slope(i.w.xy / 23, dx / 23, dy / 23) + Slope(i.w.yx / 9.1 + 0.37, dx.yx / 9.1, dy.yx / 9.1)) * (params.w > 0.5 ? 2.2 : 0.5);
+    float rk = tdOn > 0 ? tdOn / 0.04 : 1;           // ripplescale: how close together (open water 0.04); ripplebumpiness: how high
+    float2 rp = i.w.xy * rk; dx *= rk; dy *= rk;
+    float2 sl = (Slope(rp / 23, dx / 23, dy / 23) + Slope(rp.yx / 9.1 + 0.37, dx.yx / 9.1, dy.yx / 9.1)) * (params.w > 0.5 ? 2.2 : 0.5) * (tdOn > 0 ? tdPower : 1);
     float3 n = normalize(float3(-sl, 1));
     float nv = saturate(dot(n, toCam)), F = 0.02 + 0.98 * pow(1 - nv, 5);
     float3 mir = Mirror(i.w, n, toCam, dist);
@@ -1006,7 +1009,7 @@ PO fps(VO i) {
     float T = mat.w; float2 uv = i.uv, raw = i.uv1;
     float3 n0 = normalize(i.n), tg = i.tg.xyz; if (dot(tg, tg) < 1e-6) tg = float3(1, 0, 0);
     tg = normalize(tg - n0 * dot(n0, tg)); float3 bt = cross(n0, tg) * (i.tg.w < 0 ? -1 : 1);
-    float a, foam, thick = 0, ior = 1.2, f0 = 0.04; float2 nm; float3 col, sg = 0, ab = 0;
+    float a, foam, cov = 1, thick = 0, ior = 1.2, f0 = 0.04; float2 nm; float3 col, sg = 0, ab = 0;
     if (params.w < 2.5) {
         // speeds: a negative one falls back to the first pair
         float2 v0 = fk[4].xy, v1 = fk[4].zw, v2 = fk[5].xy, v3 = fk[5].zw;
@@ -1014,7 +1017,8 @@ PO fps(VO i) {
         float ts = T;
         float2 main = uv - v0 * ts;
         // two scrolling layers of waves
-        nm = (MapN(nrm0, (uv - v1 * ts) * fk[6].xy).xy + MapN(nrm0, (uv - v2 * ts) * fk[6].zw).xy) * 0.5 * fk[10].w * sun.w;
+        nm = (MapN(nrm0, (uv - v1 * ts) * fk[6].xy).xy + MapN(nrm0, (uv - v2 * ts) * fk[6].zw).xy) * 0.5;
+        nm *= fk[10].w * sun.w / sqrt(1 + dot(nm, nm));
         // it starts and ends raggedly along the flow
         a = 1 - saturate((fk[1].x - uv.y + fk[1].z * (2 * Cells(main * fk[0].xy).g - 1)) / max(fk[1].y, 1e-4));
         a *= 1 - saturate((uv.y - fk[1].w + fk[2].y * (2 * Cells(main * fk[0].zw).r - 1)) / max(fk[2].x, 1e-4));
@@ -1029,16 +1033,20 @@ PO fps(VO i) {
         if (min(a, near) <= 0) discard;
         // a rim: thicker and more opaque where the opacity passes the threshold
         float t = max(fk[3].z, 1e-4), hi = saturate((a - t) / t), k = a < t ? a / t : 1 - hi;
-        thick = min(fk[13].x * lerp(1, fk[3].y, k), 2);
-        a = saturate(a + fk[3].w * k) * i.wt.r;
-        a = fk[13].z > 0 ? saturate(a / fk[13].z) : 1;
+        float c0 = max(abs(dot(n0, toCam)), 1e-4), view = min(fk[13].x * (fk[14].x > 0 ? 1 / c0 : c0), fk[14].y);
+        thick = max(lerp(fk[13].x, view, abs(fk[14].x)), 0) * lerp(1, fk[3].y, k);
+        // the opacity only says how much of the water is there; foam and the fade near the camera do not pass through it
+        cov = saturate(a + fk[3].w * k) * i.wt.r;
+        cov = fk[13].z > 0 ? saturate(cov / fk[13].z) : 1;
+        a = near;
         float2 uf = uv - v3 * ts;
         float2 fn = noiseA.Sample(smp, uf * fk[8].zw).rg;
         float ff = noiseB.Sample(smp, uf * fk[8].xy).r * (fk[7].w - 2 + 2 * (fn.x + fn.y));
         foam = saturate(pow(max(ff, 1e-4), 15)) * i.vt.r;
-        col = Lin3(fk[7].xyz); ior = max(fk[13].y, 1.001);
-        float3 al = fk[14].xyz * i.wt.gba;
-        sg = al * fk[11].xyz; ab = (1 - al * fk[12].w) * fk[12].xyz;
+        float3 al = i.wt.gba;
+        col = lerp(al, Lin3(fk[7].xyz), foam); ior = max(fk[13].y, 1.001);
+        foam *= foam;
+        sg = lerp(1, al, fk[11].w) * fk[11].xyz; ab = (1 - al * fk[12].w) * fk[12].xyz;
     } else {
         // two layers of streaks: the first near the lip, the second takes over down the fall
         float2 pa = uv * fk[0].xy + fk[0].zw - float2(0, T * fk[2].y), pb = uv * fk[1].xy + fk[1].zw - float2(0, T * fk[3].z);
@@ -1065,11 +1073,15 @@ PO fps(VO i) {
     float nv = saturate(dot(n, toCam)), F = f0 + (1 - f0) * pow(1 - nv, 5);
     float3 lit = Amb(n) + SunL() * abs(dot(n, SunDir()));
     // light through the sheet: its medium, and what lies behind it, seen bent
-    float3 ext = max(sg + ab, 1e-6), Tr = exp(-ext * thick / max(nv, 0.2));
+    float3 ext = max(sg + ab, 1e-6), Tr = exp(-ext * thick);
     float3 body = lerp(sg / ext * (1 - Tr) * lit, col * lit, foam);
     float3 mir = foam < 1 ? Mirror(i.w, n, toCam, dist) : Amb(n);
     float3 gl = SunL() * pow(saturate(dot(n, normalize(toCam + SunDir()))), 220) * 9 * (1 - foam);
     float3 S = body * (1 - F) + (mir + gl) * F, th = Tr * (1 - foam) * (1 - F);
+    if (params.w < 2.5) {
+        S = (1 - foam) * cov * sg / ext * (1 - Tr) * lit + foam * col * lit + cov * F * (mir + gl);
+        th = lerp(1, Tr * (1 - F * cov), cov) * (1 - foam);
+    }
     float3 r = refract(-toCam, n, 1 / ior);
     float4 q = mul(float4(i.w + r * (thick + 0.05), 1), viewProj);
     uint W, H, N; depth.GetDimensions(W, H, N);
@@ -1080,6 +1092,54 @@ PO fps(VO i) {
     float cover = max(1 - min(th.x, min(th.y, th.z)), 0.6);
     o.c = float4(Tone(Haze((S + max(cover - 1 + th, 0) * behind) / cover, i.w)), a * cover);
     o.d = float4(0, 0, 0, a * cover);
+    return o;
+}
+)";
+const char* kParticleHlsl = R"(
+// Particles, after the game's ptfx shaders: a colour, lit, under an opacity map; drops of water shine
+struct SP { float3 pos, right, up; float4 colour, uv; float soft, seed, time, depth; float2 distort; float pad; };
+StructuredBuffer<SP> parts : register(t40);
+cbuffer Q : register(b1) { uint first; float lies, hasNormal, bends; float4 move, tile; };
+struct PV { float4 p : SV_POSITION; float2 q : TEXCOORD0; float3 w : TEXCOORD1; nointerpolation uint id : TEXCOORD2; };
+PV pvs(uint v : SV_VertexID) {
+    PV o; o.id = first + v / 6; SP s = parts[o.id]; uint k = v % 6;
+    o.q = float2(k == 1 || k == 2 || k == 4 ? 1 : -1, k == 2 || k == 4 || k == 5 ? 1 : -1);
+    if (lies > 0.5) {                                  // what lies on things: everything its flat box covers on the screen
+        float r = sqrt(dot(s.right, s.right) + dot(s.up, s.up) + s.depth * s.depth); float3 z = normalize(cam.xyz - s.pos), x = normalize(cross(abs(z.z) > 0.99 ? float3(1, 0, 0) : float3(0, 0, 1), z));
+        o.w = s.pos + z * r + (x * o.q.x + cross(z, x) * o.q.y) * r * 1.3;
+    } else o.w = s.pos + s.right * o.q.x + s.up * o.q.y;
+    o.p = mul(float4(o.w, 1), viewProj); return o;
+}
+PO pps(PV i) {
+    PO o; SP s = parts[i.id]; float3 w = i.w; float2 q = i.q; int2 px = int2(i.p.xy);
+    float here = mul(float4(i.w, 1), viewProj).w, back = ViewW(depth.Load(px, 0)); float a = s.colour.a;
+    float3 R = normalize(s.right), U = normalize(s.up), N = normalize(cross(R, U));
+    if (lies > 0.5) {
+        w = cam.xyz + (i.w - cam.xyz) * back / here; float3 d = w - s.pos;
+        q = float2(dot(d, R) / length(s.right), dot(d, U) / length(s.up)); float h = abs(dot(d, N)) / max(s.depth, 1e-4);
+        if (h > 1 || any(abs(q) > 1)) discard;
+        a *= saturate((1 - h) * 4);
+    } else if (s.soft > 0) a *= saturate((back - here) / s.soft);
+    float3 toCam = cam.xyz - w; float dist = length(toCam); toCam /= dist; if (dot(N, toCam) < 0) N = -N;
+    float2 uv = float2(q.x, -q.y) * 0.5 + 0.5;
+    if (bends > 0.5) {
+        float edge = tex2.SampleLevel(smp, uv, 0).r; float2 at = uv + s.seed * float2(17.3, 9.1);
+        float2 d = (tex3.SampleLevel(smp, at * tile.xy + move.xy * s.time, 0).rg * 2 - 1) * s.distort.x + (tex3.SampleLevel(smp, at * tile.zw + move.zw * s.time, 0).rg * 2 - 1) * s.distort.y;
+        uv = saturate(uv + d * edge);
+    }
+    float2 m = s.uv.xy + s.uv.zw * uv, dx = ddx(i.q) * 0.5 * abs(s.uv.zw), dy = ddy(i.q) * 0.5 * abs(s.uv.zw);
+    if (lies > 0.5) { dx = dy = abs(s.uv.zw) * dist * 0.0015 / length(s.right); }
+    a *= tex.SampleGrad(smp, m, dx, dy).r;
+    if (a <= 0.002) discard;
+    float3 n = N;
+    if (hasNormal > 0.5) { float2 t = (nrm0.SampleGrad(smp, m, dx, dy).rg * 2 - 1) * sign(s.uv.zw); n = normalize(R * t.x + U * t.y + N * sqrt(max(1 - dot(t, t), 0.0001))); }
+    float3 col = s.colour.rgb * (Amb(n) + SunL() * saturate(dot(n, SunDir())));
+    if (hasNormal > 0.5) {
+        float3 r = reflect(-toCam, n); float F = 0.02 + 0.98 * pow(1 - saturate(dot(n, toCam)), 5);
+        col += F * lerp(Amb(r), SkyHazed(normalize(float3(r.xy, max(r.z, 0.01)))), smoothstep(-0.05, 0.05, r.z));
+        float3 hv = normalize(toCam + SunDir()); col += SunL() * Glint(0.3, saturate(dot(n, hv)), saturate(dot(n, SunDir())), max(saturate(dot(n, toCam)), 0.02), 0) * saturate(dot(n, SunDir())) * (0.02 + 0.98 * pow(1 - saturate(dot(toCam, hv)), 5));
+    }
+    o.c = float4(Tone(Haze(col, w)), saturate(a)); o.d = float4(0, 0, 0, saturate(a));
     return o;
 }
 )";
@@ -1242,6 +1302,8 @@ bool WorldView::CreatePipeline() {
             dev_->CreatePixelShader(psb->GetBufferPointer(), psb->GetBufferSize(), nullptr, (ID3D11PixelShader**)&flowPs_);
             psb->Release();
         }
+        if (Compile((ws + kParticleHlsl).c_str(), "pps", "ps_5_0", &psb)) { dev_->CreatePixelShader(psb->GetBufferPointer(), psb->GetBufferSize(), nullptr, (ID3D11PixelShader**)&partPs_); psb->Release(); }
+        if (Compile((ws + kParticleHlsl).c_str(), "pvs", "vs_5_0", &psb)) { dev_->CreateVertexShader(psb->GetBufferPointer(), psb->GetBufferSize(), nullptr, (ID3D11VertexShader**)&partVs_); psb->Release(); }
         if (Compile((ws + kFlowHlsl).c_str(), "fvs", "vs_4_0", &psb)) {
             dev_->CreateVertexShader(psb->GetBufferPointer(), psb->GetBufferSize(), nullptr, (ID3D11VertexShader**)&flowVs_);
             psb->Release();
@@ -1283,6 +1345,7 @@ bool WorldView::CreatePipeline() {
     dev_->CreateDepthStencilState(&dd, (ID3D11DepthStencilState**)&dsState_);
     dd.DepthWriteMask = D3D11_DEPTH_WRITE_MASK_ZERO;
     dev_->CreateDepthStencilState(&dd, (ID3D11DepthStencilState**)&dsLine_);
+    { D3D11_DEPTH_STENCIL_DESC no = dd; no.DepthEnable = FALSE; dev_->CreateDepthStencilState(&no, (ID3D11DepthStencilState**)&dsOff_); }
     rd.FillMode = D3D11_FILL_SOLID; rd.AntialiasedLineEnable = FALSE;
     rd.DepthBias = 64; rd.SlopeScaledDepthBias = 2.0f; rd.DepthBiasClamp = 0;      // reversed Z: + pulls toward the camera
     dev_->CreateRasterizerState(&rd, (ID3D11RasterizerState**)&rsDecal_);
@@ -1352,6 +1415,34 @@ static float FlowTime() {
     return fixed ? (float)atof(fixed) : (float)fmod(ImGui::GetTime(), 3600);
 }
 
+// the batches of `particles`: their buffer, textures and constants. Depth, picture and light are bound already
+void WorldView::DrawParticles(int& draws) {
+    ID3D11DeviceContext* ctx = ctx_; const size_t n = particles.sprites.size(); struct K { uint32_t first; float lies, normal, bends, move[4], tile[4]; };
+    if (n > partCap_) {
+        if (partSrv_) ((ID3D11ShaderResourceView*)partSrv_)->Release(); if (partBuf_) ((ID3D11Buffer*)partBuf_)->Release(); partSrv_ = partBuf_ = nullptr; partCap_ = 0; const size_t cap = std::max<size_t>(n * 3 / 2, 4096);
+        D3D11_BUFFER_DESC bd = {}; bd.ByteWidth = (UINT)(cap * sizeof(effects::Sprite)); bd.Usage = D3D11_USAGE_DYNAMIC; bd.BindFlags = D3D11_BIND_SHADER_RESOURCE; bd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE; bd.MiscFlags = D3D11_RESOURCE_MISC_BUFFER_STRUCTURED; bd.StructureByteStride = sizeof(effects::Sprite);
+        if (FAILED(dev_->CreateBuffer(&bd, nullptr, (ID3D11Buffer**)&partBuf_)) || FAILED(dev_->CreateShaderResourceView((ID3D11Buffer*)partBuf_, nullptr, (ID3D11ShaderResourceView**)&partSrv_))) return;
+        partCap_ = cap;
+    }
+    if (!partCb_) { D3D11_BUFFER_DESC bd = {}; bd.ByteWidth = sizeof(K); bd.Usage = D3D11_USAGE_DYNAMIC; bd.BindFlags = D3D11_BIND_CONSTANT_BUFFER; bd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE; if (FAILED(dev_->CreateBuffer(&bd, nullptr, (ID3D11Buffer**)&partCb_))) return; }
+    D3D11_MAPPED_SUBRESOURCE mp; if (FAILED(ctx->Map((ID3D11Buffer*)partBuf_, 0, D3D11_MAP_WRITE_DISCARD, 0, &mp))) return;
+    memcpy(mp.pData, particles.sprites.data(), n * sizeof(effects::Sprite)); ctx->Unmap((ID3D11Buffer*)partBuf_, 0);
+    ctx->IASetInputLayout(nullptr); ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST); const float bf[4] = {};
+    ctx->VSSetShader((ID3D11VertexShader*)partVs_, nullptr, 0); ctx->PSSetShader((ID3D11PixelShader*)partPs_, nullptr, 0); ctx->OMSetBlendState((ID3D11BlendState*)blendAlpha_, bf, 0xffffffff);
+    ctx->VSSetShaderResources(40, 1, (ID3D11ShaderResourceView**)&partSrv_); ctx->PSSetShaderResources(40, 1, (ID3D11ShaderResourceView**)&partSrv_);
+    ctx->VSSetConstantBuffers(1, 1, (ID3D11Buffer**)&partCb_); ctx->PSSetConstantBuffers(1, 1, (ID3D11Buffer**)&partCb_); ctx->RSSetState((ID3D11RasterizerState*)rsSolid_);
+    for (auto& b : particles.batches) {
+        const effects::Look& l = *b.look; atlas::SetPriority(5, 1024); ID3D11ShaderResourceView* mask = atlas::Get(l.mask); if (l.normal) atlas::AsNormal(l.normal); ID3D11ShaderResourceView* nm = l.normal ? atlas::Get(l.normal) : nullptr;
+        ID3D11ShaderResourceView* bend[2] = {l.edge ? atlas::Get(l.edge) : nullptr, l.distortion ? atlas::Get(l.distortion) : nullptr}; if (!mask) continue;
+        K k = {b.first, l.lies ? 1.0f : 0.0f, nm ? 1.0f : 0.0f, bend[0] && bend[1] ? 1.0f : 0.0f}; memcpy(k.move, l.move, 16); memcpy(k.tile, l.tile, 16);
+        if (FAILED(ctx->Map((ID3D11Buffer*)partCb_, 0, D3D11_MAP_WRITE_DISCARD, 0, &mp))) break; memcpy(mp.pData, &k, sizeof k); ctx->Unmap((ID3D11Buffer*)partCb_, 0);
+        ctx->PSSetShaderResources(0, 1, &mask); ctx->PSSetShaderResources(2, 2, bend); ctx->PSSetShaderResources(4, 1, &nm);
+        ctx->OMSetDepthStencilState((ID3D11DepthStencilState*)(l.lies ? dsOff_ : dsLine_), 0); ctx->Draw(b.count * 6, 0); draws++;
+    }
+    ID3D11ShaderResourceView* off = nullptr; ctx->VSSetShaderResources(40, 1, &off); ctx->PSSetShaderResources(40, 1, &off);
+    ctx->OMSetBlendState(nullptr, bf, 0xffffffff); ctx->IASetInputLayout((ID3D11InputLayout*)layout_); ctx->VSSetShader((ID3D11VertexShader*)vs_, nullptr, 0); ctx->PSSetShader((ID3D11PixelShader*)ps_, nullptr, 0);
+}
+
 void WorldView::MakeNoise() {
     for (int k = 0; k < 2; k++) {
         auto& n = gNoise[k];
@@ -1400,12 +1491,12 @@ void WorldView::Shutdown() {
     Clear(); Release();
     lamps.Release(); REL(ID3D11PixelShader, meterPs_); REL(ID3D11PixelShader, rtDepthPs_);
     REL(ID3D11PixelShader, imposterPs_); REL(ID3D11VertexShader, imposterVs_);
-    REL(ID3D11PixelShader, waterPs_); REL(ID3D11PixelShader, flowPs_); REL(ID3D11VertexShader, flowVs_); REL(ID3D11PixelShader, cablePs_); REL(ID3D11VertexShader, cableVs_); REL(ID3D11VertexShader, skyVs_); REL(ID3D11PixelShader, skyPs_); REL(ID3D11Buffer, skyCb_); REL(ID3D11ShaderResourceView, skySrv_); REL(ID3D11Texture2D, skyTex_); for (auto& n : noise_) REL(ID3D11ShaderResourceView, n); REL(ID3D11PixelShader, foliagePs_); for (auto& k : kindPs_) REL(ID3D11PixelShader, k); for (auto& w : waterMap_) REL(ID3D11ShaderResourceView, w);
+    REL(ID3D11PixelShader, waterPs_); REL(ID3D11PixelShader, flowPs_); REL(ID3D11PixelShader, partPs_); REL(ID3D11VertexShader, partVs_); REL(ID3D11Buffer, partCb_); REL(ID3D11ShaderResourceView, partSrv_); REL(ID3D11Buffer, partBuf_); partCap_ = 0; REL(ID3D11VertexShader, flowVs_); REL(ID3D11PixelShader, cablePs_); REL(ID3D11VertexShader, cableVs_); REL(ID3D11VertexShader, skyVs_); REL(ID3D11PixelShader, skyPs_); REL(ID3D11Buffer, skyCb_); REL(ID3D11ShaderResourceView, skySrv_); REL(ID3D11Texture2D, skyTex_); for (auto& n : noise_) REL(ID3D11ShaderResourceView, n); REL(ID3D11PixelShader, foliagePs_); for (auto& k : kindPs_) REL(ID3D11PixelShader, k); for (auto& w : waterMap_) REL(ID3D11ShaderResourceView, w);
     REL(ID3D11VertexShader, vs_); REL(ID3D11PixelShader, ps_); REL(ID3D11InputLayout, layout_); REL(ID3D11Buffer, cb_); REL(ID3D11Buffer, instVb_);
     REL(ID3D11Buffer, waterVb_); REL(ID3D11Buffer, waterIb_); REL(ID3D11Buffer, waterInst_);
     REL(ID3D11VertexShader, lineVs_); REL(ID3D11PixelShader, linePs_); REL(ID3D11InputLayout, lineLayout_); REL(ID3D11Buffer, lineVb_);
     REL(ID3D11SamplerState, sampler_); REL(ID3D11RasterizerState, rsSolid_); REL(ID3D11RasterizerState, rsWire_);
-    REL(ID3D11DepthStencilState, dsState_); REL(ID3D11DepthStencilState, dsLine_);
+    REL(ID3D11DepthStencilState, dsState_); REL(ID3D11DepthStencilState, dsLine_); REL(ID3D11DepthStencilState, dsOff_);
     REL(ID3D11BlendState, blendAlpha_); REL(ID3D11BlendState, blendCover_); REL(ID3D11BlendState, blendRelief_); REL(ID3D11BlendState, blendMax_); REL(ID3D11PixelShader, bulbPs_); REL(ID3D11RasterizerState, rsDecal_);
     for (auto& c : cbs_) REL(ID3D11Buffer, c.buf);
     cbs_.clear(); cbAt_.clear();
@@ -1465,6 +1556,10 @@ bool WorldView::SetGrassFile(const std::wstring& path) {
         else if (g.model >= 0) models_[g.model].foliage = true;
     grassCache_.resize(grass_.size());
     return true;
+}
+
+void WorldView::KeepGrass(const std::vector<float>& boxes) {
+    if (!boxes.empty()) for (auto& g : grass_) { bool in = false; const float x = (g.lo[0] + g.hi[0]) / 2, y = (g.lo[1] + g.hi[1]) / 2; for (size_t i = 0; i < boxes.size(); i += 4) in |= x >= boxes[i] && y >= boxes[i + 1] && x < boxes[i + 2] && y < boxes[i + 3]; if (!in) g.model = -1; }
 }
 
 void WorldView::SetWorld(std::vector<WorldEntity>&& ents, std::vector<WorldEntitySrc>&& src, std::vector<WorldModel>&& models,
@@ -1784,7 +1879,7 @@ void WorldView::OnMesh(int model, std::vector<WorldPart>&& parts, int lod) {
         for (uint32_t i : p.idx) ib.push_back(i + base);
         m.subs.push_back(s);
     }
-    if (vb.empty() || ib.empty()) { m.state = WorldModel::Failed; return; }
+    if (vb.empty() || ib.empty()) { m.state = WorldModel::Failed; m.empty = true; return; }
     D3D11_BUFFER_DESC bd = {}; bd.Usage = D3D11_USAGE_IMMUTABLE; bd.BindFlags = D3D11_BIND_VERTEX_BUFFER; bd.ByteWidth = (UINT)(vb.size() * 4);
     D3D11_SUBRESOURCE_DATA sd = {vb.data()};
     if (FAILED(dev_->CreateBuffer(&bd, &sd, (ID3D11Buffer**)&m.vb))) { m.state = WorldModel::Failed; return; }
@@ -1817,7 +1912,7 @@ void WorldView::Evict() {
     };
     // batch LODs only stand in at a distance: once the camera is close enough for the real props they go at once
     if ((frame_ & 31) == 0)
-        for (auto& m : models_) if (m.batch && m.state == WorldModel::Loaded && m.lastUse + 300 < frame_) drop(m);
+        for (auto& m : models_) if (m.batch && m.state == WorldModel::Loaded && m.LastNeed() + 300 < frame_) drop(m);
     // the card is short of room for the textures in view: what has not been drawn for two seconds goes, longest first
     for (auto& m : models_) if (m.rt && m.state != WorldModel::Loaded && m.castUse + 120 < frame_) { rt::RemoveModel(m.rt); m.rt = 0; }
     size_t goal = budget * 3 / 4;
@@ -1827,8 +1922,8 @@ void WorldView::Evict() {
         goal = held - std::min(held, lack + ((size_t)64 << 20));
     }
     std::vector<int> order;
-    for (int i = 0; i < (int)models_.size(); i++) if (models_[i].state == WorldModel::Loaded && models_[i].lastUse + 120 < frame_) order.push_back(i);
-    std::sort(order.begin(), order.end(), [&](int a, int b) { return models_[a].lastUse < models_[b].lastUse; });
+    for (int i = 0; i < (int)models_.size(); i++) if (models_[i].state == WorldModel::Loaded && models_[i].LastNeed() + 120 < frame_) order.push_back(i);
+    std::sort(order.begin(), order.end(), [&](int a, int b) { return models_[a].LastNeed() < models_[b].LastNeed(); });
     for (int i : order) {
         if (gpuBytes + rt::Bytes() <= goal) break;
         drop(models_[i]);
@@ -2133,14 +2228,15 @@ void WorldView::Draw(float w, float h) {
     };
     auto ready = [&](int i) {         // a model that will not change any more: shown, failed or none
         int m = ents_[i].model;
-        if (m >= 0) { float d = dist(ents_[i]); ask(ents_[i], d, prio(d, ents_[i].radius)); }
+        if (m >= 0) { float d = dist(ents_[i]); ask(ents_[i], d, prio(d, ents_[i].radius)); models_[m].keep = frame_; }
         return m < 0 || models_[m].state == WorldModel::Failed || (models_[m].state == WorldModel::Loaded && texOk(models_[m]));
     };
-    // a child counts for the hand-over only if the camera may see it; an unloaded child without an archetype box
-    // (radius 0.5 stand-in) has no reliable bounds, so it counts
+    // a child counts for the hand-over only if the camera may see it; a child without an archetype box (radius 0.5 stand-in)
+    // has no bounds until its model has been loaded once, so till then it counts. (Not "while it is unloaded": out of view it
+    // is never drawn, so it was unloaded, counted again, and the whole group fell back to its coarse model till it was back)
     auto kidSeen = [&](int i) {
         const WorldEntity& c = ents_[i];
-        if (c.model >= 0 && models_[c.model].state != WorldModel::Loaded && c.radius <= 0.5f) return true;
+        if (c.model >= 0 && models_[c.model].radius <= 0 && models_[c.model].state != WorldModel::Loaded && models_[c.model].state != WorldModel::Failed && c.radius <= 0.5f) return true;
         return inFrustum(c);
     };
     auto touch = [&](const WorldModel& m) {
@@ -2422,7 +2518,7 @@ void WorldView::Draw(float w, float h) {
     if (evictDue_ && (gpuBytes + rt::Bytes() > kModelBudget || (frame_ & 31) == 0) || (frame_ % 32 == 0 && atlas::Short())) { Evict(); evictDue_ = false; }      // (looks through every model)
     for (int i : casters) models_[ents_[i].model].castUse = frame_;
     if (frame_ % 16 == 0) loaded = failed = 0;
-    if (frame_ % 16 == 0) for (auto& m : models_) { loaded += m.state == WorldModel::Loaded; failed += m.state == WorldModel::Failed; }
+    if (frame_ % 16 == 0) for (auto& m : models_) { loaded += m.state == WorldModel::Loaded; failed += m.state == WorldModel::Failed && !m.empty; }
     Evict();
 
     PERF("count");
@@ -2991,6 +3087,16 @@ void WorldView::Draw(float w, float h) {
         ctx->PSSetShader((ID3D11PixelShader*)ps_, nullptr, 0);
     }
     PERF("water");
+    if (particlesOn && !orbit && textured && !wire && partVs_ && partPs_ && depthSrv_) {
+        static const bool still = getenv("TTPF_TIME") != nullptr; static const bool none = getenv("TTPF_NO_PARTICLES") != nullptr; const float fwd[3] = {cosf(pitch) * cosf(yaw), cosf(pitch) * sinf(yaw), sinf(pitch)};
+        particles.Move(cam, fwd, ImGui::GetIO().DeltaTime, still);
+        if (!particles.sprites.empty() && !none) {
+            ctx->OMSetRenderTargets(0, nullptr, nullptr); ctx->CopyResource((ID3D11Texture2D*)depthCopy_, (ID3D11Texture2D*)depthTex_); ctx->OMSetRenderTargets(nRt, rtvs, (ID3D11DepthStencilView*)dsv_);
+            ctx->PSSetShaderResources(16, 1, (ID3D11ShaderResourceView**)&depthSrv_); setCB(1, 0); DrawParticles(draws);
+            ID3D11ShaderResourceView* off = nullptr; ctx->PSSetShaderResources(16, 1, &off);
+        }
+    }
+    PERF("particles");
     if (!cables.empty() && cableVs_ && cablePs_) {
         ctx->IASetInputLayout((ID3D11InputLayout*)layout_);
         ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);

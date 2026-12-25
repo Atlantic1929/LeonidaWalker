@@ -1,5 +1,6 @@
 # built / local
 *.exe
+*.dll
 *.log
 *.pkl
 tx/

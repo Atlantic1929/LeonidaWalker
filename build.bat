@@ -27,5 +27,6 @@ copy /y "%BUILD_DIR%\LeonidaWalker.exe" "%~dp0LeonidaWalker.exe" >nul || (
   echo The new build is in %BUILD_DIR%\LeonidaWalker.exe
   exit /b 1
 )
+if exist "%BUILD_DIR%\unicorn.dll" copy /y "%BUILD_DIR%\unicorn.dll" "%~dp0unicorn.dll" >nul
 echo.
 echo Done: %~dp0LeonidaWalker.exe

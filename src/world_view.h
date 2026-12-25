@@ -13,6 +13,7 @@
 
 #include "sky.h"
 #include "lamps.h"
+#include "effects.h"
 
 struct ID3D11Device;
 struct ID3D11DeviceContext;
@@ -70,15 +71,17 @@ struct WorldSubmesh {
 };
 struct WorldModel {
     std::string path, name;
-    std::string sign;            // texts the map puts on it (JSON for the bridge)
+    std::string sign;            // texts the map puts on it (JSON)
     int drawable = -1;
     bool batch = false;          // a batch LOD (x_batchlod / y_batch_slod): unloaded soon after it stops drawing
     bool imposter = false;       // a far plant's card
     bool foliage = false;        // used by grass batches: alpha-tested, never in the blended pass
-    enum { None, Requested, Loaded, Failed } state = None;
+    enum { None, Requested, Loaded, Failed } state = None; bool empty = false;      // empty: read, but holds nothing to draw (state Failed too)
     void* vb = nullptr; void* ib = nullptr;
     std::vector<WorldSubmesh> subs;
     size_t bytes = 0; uint64_t lastUse = 0;
+    uint64_t keep = 0;           // last frame a group of details needed it to be there, drawn or not: not unloaded meanwhile
+    uint64_t LastNeed() const { return lastUse > keep ? lastUse : keep; }
     int lod = 0;
     bool texReady = false;     // its textures are uploaded, at least their small versions (or failed, or it waited kTexWait)
     uint64_t texFrame = 0;     // when that was looked up
@@ -92,7 +95,7 @@ struct WorldModel {
     std::vector<float> rtPos; std::vector<uint32_t> rtIdx;
 };
 
-// one decoded part as the bridge sends it
+// one part of a model as native_mesh.cpp describes it
 struct WorldPart {
     std::vector<float> pos, nrm, uv, uv1, uv2; std::vector<uint32_t> idx; bool hasUV = false; uint64_t diffuse = 0, overlay = 0, noise = 0;   // uv1: layer tiling (terrain)
     uint64_t layers[4] = {};             // terrain blend: four colour layers ...
@@ -147,8 +150,9 @@ public:
                   const float* mn, const float* mx);
     void Clear();
     bool empty() const { return ents_.empty(); }
-    // grass batches (<index>.grass, written by the bridge): mapped, decoded near the camera. After SetWorld.
+    // grass batches (<index>.grass): mapped, decoded near the camera. After SetWorld.
     bool SetGrassFile(const std::wstring& path);
+    void KeepGrass(const std::vector<float>& boxes);      // only batches in these areas (x0, y0, x1, y1 each); none: all
     size_t grassBatches() const { return grass_.size(); }
 
     void Draw(float w, float h);           // input, visibility, rendering
@@ -180,6 +184,7 @@ public:
     bool detail = true;         // close-up detail textures
     size_t bulbFirst = 0; std::vector<uint32_t> bulbs;      // entities bulbFirst.. are lamps' bulbs: colour, a 1 outside, 2 in a room
     Lamps lamps; bool lampsOn = true;     // street lamps, room lamps, lit signs
+    effects::Particles particles; bool particlesOn = true;      // falling and splashing water
     float exposureNow = 0;      // what the picture is exposed with
     bool interiors = true;      // draw what is inside buildings
     float wear = 0.5f;          // vehicle props: how old they look (the game rolls it for each vehicle)
@@ -281,6 +286,8 @@ private:
     void MakeDetailNoise();
     void* foliagePs_ = nullptr;                // trees, grass: the game's dither pattern, per sample
     void* flowPs_ = nullptr;
+    void *partPs_ = nullptr, *partVs_ = nullptr, *partCb_ = nullptr, *partBuf_ = nullptr, *partSrv_ = nullptr, *dsOff_ = nullptr; size_t partCap_ = 0;
+    void DrawParticles(int& draws);
     void* flowVs_ = nullptr;
     void *cablePs_ = nullptr, *cableVs_ = nullptr;
     void *imposterPs_ = nullptr, *imposterVs_ = nullptr;

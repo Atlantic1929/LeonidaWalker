@@ -122,6 +122,12 @@ class Bridge:
     def cmd_rooms(self, req):
         return self.world.rooms()
 
+    def cmd_modifiers(self, req):
+        """The timecycle modifiers with these hashes (the program found the rooms that name them itself)."""
+        import openvi_timecycle
+        mods = openvi_timecycle.modifiers(self.world.bridge.browser, [p for p, e in self.search_index().rows], req['hashes'])
+        return {'mods': [{'hash': h, 'name': n, 'v': v} for h, (n, v) in mods.items()]}, b''
+
     def cmd_lights(self, req):
         """The world's lamps (openvi_lights.RECORD) and, after them, the planes that stop their light (5 floats each)."""
         import openvi_lights
@@ -377,7 +383,7 @@ def smooth_normals(positions, triangles):
     return np.ascontiguousarray(normals, dtype='<f4')
 
 
-KEPT = ('shared', 'world_water', 'rooms', 'timecycle', 'lights', 'world_tile')      # the same answer until the game or a script changes
+KEPT = ('shared', 'world_water', 'rooms', 'modifiers', 'timecycle', 'lights', 'world_tile')      # the same answer until the game or a script changes
 
 
 def files_stamp(browser):

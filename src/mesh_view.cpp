@@ -388,7 +388,7 @@ void MeshView::Draw(float w, float h) {
 bool MeshView::SaveObj(const std::wstring& path) const {
     FILE* f = _wfopen(path.c_str(), L"wb");
     if (!f) return false;
-    fprintf(f, "# LeonidaWalker (OpenVI) - Z up\n");
+    fprintf(f, "# LeonidaWalker - Z up\n");
     size_t base = 1;
     for (auto& p : parts_) {
         if (!p.visible) continue;

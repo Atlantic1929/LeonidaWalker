@@ -45,11 +45,11 @@ BC6H (HDR) textures are shown as a tone-mapped 8-bit preview.
 `--check-chunks file.ttpf result.txt` (tries to unpack every chunk), `--select N`, `--mip N`, `--tab grid|hex|struct`, `--size 1500x900`, `--find`,
 `--capture picture.png` (draws some frames, saves the picture and quits).
 
-## RPF9 archives (OpenVI)
+## RPF9 archives
 
-Switch to **RPF9 archives (OpenVI)** in the top-right corner (or start with `--rpf9`). The archive work is done by
-[OpenVI](https://github.com/PhialsBasement/OpenVI): `scripts/openvi_bridge.py` runs as a child process and talks to
-the program over stdin/stdout. Requirements: Python and an OpenVI checkout, set up as its README says.
+Switch to **RPF9 archives** in the top-right corner (or start with `--rpf9`). The program reads the archives itself (`src/rpf9.cpp`, `src/service.cpp`).
+Its readers are ports of [OpenVI](https://github.com/PhialsBasement/OpenVI)'s; the Python scripts it once ran as child processes are in `tools/python_reference`.
+Needed from outside: OpenVI's lists of names (`data` folder) and, for encrypted files, the key files.
 Paths are set in **RPF9 > Settings** and stored in `rpf9_settings.ini` next to the exe.
 
 - **Tree:** every archive, folder and nested archive, loaded as rows are expanded (arrow keys work).
@@ -81,9 +81,7 @@ city centre by default: the four terrain tiles around (0, 0) plus every city dis
   kept (the index entity has children and lies within its childLodDist); the rest are drawn by their own distance
   band (lodDist / childLodDist). A parent whose lodDist is shorter than its childLodDist (SLOD4 roots) gets twice
   its childLodDist.
-- The index is built once by the bridge and cached in `~/.cache/openvi/world/` (one tile: ~1.5 minutes; the four
-  central tiles: ~3.5 minutes and ~5 GB of memory while building; the viewer itself then needs ~1 GB).
-  The bridge answers with the cache file's path and the viewer maps it, so the index is never copied in memory.
+- The index of the whole map is built once and cached in `~/.cache/openvi/world/`; chosen tiles are cut out of it: what stands in them, and its far models.
 - **Load all tiles** (in the tile picker, or `--world-tile all`): every terrain tile and every environment district,
   162,893 maps -> 1.68 M entities, 24.8 M instances, 242 k models, a 2.1 GB `all.bin`. It is built by a streaming
   pass (each map packed into its records as it arrives, instances written straight to the file, parents linked
@@ -126,7 +124,7 @@ city centre by default: the four terrain tiles around (0, 0) plus every city dis
   multiply the paint by palette entry `colour0.b` (0..126; 127 and up = white), which is what makes walls cream,
   green etc. instead of white close up.
 - Paint layers tile on `texcoord1` (a steady ~3 m repeat on every face); `texcoord0` collapses to a line on some
-  large faces and stretched the textures into streaks. The bridge keeps `texcoord0` only for parts where `texcoord1`
+  large faces and stretched the textures into streaks. The program keeps `texcoord0` only for parts where `texcoord1`
   collapses on more of the surface.
 - Plain diffuse shaders take the palette colour too (their textures are grey). The palette's real colours end with
   white; an index into the magenta (ffbbff) filler after them means untinted.
@@ -182,6 +180,60 @@ city centre by default: the four terrain tiles around (0, 0) plus every city dis
 - Not drawn yet: masks of the blend shaders (cracks, AO).
 - Testing aid: hashes listed in `%TEMP%\ttpf_dump_hashes.txt` are decoded at start and written to `%TEMP%` as PNG.
 
+### Reading models
+
+- `src/rpf9.cpp` (tables, zlib chunks, resources) and `src/native_mesh.cpp` (geometry, material rules) run on
+  "Load threads" threads of the program. Of what the map needs only one model is encrypted (`generic_grass/ip_slod_imposter`, plants far away); the tables of contents are read in the
+  clear from `~/.cache/openvi/toc`; what is encrypted is the next section's.
+- Sign texts, vehicle paint, far marsh water and plant pictures: `src/special.cpp`.
+- `src/hashes.h` holds the parameter names of the game's shaders.
+- Check: `--native-check <game folder> <list> <folder> [threads]` writes the replies for a list of models (`path TAB drawable`). 13,035 random models
+  gave the same as Python, and so did 9,483 with signs, vehicle paint, plant pictures and marsh water (4,243 the same bytes, the rest within 1e-4).
+- City view: 6 s to load against 9 s with Python, whose 3 to 4 processes took 3.2-3.9 GB more; all models of 8,000 drawn at random can be read.
+- A model without an archetype box counts as "maybe in view" only until it has been loaded once, and what a group of details needs is not unloaded.
+  Before, some 10 models a second were unloaded and loaded again with the camera at rest, and their groups flickered to the coarse model.
+
+### Encrypted tables and files
+
+- `third_party/rpf9crypt` (a separate C++ version of OpenVI's decryption, **not in this repository**; the program builds without it) opens the tables of contents and
+  the 1,398 encrypted files: it runs the cipher function of the game's own program file in Unicorn. It holds no key and no address; those are read from the
+  files named in the settings (program file, key folder, `crypt.cfg`). `src/crypt.cpp` is the only place that calls it.
+- A table that is missing, or whose first 64 bytes are not the archive's any more, is made again before the index: all 4,373 in 25 s.
+- `src/timecycle_files.cpp` reads weathers and timecycle modifiers (XML, not encrypted), kept in `native_timecycle.json` / `native_modifiers.json`.
+- `unicorn.dll` lies beside the program and is loaded when first needed. Without it, or built without the folder, encrypted files stay closed and missing tables cannot be made.
+- Without it the tables come from OpenVI's `rpf9_nested.py`, and the world lacks one model, `ip_slod_imposter`. Tried with an empty cache and only the tables there: the map is up in 45 s, the picture is the same.
+- Checked: 4,373 tables, 1,395 files, 24 weathers and 1,322 modifiers the same as Python's. From an empty cache the whole map is ready in 51 s.
+- Check: `--native-files <game folder> <rpf9_names.tsv> <file>` lists every encrypted member with a checksum.
+
+### Answers for the windows
+
+- `src/service.cpp` answers the archive tree, previews, search, the model viewer, the water map and the shared textures on two threads (quick and slow questions).
+  `src/readers.cpp`, `src/pso.cpp` turn some 35 kinds of files into trees for the **Decoded** tab, `src/tree.h` writes them, `src/texdict.cpp` reads texture dictionaries.
+- Checked with `--service-check <game folder> <list> <folder> [threads]` against `tools/python_reference`: 1,349 random members of 39 resource types and plain files:
+  trees, texts, meshes, types and sizes the same; textures too, but BC6H (HDR), which is shown tone mapped here and was cut at white there. Also the same: search,
+  model search, 60 models of the model viewer, water map, shared textures, tile list.
+- The archives are open in a second (Python: some 10 s); the first search reads all 1,255,039 names in 1.6 s (10-30 s before).
+- Testing aids: `TTPF_FIND=<text>` searches and opens the first member found, `TTPF_EXPAND=<path>` opens the tree down to it.
+
+### Making the map's index
+
+- `src/world_index.cpp` makes the whole map's index (tile "all"), the interiors, their rooms and the lamps from one pass over the map files; `src/pres.h`
+  reads the game's typed files in place. About 37 s and 1 GB of memory on 14 threads, against some 13 minutes for the three searches in
+  Python. Kept in `~/.cache/openvi/world` (`all.*`, `native_all.*`), made again when an archive of the game changes. `native_build.log` there tells how it went.
+- The files have the format of the Python scripts, to compare the two.
+- The interiors and bulbs are in files of the program's own (`native_all.*`): the Python scripts write `all.bin.interiors` / `.bulbs` with other model numbers.
+  The kept index remembers the size and time of its files and is made again when one was changed.
+- Compared with the Python index: 1,692,007 entities, the interiors' 605,020 entities, 5,802 rooms, 363,981 lamps, 172,233 bulbs and 3,649 texts are the
+  same. New: 637 map files with 76,543 instances and 277 grass batches, and boxes for 120,642 entities. Two members of a folder can have the
+  same name and different types; Python opened them by path and got the other one (collision data) without a word.
+- The map is spread over the packs: besides the 53 terrain tiles of `levels.rpf` four are in `story000.rpf` (the south-west corner with the airfield island) and one in
+  `shared_minigame000.rpf` (a mountain in the sea, scenery of a minigame: the game may show it only then). City districts are taken from every pack as well.
+- Every plant imposter (9.0 million, all but 39) and 84 % of the batchlods stand at the very place of the model they stand in for: each starts where that one ends
+  (`OwnReach`); the others start where the farthest-reaching one within 1-2 km ends. The largest of the whole map, used before, left gaps with no tree at all.
+- Models known only by a hash are matched by their box: the nearest within 5 cm (Python: the first one found; 15 entities differ).
+- Grass turns and picks its plants by the batch's number. Batches are now in the order of their paths, so they look the same after every build.
+- Check: `--native-world <game folder> <rpf9_names.tsv> <folder> [round]` makes the index in another folder; `round` cuts numbers to four decimals as Python does.
+
 ### Direct3D 12 and ray traced shadows
 
 - The program draws with Direct3D 11 on the fast GPU of a laptop (the export `NvOptimusEnablement` and
@@ -200,8 +252,7 @@ city centre by default: the four terrain tiles around (0, 0) plus every city dis
   the same triangles.
 - Costs on an RTX 4070 Laptop GPU in a dense street: structures 230-280 MB, rays under 1 ms, the top level 0.2-0.3 ms;
   (figures from when all drawing went through D3D11On12, which cost 11 ms a frame; see "Speed" for today's).
-- "Load threads": world models are decoded by this many Python processes (the bridge plus extra ones; about 170 MB
-  each). 8 threads loaded a street view in 21 s against 55 s with one. Saved as `load_threads` in `rpf9_settings.ini`;
+- "Load threads": world models are read by this many threads of the program. Saved as `load_threads` in `rpf9_settings.ini`;
   `--load-threads N` sets it for one run. `--world-cam x,y,z,yaw,pitch,boxes,rt` takes 0 as 7th value to start
   without ray traced shadows.
 
@@ -209,11 +260,10 @@ Test options: `--world-tile "PATH[;PATH...]"`, `--world-cam x,y,z,yawDeg,pitchDe
 (with `--capture`). Environment variable `TTPF_OPEN_TILES=1` opens the tile picker at start.
 
 Test options: `--rpf9-open PATH`, `--rpf9-tab info|hex|decoded|textures|3d`, `--rpf9-lod N` (with `--capture`).
-Bridge errors go to `openvi_bridge.log` next to the exe.
 
 ### Sky, sun, haze and time of day
 
-`scripts/openvi_timecycle.py` reads the game's timecycle, `src/sky.cpp` turns it into light, the shaders in `src/world_view.cpp` use it (cbuffer A,
+`tools/python_reference/openvi_timecycle.py` reads the game's timecycle, `src/sky.cpp` turns it into light, the shaders in `src/world_view.cpp` use it (cbuffer A,
 texture t28). The toolbar has a time slider and the weathers.
 
 - **Data:** `common/data/timecycle/w_*.xml` (region GLOBAL, 13 hours a day), hours and easing from `levels/americas/time.xml`.
@@ -230,7 +280,7 @@ texture t28). The toolbar has a time slider and the weathers.
   `tools/shots/shots.sh` renders the eight test cameras.
 
 ### Lamps
-`scripts/openvi_lights.py` finds every lamp once (about 6 minutes, 10 to 12 processes; kept in `~/.cache/openvi/world/lights.npz`): 363,981 lights, 101,526
+`tools/python_reference/openvi_lights.py` finds every lamp once (about 6 minutes, 10 to 12 processes; kept in `~/.cache/openvi/world/lights.npz`): 363,981 lights, 101,526
 of them in rooms, and 172,233 bulbs. Without that file the map opens first and the lamps come when the search is done; their bulbs at the next start.
 
 - **Where they are**: an archetype (pres.v74) lists its lights in extension `0x27922c43` and named variants in `0x7af058f7`; a placed entity picks a
@@ -309,7 +359,7 @@ near model has its textures, it is drawn instead (`far_model_without_texture`). 
   left a hole, until a visit from another side had taught the viewer the model's real size.
 
 ### Interiors
-Same design as GTA V's MLOs (`scripts/openvi_interiors.py`, "Interiors" checkbox on the World tab):
+Same design as GTA V's MLOs (`tools/python_reference/openvi_interiors.py`, "Interiors" checkbox on the World tab):
 - `levels/.../interiors/*_metadata` (pres.v74): an archetype of type `10506455` is an interior (1358). It lists its entities
   (`ccab9307`, relative to the interior), rooms (`cd20d7a8`), portals (`89f7e992`) and entity sets (`45bcb930`).
 - A map entity of type `09cc28be` places one (2242). `53df8649` names the entity sets that are on from the start.
@@ -340,11 +390,10 @@ are loaded at 128 texels (r and g only); lit by the vehicle props' reflection co
 Vertex format `29` holds two encodings, told apart by bit 31. Set: octahedral normal with 10 + 10 bits. Clear: 8 + 8 bits. Reading all of
 them as 10 + 10 left single vertices with a wrong normal, seen as small dark or bright rings. Measured on 27 million vertices of 25,612
 meshes: 0.4 % have bit 31 clear; of those, 8 % agreed with the surface before and 58 % do now (90 % for the others; most of the gap is in
-meshes whose other normals do not follow the surface either). `packed_normals` in `scripts/openvi_world.py`.
+meshes whose other normals do not follow the surface either). `packed_normals` in `tools/python_reference/openvi_world.py`.
 
 ### Start-up
-The bridge keeps its answers that only depend on the game's files (map index, rooms, water map, timecycle, shared textures) in
-`~/.cache/openvi/world/replies` and gives them again until an archive, a script or an index changes (`files_stamp`; `TTPF_NO_KEPT=1` turns it off).
+What only depends on the game's files (map index, rooms, lamps, timecycle) is kept in `~/.cache/openvi/world` until an archive changes.
 The map is asked for first. It is there 3.3 s after the start instead of 15.6 s. Testing aid: `TTPF_START_LOG=<file>`.
 
 ### Load order
@@ -488,7 +537,7 @@ entity's own sign texts. The meshes near the ray are read back from the GPU on t
 
 - Street names, headstones, tee markers ... are entity extension 0xf41297be: a list of texts with font, size, spacing,
   offsets, box, colour. The n-th text goes on the n-th geometry with shader `signs` (0x8e0475a1), once per connected
-  piece. `scripts/openvi_signs.py` lays them out; `<index>.texts.json` caches them (3649 entities).
+  piece. `tools/python_reference/openvi_signs.py` lays them out; `<index>.texts.json` caches them (3649 entities).
 - The byte at drawable model +0x34 is a render mask: without bit 0 the model is not drawn in the main view (simplified
   shapes for shadows, reflections, rain).
 - Batch LOD names have several spellings (`_batchlod`, `_batch_lod`, `_batch_slod`, `_batchslod`, `_bathchslod` ...);
@@ -527,7 +576,7 @@ Building, prop, kerb and road-decal materials, read from the compiled shaders (`
 
 - `standard_vehicle_2lyr_prop`, `reflector_prop`, `wheel_2lyr` have no colour texture: each vertex carries a material number (colour0.a x 255).
   Their texture parameters share names with the paint shaders but hold masks, `c8e8c282` too (a flat olive default): none is drawn as colour.
-- `scripts/openvi_vehicles.py` follows the game's data (PRES files in `packs/packs/base/data/vehicles/vehicle_metadata/`): record `f9749148`
+- `tools/python_reference/openvi_vehicles.py` follows the game's data (PRES files in `packs/packs/base/data/vehicles/vehicle_metadata/`): record `f9749148`
   lists props (`8856f65a`, murmur3 names) and names their kit (`cff74a31`); the kit, record `f14244fd`, has colour sets (`78476477`), each one
   material name per number (`2efff0ae` / `4f9f7603`, joaat: "midnight blue", "black plastic1", "leather cream2"). Kept in
   `vehicle_props.json` in the world cache (12 s to build). A few props with these shaders have no kit and stay grey.
@@ -555,6 +604,10 @@ Building, prop, kerb and road-decal materials, read from the compiled shaders (`
 - Water (`water_micro_geom`, 7f3a6aa9): scattering `2c64469d`, extinction `701c8911` (1/1000 per metre); where they are 0, the world
   atlas `textures/textures/waterfogatlas` (512 m tiles). Transmittance exp(-extinction x depth), Fresnel 0.02 + 0.98 (1-c)^5.
   The waves are an approximation (two noise layers; the game simulates them). Rain wetness is not drawn.
+- Water in basins (`water_bucket`, 27a48605: rock pools, fountain bowls): no textures; the game sends it through the same water resolve,
+  so it is drawn as water with its own scattering, extinction, `ripplebumpiness` (b9470b30) and `ripplescale` (d3cd3e65). In the rock
+  waterfall downtown (`ds_07b_vfx_water_01`) the sheet lies only 2 to 7 cm above much of the rock, so it is nearly clear there. Stand-in:
+  the ripples are our two noise layers scaled by those two values (scale relative to the pools' 0.04).
   Marsh water (`*_waterveg`, 64 m tiles): a tile holds three sheets, the water's square at height 0 and two squares turned by 45
   degrees, one at +1 m and one at -1 m (27 of 2848 tiles: down to -8 m); rivers and pools have one triangle 3 m down (its own flag,
   83c0c9e3 = 1). `CS_GenerateWaterPatches` reads no triangles: a record of 84 bytes per tile holds the box, a mask and a height texture,
@@ -568,7 +621,7 @@ Building, prop, kerb and road-decal materials, read from the compiled shaders (`
   the tile's piece (checked across the edges of 684 pairs of tiles), far tiles have pictures of their own. A stand-in: the game lays three
   tiling plant textures there (`surfacedetailtexture0`-`2`), and those are not in its files. `TTPF_NO_PLANTS=1` leaves them out.
 - Textures under several names: a model may ask for an id that is in no atlas. `textures/#fab49ff13d01e721` (`EDUP`, u32 count, then sorted
-  u64 pairs) gives the id under which the atlases keep the same picture; bridge command `shared`, `atlas::SetSame`. Ids are the murmur3 name
+  u64 pairs) gives the id under which the atlases keep the same picture; `Service::Shared`, `atlas::SetSame`. Ids are the murmur3 name
   hash (`rpf9_namehash`). About half of all texture references that looked missing are such copies; most of the rest are embedded palettes.
 - Power lines (`cable`, 01605013; 7,650 models in the `*_occl` folders): strips without width. `texcoord0.x` = +-1 edge, `.y` = slack in
   metres (how far the wind moves it), normal = direction of the line, `colour0.rg` = wind phase, `.a` = mix of `cablediffuse` and
@@ -582,9 +635,26 @@ Building, prop, kerb and road-decal materials, read from the compiled shaders (`
   fall. The sheets sway (`fvs`): perlinnoise moves the
   points along the normal and tangent (`084b2443`, `6908ccdd`, `dfb14632`, weights `colour2.g/.b`). Noise images are the game's own, from
   `textures/textures/graphics/graphics`: `83c6939e` (three channels, cell-shuffled for the ragged edges) and `17a0d013`, "perlinnoise".
-  Testing aids: `TTPF_TIME=<s>` holds the water still, `TTPF_NO_SWAY=1`. Approximation left: blurred refraction.
+  Testing aids: `TTPF_TIME=<s>` holds the water still, `TTPF_NO_SWAY=1`. The normals follow the game: the two layers are averaged, set to
+  unit length, then scaled by `f6712b81`. The opacity says how much of the water is there;
+  foam (squared, colour `d968ecd3`) and the fade near the camera do not pass through it. Thickness follows the viewing angle only by the share
+  `4c844830`, at most `5775351a`. The surface colour `c8e8c282` of the waterfall downtown is not in the atlases and is taken as white.
+  Approximations left: blurred refraction; what a sheet mirrors below the horizon is the ambient
+  light from there, not the scene.
   Shaders were matched by where their constant
   loads start (vertex and mesh shaders start at `0xBFA0....`).
+- **Particles** (`src/effects.cpp`, `kParticleHlsl` in `world_view.cpp`; checkbox Particles): so far `ent_amb_fountain_shower` and `ent_amb_fountain_splash`
+  (545 in the map); another effect is drawn once its name is in `kKnown` (and `kVersion` of the index raised), as long as it uses the behaviours below.
+  - Where: archetypes and entities have extension `89ae90e2`, list `69dfc05e`: `d8950703` place, `52d24328` turn, `727cee59` name, `6bbceb55` the surface it comes from
+    (drawable + 0xD0: triangles and the running share of their area), `6f8c8277` parameters. In `native_all.effects`.
+  - What: `effects/vfxentityinfo` gives asset, rule and default parameters; `effects/ptfx/fxlists/ent_core_amb` the rule: effect -> events -> emitter + particle. A parameter (Count, LifeTime,
+    psize ...) is an evolution 0..1: value = base + sum of (evolved - base) x weight. `LOD` follows the distance (effect + 0xAC, 0xB0); drawn to + 0xA8, fading from + 0xA4.
+  - How: birth, movement, size (random between min and max, x the emitter's percent, + stretch x speed), orientation (mode 2 flat, 4 along its way, 10 the emitter's up, 11 facing with its way up) and the 2 x 2
+    frames are read from `GpuParticleEmit`, `GpuParticleUpdate`, `PreRenderSprite`, `DrawBatch`. On the processor here (4300 particles: 0.6 ms). Flat ones are projected on what is under them.
+  - Not the game's, or not settled: roughness 0.3 and 2 % reflection for drops (which constant of the rule is which is not known); light is ambient + sun without shadows, lamps do not light them;
+    wind and the pull of the emitter's matrix (MatrixWeight) are left out; the blurred refraction through drops is left out; the bending of images (UvDistortion) is approximate;
+    drops do not collide (Collision), they end at ZCull or with their life; whether the turn of an effect is stored inverted could not be told from the five cases measured (under 2 cm apart).
+  - Testing aids: `TTPF_TIME` holds them at one moment, `TTPF_NO_PARTICLES=1`.
 - Decal relief: normals are added with opacity `9db47191` x the decal's alpha, also where the colour opacity is 0.
 - Foliage: a pixel is dropped where the game's interleaved gradient noise exceeds alpha; edge-on tree cards fade by
   `99e1491e`, `115c0c4d`, `3d5582bc`. The grass edge constants were not identified. `ip_slod_imposter` cards are made at
