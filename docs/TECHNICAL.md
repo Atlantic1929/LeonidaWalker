@@ -69,9 +69,8 @@ Paths are set in **RPF9 > Settings** and stored in `rpf9_settings.ini` next to t
 
 ## World (map streaming)
 
-Pick **World** in the top-right corner (or run `LeonidaWorld.cmd` / `LeonidaWalker.exe --world`). It streams the
-city centre by default: the four terrain tiles around (0, 0) plus every city district map over them
-(downtown, port, airport, beaches, islands). **Tiles...** opens a map of all terrain tiles to choose another area.
+Pick **World** in the top-right corner (or run `LeonidaWorld.cmd` / `LeonidaWalker.exe --world`). It streams
+the whole map (`all`) and starts over the city. **Tiles...** opens a map of all terrain tiles to choose a smaller area.
 
 - `pres.v73` map data (GTA V's ymap): entities with position, rotation, scale, lodDist, childLodDist, numChildren,
   lodLevel and parentIndex (`0xd89231bd`, into the first map named by `0x75d16adf`); instanced rocks/plants with
@@ -185,6 +184,9 @@ city centre by default: the four terrain tiles around (0, 0) plus every city dis
 - `src/rpf9.cpp` (tables, zlib chunks, resources) and `src/native_mesh.cpp` (geometry, material rules) run on
   "Load threads" threads of the program. Of what the map needs only one model is encrypted (`generic_grass/ip_slod_imposter`, plants far away); the tables of contents are read in the
   clear from `~/.cache/openvi/toc`; what is encrypted is the next section's.
+- `data/places.bin` (`tools/make_places.py`, read by `src/places.cpp`) stands in for the tables of contents: for each of the 1,255,039 files the hash of its name, place,
+  sizes, type and whether it is encrypted, 16.8 MB. An archive is known by a checksum of its first 64 bytes. At the first start it is unpacked into
+  `~/.cache/leonidawalker/toc` (51 MB), as small tables that `src/rpf9.cpp` reads like the game's. The map's index made from it is the same, byte for byte, as the one made from the real tables.
 - Sign texts, vehicle paint, far marsh water and plant pictures: `src/special.cpp`.
 - `src/hashes.h` holds the parameter names of the game's shaders.
 - Check: `--native-check <game folder> <list> <folder> [threads]` writes the replies for a list of models (`path TAB drawable`). 13,035 random models

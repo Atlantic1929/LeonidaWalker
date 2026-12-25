@@ -4,6 +4,8 @@ LeonidaWalker is under the [MIT licence](LICENSE). Parts of it come from others:
 
 ## OpenVI
 
+The lists of names in `data` (`rpf9_names.tsv`, `pso_names.json`, `bone_names.tsv`, `ptfx_behaviour_members.tsv`) are OpenVI's, unchanged.
+
 The readers of the game's files (`src/rpf9.*`, `src/pres.h`, `src/pso.cpp`, `src/readers.cpp`, `src/decode.h`, `src/texdict.*`, and parts of `src/service.cpp`,
 `src/native_mesh.cpp`, `src/world_index.cpp`, `src/special.cpp`, `src/effects.cpp`) and the scripts in `tools/python_reference` are derived from or built on
 [OpenVI](https://github.com/PhialsBasement/OpenVI) by Phial. The author allowed derivations to be published, asking for a link back to OpenVI. OpenVI itself carries

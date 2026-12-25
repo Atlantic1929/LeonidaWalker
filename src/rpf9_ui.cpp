@@ -22,6 +22,7 @@ extern std::string g_gpuName, g_apiName;
 #include "atlas.h"
 #include "service.h"
 #include "crypt.h"
+#include "places.h"
 #include "native_mesh.h"
 #include "timecycle_files.h"
 #include "world_index.h"
@@ -46,8 +47,7 @@ enum Kind { K_ROOT, K_FOLDER, K_ARCHIVE, K_MEMBER };
 enum Tab { T_INFO, T_HEX, T_DECODED, T_TEXTURES, T_3D, T_TEXT, T_COUNT };
 const char* kTabNames[T_COUNT] = {"Info", "Hex", "Decoded", "Textures", "3D", "Text"};
 // the city centre: the four tiles around (0, 0)
-const char* kDefaultTile = "levels/levels/americas/map/terrain/n01_e01_n04_e04;levels/levels/americas/map/terrain/n01_w01_n04_w04;"
-                           "levels/levels/americas/map/terrain/s01_e01_s04_e04;levels/levels/americas/map/terrain/s01_w01_s04_w04";
+const char* kDefaultTile = "all";
 const char* kLodLevelNames[] = {"HD", "LOD", "SLOD1", "SLOD2", "SLOD3", "SLOD4", "instances", "?"};
 
 struct Node {
@@ -116,7 +116,7 @@ struct State {
     std::wstring cmdOpen; int cmdTab = -1, cmdLod = 0;
     // world
     struct FromFile { std::future<Reply> f; std::function<void(Reply&)> done; }; std::vector<FromFile> fromFiles;      // small things made from the game's files
-    std::future<Reply> worldIndex; world_index::Progress worldSteps; std::function<void(Reply&)> worldIndexed;
+    std::future<Reply> worldIndex; double worldSince = 0; world_index::Progress worldSteps; std::function<void(Reply&)> worldIndexed;
     WorldView world; bool worldInit = false, worldLoading = false, worldAuto = false;
     struct TileInfo { std::string name; float mn[2], mx[2]; int maps; bool sel; };
     std::vector<TileInfo> tiles; bool tilesAsked = false, tilesOpen = false;
@@ -180,7 +180,7 @@ void LoadSettings() {
     fs::path exe = S.exeDir, up = exe.parent_path();
     S.cfg.file = (exe / L"rpf9_settings.ini").wstring();
     // varsayılanlar: ortam değişkenleri, sonra exe'nin yanındaki klasörler
-    b.lists = EnvW(L"OPENVI_DIR"); if (!b.lists.empty()) b.lists = (fs::path(b.lists) / L"data").wstring(); else b.lists = FirstExisting({exe / L"names", up / L"names", exe / L"OpenVI" / L"data", up / L"OpenVI" / L"data"});
+    b.lists = EnvW(L"OPENVI_DIR"); if (!b.lists.empty()) b.lists = (fs::path(b.lists) / L"data").wstring(); else b.lists = FirstExisting({exe / L"data", exe / L"names", up / L"names", exe / L"OpenVI" / L"data", up / L"OpenVI" / L"data"});
     b.game = EnvW(L"RPF9_GAME");
     b.exe = EnvW(L"RPF9_EXE");
     b.keybank = EnvW(L"RPF9_KEYBANK"); if (b.keybank.empty()) b.keybank = FirstExisting({up / L"openvi_keys" / L"keybank", exe / L"openvi_keys" / L"keybank"});
@@ -195,6 +195,7 @@ void LoadSettings() {
         else if (k == "game") b.game = v; else if (k == "exe") b.exe = v; else if (k == "keybank") b.keybank = v; else if (k == "crypt_cfg") b.cryptCfg = v;
         else if (k == "load_threads") S.cfg.loadThreads = std::clamp(_wtoi(v.c_str()), 0, 64);
     }
+    std::error_code ec; if (!fs::exists(fs::path(b.lists) / L"rpf9_names.tsv", ec) && fs::exists(exe / L"data" / L"rpf9_names.tsv", ec)) b.lists = (exe / L"data").wstring();       // (the program was moved)
     if (b.exe.empty() && !b.game.empty()) b.exe = (fs::path(b.game) / L"game_scarlett_master.exe").wstring();
 }
 void SaveSettings() {
@@ -248,9 +249,25 @@ std::map<std::string, std::wstring> ArchivesIn(const std::wstring& game) {
     for (fs::recursive_directory_iterator it(game, fs::directory_options::skip_permission_denied, ec), end; !ec && it != end; it.increment(ec)) if (it->path().extension() == L".rpf") o.try_emplace(Utf8(it->path().stem().wstring()), it->path().wstring());
     return o;
 }
-bool TableThere(const std::string& name, const std::wstring& archive) {
-    char a[64] = {}, b[64] = {}; std::ifstream t(fs::path(NativeMeshes::TocDir()) / Wide(name) / L"000000000000.toc.bin", std::ios::binary), f(fs::path(archive), std::ios::binary);
-    return t.read(a, 64) && f.read(b, 64) && !memcmp(a, b, 64);
+// The tables of contents: OpenVI's own, where it has made them all; else a folder of the program's, filled from data/places.bin, which
+// goes with one version of the game, and from OpenVI's for archives that are of another one
+const places::Pack& KnownPlaces() { static const places::Pack p((fs::path(S.exeDir) / L"data" / L"places.bin").wstring()); return p; }
+std::wstring CacheDir(const wchar_t* of, const wchar_t* what) { const wchar_t* home = _wgetenv(L"USERPROFILE"); return (fs::path(home ? home : L".") / L".cache" / of / what).wstring(); }
+std::wstring OpenViTables() { const std::wstring t = EnvW(L"RPF9_TOC_DIR"); return t.empty() ? CacheDir(L"openvi", L"toc") : t; }
+bool TableThere(const std::string& name, const std::wstring& archive) { return KnownPlaces().Knows(name, archive) || places::Current(name, archive, OpenViTables()) || places::Current(name, archive, CacheDir(L"leonidawalker", L"toc")); }
+void PrepareTables(const std::map<std::string, std::wstring>& archives) {
+    const std::wstring theirs = OpenViTables(), own = CacheDir(L"leonidawalker", L"toc"); NativeMeshes::TocDir(theirs); if (crypt::Ready()) return;
+    bool all = true; for (auto& [name, path] : archives) all = all && places::Current(name, path, theirs); if (all) return;
+    NativeMeshes::TocDir(own); std::vector<std::future<void>> work;
+    for (auto& a : archives) work.push_back(std::async(std::launch::async, [&, name = a.first, path = a.second] {
+        if (places::Current(name, path, own)) return;
+        if (KnownPlaces().Knows(name, path)) { KnownPlaces().Unpack(name, path, own); return; }
+        if (!places::Current(name, path, theirs)) return;
+        const fs::path from = fs::path(theirs) / Wide(name), to = fs::path(own) / Wide(name); fs::remove_all(to); fs::create_directories(to); const wchar_t* top = L"000000000000.toc.bin";
+        for (auto& f : fs::directory_iterator(from)) if (f.path().extension() == L".bin" && f.path().filename() != top) fs::copy_file(f.path(), to / f.path().filename());
+        fs::copy_file(from / top, to / top);
+    }));
+    std::string error; for (auto& w : work) try { w.get(); } catch (std::exception& e) { error = e.what(); } if (!error.empty()) throw std::runtime_error("The list of the game's files could not be written to " + Utf8(own) + ": " + error);
 }
 void StartFiles() {
     ResetTree(); S.started = true; S.native.reset(); S.files.reset(); S.meshes.reset(); S.filesError.clear();
@@ -258,13 +275,13 @@ void StartFiles() {
     if (!game.empty()) game = Nearby(game, L"common.rpf", {L"game", L"Content"});      // the textures are looked for right in it
     if (!game.empty() && !fs::exists(S.cfg.b.exe, ec)) S.cfg.b.exe = (fs::path(game) / L"game_scarlett_master.exe").wstring();
     crypt::Settings(S.cfg.b.exe, S.cfg.b.cryptCfg, S.cfg.b.keybank); atlas::Start(game);
-    const world_index::Paths paths = IndexPaths();
+    world_index::Paths paths = IndexPaths();
     if (game.empty() || !fs::is_regular_file(fs::path(game) / L"common.rpf", ec)) { S.filesError = "The game folder is not set or not there. Choose it in the settings."; S.cmdOpen.clear(); return; }
-    try { S.meshes = std::make_shared<NativeMeshes>(paths); } catch (std::exception& e) { S.filesError = e.what(); return; }
+    try { PrepareTables(ArchivesIn(game)); paths.toc = NativeMeshes::TocDir(); S.meshes = std::make_shared<NativeMeshes>(paths); } catch (std::exception& e) { S.filesError = e.what(); return; }
     if (S.meshes->files().List().empty()) { S.filesError = "No .rpf archives in " + Utf8(S.cfg.b.game); S.cmdOpen.clear(); S.meshes.reset(); return; }
     if (!crypt::Ready()) {        // tables of contents have to be there already
         std::string none; for (auto& [name, path] : ArchivesIn(S.cfg.b.game)) if ((name == "common" || name == "levels") && !TableThere(name, path)) none = name;
-        if (!none.empty()) { S.filesError = "The archives' tables of contents are not there yet (" + none + "). RPF9 > Settings says how to make them."; S.cmdOpen.clear(); S.meshes.reset(); S.native.reset(); return; }
+        if (!none.empty()) { S.filesError = "This is another version of the game than the program knows (" + none + ".rpf). RPF9 > Settings says what can be done."; S.cmdOpen.clear(); S.meshes.reset(); S.native.reset(); return; }
         S.status = "Encrypted files stay closed in this build";
     }
     if (!fs::exists(paths.names, ec)) S.status = "The list of names is missing (rpf9_names.tsv): files are shown by their numbers. Set its folder in the settings.";
@@ -1164,6 +1181,7 @@ void LoadWorld(bool rebuild) {
             std::vector<std::string> paths; std::vector<int> which; for (auto& m : r.head["models"].arr) { paths.push_back(m["path"].str()); which.push_back((int)m["drawable"].i64()); }
             S.world.particles.Start(S.meshes); S.world.particles.Set(std::move(fx), std::move(paths), std::move(which));
         }
+        if (static bool first = true; std::exchange(first, false) && !S.worldCamSet && areas.empty()) S.world.SetCamera(-1100, -1130, 960, 46, -31);      // over the city, not over the whole state
         if (S.worldCamSet) S.world.SetCamera(S.worldCam[0], S.worldCam[1], S.worldCam[2], S.worldCam[3], S.worldCam[4]);
         std::string gfile = r.head["grass_file"].str();
         if (!gfile.empty()) { S.world.SetGrassFile(Wide(gfile)); std::vector<float> boxes; for (auto& a : areas) boxes.insert(boxes.end(), {a.lo[0], a.lo[1], a.hi[0], a.hi[1]}); S.world.KeepGrass(boxes); }
@@ -1178,7 +1196,7 @@ void LoadWorld(bool rebuild) {
         };
         });
     };
-    S.worldSteps.all = S.worldSteps.done = 0;
+    S.worldSteps.all = S.worldSteps.done = S.worldSteps.part = 0; S.worldSince = ImGui::GetTime();
     const world_index::Paths paths = IndexPaths(); std::error_code ec;
     if (!S.files || !fs::exists(paths.names, ec)) { S.worldLoading = false; S.worldErr = !S.files ? S.filesError : "The list of names (rpf9_names.tsv) is missing: set its folder in the settings."; return; }
     S.worldIndex = std::async(std::launch::async, [paths, rebuild]() -> Reply {
@@ -1505,10 +1523,14 @@ void DrawWorld() {
     ImDrawList* dl = ImGui::GetWindowDrawList();
     if (w.empty()) {
         ImGui::Dummy(sz);
-        std::string msg = S.worldLoading ? "Indexing the tile and the city districts over it... (the first time takes several minutes; later loads use the cache)"
+        std::string msg = S.worldLoading ? "Opening the map..."
                         : !S.worldErr.empty() ? "Could not load the tile: " + S.worldErr
                         : "Press Load to stream this tile's map. Models are placed from the tile's map data (pres.v73).";
-        if (const int all = S.worldSteps.all; S.worldLoading && all) msg = "Making the map's index (once for this version of the game): file " + std::to_string((int)S.worldSteps.done) + " of " + std::to_string(all);
+        if (const int part = S.worldSteps.part, all = std::max(1, (int)S.worldSteps.all), done = S.worldSteps.done; S.worldLoading && part) {       // the first start with this version of the game
+            const char* what[3] = {"Step 1 of 3: listing the game's files", "Step 2 of 3: reading the map", "Step 3 of 3: writing the index"};
+            msg = std::string("Preparing the map. This is done once and takes about a minute.\n\n") + what[std::clamp(part, 1, 3) - 1] + (part == 2 ? "  " + std::to_string(done * 100ll / all) + "%" : "") + "\n" + std::to_string((int)(ImGui::GetTime() - S.worldSince)) + " s";
+            ImGui::SetCursorScreenPos(ImVec2(p0.x + sz.x / 2 - 200, p0.y + sz.y / 2 + 60)); ImGui::ProgressBar(part == 2 ? (float)done / all : -1.0f * (float)ImGui::GetTime(), ImVec2(400, 10), "");
+        }
         CenterMessage(dl, p0, sz, msg, S.worldErr.empty() ? IM_COL32(200, 205, 215, 255) : IM_COL32(230, 100, 107, 255));
         return;
     }
@@ -2012,24 +2034,24 @@ void DrawSettings() {
         if (title) { ImGui::SameLine(); if (ImGui::Button("Browse...")) { pick = PickFolderDialog(title); chosen = !pick.empty(); } }
         ImGui::PopID(); return chosen;
     };
-    text(C_DIM, "The map, the models and the archives need the three things below. Texture packs (.ttpf) open without them: \"TTPF textures\", top right.");
+    text(C_DIM, "The map and the models are read from your own copy of the game: show where it is, the rest happens by itself. Texture packs (.ttpf) open without it: \"TTPF textures\", top right.");
 
-    ImGui::Spacing(); ImGui::SeparatorText("1  The game's folder");
+    ImGui::Spacing(); ImGui::SeparatorText("The game's folder");
     if (field("game", S.sGame, L"Choose the game's folder")) CopyField(S.sGame, Nearby(pick, L"common.rpf", {L"game", L"Content"}));
-    text(s.game ? C_OK : C_BAD, s.game ? "OK: " + std::to_string(s.archives) + " archives" : S.sGame[0] ? "common.rpf is not in this folder." : "Choose the folder that holds common.rpf and the other .rpf archives of your own copy of the game.");
+    text(s.game ? C_OK : C_BAD, s.game ? "OK: " + std::to_string(s.archives) + " archives. The first start takes about a minute and some 6 GB on the disk of your user folder." : S.sGame[0] ? "common.rpf is not in this folder." : "Choose the folder that holds common.rpf and the other .rpf archives of your own copy of the game.");
 
-    ImGui::Spacing(); ImGui::SeparatorText("2  The lists of names, from OpenVI");
+    static bool askNames = false; if (ImGui::IsWindowAppearing()) askNames = !s.names;       // they come with the program
+    if (askNames) {
+    ImGui::Spacing(); ImGui::SeparatorText("The lists of names, from OpenVI");
     if (field("names", S.sLists, L"Choose OpenVI's folder")) CopyField(S.sLists, Nearby(pick, L"rpf9_names.tsv", {L"data", L"OpenVI\\data"}));
     text(s.names ? C_OK : C_BAD, s.names ? "OK" : "rpf9_names.tsv is not here. Download OpenVI (Code > Download ZIP), unpack it and choose its folder.");
     if (!s.names && ImGui::Button("Open OpenVI's page")) ShellExecuteW(g_hwnd, L"open", L"https://github.com/PhialsBasement/OpenVI", nullptr, nullptr, SW_SHOWNORMAL);
+    }
 
-    ImGui::Spacing(); ImGui::SeparatorText("3  The archives' tables of contents");
-    if (!s.game) text(C_DIM, "Looked at once the game's folder is right.");
-    else if (crypt) text(s.missing.empty() ? C_OK : C_DIM, s.missing.empty() ? "OK" : "Made by the program when it starts, with the files below.");
-    else if (s.missing.empty()) text(C_OK, "OK: all " + std::to_string(s.archives));
-    else {
-        text(C_BAD, std::to_string(s.missing.size()) + " of " + std::to_string(s.archives) + " are not there yet, or belong to another version of the game.");
-        text(C_DIM, "They are encrypted, and this program does not decrypt: OpenVI makes them, once. Set OpenVI up as its README says, then run this in PowerShell. This window sees by itself when they are there.");
+    if (s.game && !crypt && !s.missing.empty()) {
+        ImGui::Spacing(); ImGui::SeparatorText("Another version of the game");
+        text(C_BAD, std::to_string(s.missing.size()) + " of " + std::to_string(s.archives) + " archives are of another version than the program knows. Look for a newer LeonidaWalker first.");
+        text(C_DIM, "Or have OpenVI make their tables of contents, which are encrypted; this program does not decrypt. Set OpenVI up as its README says, then run this in PowerShell. This window sees by itself when they are there.");
         static std::string cmd; const fs::path here = fs::path(S.exeDir), script = fs::exists(here / L"make_tables.py") ? here / L"make_tables.py" : here / L"tools" / L"make_tables.py";
         cmd = "python \"" + Utf8(script.wstring()) + "\" \"" + (s.names ? Utf8(fs::path(Wide(S.sLists)).parent_path().wstring()) : "<OpenVI's folder>") + "\" \"" + S.sGame + "\"";
         ImGui::PushID("cmd"); const float w = ImGui::CalcTextSize("Copy").x + ImGui::GetStyle().FramePadding.x * 2 + ImGui::GetStyle().ItemSpacing.x; ImGui::SetNextItemWidth(-w);

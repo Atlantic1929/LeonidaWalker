@@ -18,7 +18,8 @@ public:
     special::Special& special();
     rpf9::Archives& files();
     bool Box(const std::string& path, float* lo, float* hi);                     // of the finest level of the first drawable; false: none; throws
-    static std::wstring TocDir();
+    static std::wstring TocDir();                            // where the archives' tables are
+    static void TocDir(const std::wstring& folder);          // from now on
 private:
 public:
     struct Impl;

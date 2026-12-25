@@ -7,7 +7,7 @@
 #include "reply.h"
 
 namespace world_index {
-struct Progress { std::atomic<int> done{0}, all{0}; std::atomic<bool> stop{false}; };
+struct Progress { std::atomic<int> done{0}, all{0}, part{0}; std::atomic<bool> stop{false}; };
 struct Paths { std::wstring game, toc, names, cache; };        // names: OpenVI's data/rpf9_names.tsv; cache: ~/.cache/openvi/world
 struct Lights { std::vector<uint8_t> data; size_t lights = 0, cuts = 0; };
 struct Rooms { std::vector<float> rows; std::vector<uint32_t> names; };          // 18 floats, 3 hashes each (openvi_interiors.rooms)

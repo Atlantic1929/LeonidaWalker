@@ -69,12 +69,12 @@ Ready-made for Windows on the [releases page](https://github.com/Atlantic1929/Le
 
 - Windows 10 or 11 (64-bit) and a Direct3D 11 graphics card. 8 GB of video memory is what it was made on (RTX 4070 Laptop, 32 GB of RAM). Ray traced
   shadows need DXR 1.1 and can be switched off.
-- Your own copy of the game.
-- For everything but texture packs: a checkout of [OpenVI](https://github.com/PhialsBasement/OpenVI), set up as its README says. Two things come from it:
-  the lists of names (its `data` folder), and the archives' tables of contents, which are encrypted: `python make_tables.py OPENVI_FOLDER GAME_FOLDER`
-  (beside the program, in the source under `tools`) has OpenVI make them once, into `~/.cache/openvi/toc`. This repository has nothing that decrypts, and no keys.
-  After that no Python runs any more. The program's **Set up** window shows what is still missing.
-  Without OpenVI the **TTPF textures** mode still works.
+- Your own copy of the game (build 1.0.2.1). The program asks once for its folder; nothing else has to be set up. Texture packs open without it.
+
+What comes along in `data`: lists of names from [OpenVI](https://github.com/PhialsBasement/OpenVI), and `places.bin`, which says where in the archives each
+file lies (a hash of its name, place, size and type). The archives' own tables of contents are encrypted; this repository has nothing that decrypts, no keys
+and no game files. After an update of the game `places.bin` has to be made again: look for a newer release, or have OpenVI, set up as its README says, make the
+tables with `python make_tables.py OPENVI_FOLDER GAME_FOLDER` (`tools`); the **Set up** window tells when that is needed. The few files that are encrypted themselves stay closed.
 
 ## Build
 

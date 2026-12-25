@@ -19,7 +19,7 @@ add_executable(LeonidaWalker WIN32
     src/main.cpp
     src/ttpf.cpp
     src/mesh_view.cpp
-    src/rpf9_ui.cpp src/atlas.cpp src/world_view.cpp src/sky.cpp src/lamps.cpp src/rt_shadow.cpp src/rpf9.cpp src/native_mesh.cpp src/special.cpp src/world_index.cpp src/timecycle_files.cpp src/pso.cpp src/readers.cpp src/texdict.cpp src/service.cpp src/effects.cpp
+    src/rpf9_ui.cpp src/atlas.cpp src/world_view.cpp src/sky.cpp src/lamps.cpp src/rt_shadow.cpp src/rpf9.cpp src/places.cpp src/native_mesh.cpp src/special.cpp src/world_index.cpp src/timecycle_files.cpp src/pso.cpp src/readers.cpp src/texdict.cpp src/service.cpp src/effects.cpp
     ${CMAKE_BINARY_DIR}/rt_shadow_cs.h
     src/app.rc
     ${IMGUI}/imgui.cpp

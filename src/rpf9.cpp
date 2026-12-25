@@ -6,6 +6,7 @@
 #include <fstream>
 
 #include "crypt.h"
+#include "places.h"
 #include "rpf9.h"
 
 #include <set>
@@ -256,11 +257,15 @@ namespace {
 constexpr uint64_t kName = 0x73BCB72DCE74F11Full, kEncryption = 0x286030A358A789FBull;
 constexpr uint64_t kResource = 0xBA180AFB232D1B4Bull, kWide = 0x33F70DFAF2C50989ull, kCompact = 0x4EAA16DD829995BCull;
 struct View {
+    const places::Row* own = nullptr;               // a table of the program's own (places.h) in place of the game's
     const std::vector<uint8_t>& b; uint32_t rows = 0, columns = 0, trailing = 0, width = 0;
     size_t descriptors = 0, index = 0, values = 0, index2 = 0, values2 = 0;
     template <class T> T get(size_t at) const { if (at + sizeof(T) > b.size()) throw std::runtime_error("table ends early"); T v; memcpy(&v, b.data() + at, sizeof v); return v; }
     explicit View(const std::vector<uint8_t>& buf) : b(buf) {
         if (b.size() < 0x40 || memcmp(b.data(), "9FPR", 4)) throw std::runtime_error("not an RPF9 table");
+        if (b.size() >= 0x48 && !memcmp(b.data() + 0x40, places::kMagic, 4)) {
+            rows = get<uint32_t>(0x44); own = (const places::Row*)(b.data() + 0x48); if (b.size() < 0x48 + (size_t)rows * sizeof(places::Row)) throw std::runtime_error("table ends early"); return;
+        }
         const uint32_t second = get<uint32_t>(8), n1 = get<uint16_t>(26), size2 = get<uint32_t>(28);
         columns = get<uint16_t>(32); trailing = get<uint16_t>(34); rows = get<uint32_t>(36); width = b[44];
         const size_t a = b[45] & 1, mask = a ? ~(size_t)15 : ~(size_t)7, w = width;
@@ -271,9 +276,10 @@ struct View {
         values = (index + w * rows * (columns - trailing) + 7) & ~(size_t)7;
         index2 = (second + w - 1) & ~(w - 1); values2 = (index2 + w * rows * trailing + 7) & ~(size_t)7;
     }
-    int Column(uint64_t hash) const { for (uint32_t i = 0; i < columns; i++) if (get<uint64_t>(descriptors + 24 * i) == hash) return (int)i; return -1; }
+    int Column(uint64_t hash) const { if (own) return hash == kName ? 0 : -1; for (uint32_t i = 0; i < columns; i++) if (get<uint64_t>(descriptors + 24 * i) == hash) return (int)i; return -1; }
     const uint8_t* Value(uint32_t row, int c, size_t need) const {           // null: the row has none
         if (c < 0) return nullptr;
+        if (own) return row < rows && own[row].flags & places::Named ? (const uint8_t*)&own[row].name : nullptr;
         const uint32_t main = columns - trailing; const bool tail = (uint32_t)c >= main;
         const size_t at = (tail ? index2 : index) + width * ((size_t)row * (tail ? trailing : main) + (tail ? c - main : c));
         if (at + width > b.size()) return nullptr;
@@ -283,6 +289,12 @@ struct View {
         return size < need || v + size > b.size() ? nullptr : b.data() + v;
     }
     bool Location(uint32_t row, Entry& e, bool crypts = true) const {
+        if (own) {
+            if (row >= rows || own[row].flags & places::Nowhere) return false; const places::Row& r = own[row];
+            e.offset = r.offset; e.stored = 16ull * r.stored; e.decoded = r.decoded; e.system = r.system * 16; if (r.version != 255) e.version = r.version;
+            if (crypts && r.flags & places::Encrypted) e.crypt = std::make_shared<std::vector<uint8_t>>(64);       // that it is, not how
+            return true;
+        }
         if (const uint8_t* p = Value(row, Column(kResource), 18)) {
             uint32_t q[4]; memcpy(q, p, 16);
             e.system = q[0] & 0x7FFFFFF0; e.decoded = (uint64_t)e.system + (q[1] & 0xFFFFFFF0); e.stored = 16ull * q[2]; e.offset = 16ull * q[3]; e.version = p[16];

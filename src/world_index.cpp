@@ -302,6 +302,7 @@ Reply Build(const Paths& paths, Progress* progress, int threads) {
     if (threads <= 0) threads = std::max(2, (int)std::thread::hardware_concurrency() - 2);
     const std::string stamp = Stamp(paths);
     { std::error_code ec; for (auto n : {L"native_all.reply", L"all.json"}) fs::remove(fs::path(paths.cache) / n, ec); }        // stopped half way there is no index, not a mixed one
+    if (progress) progress->part = 1;                  // listing; 2: reading, counted; 3: writing
     rpf9::Archives files; files.Open(paths.game, paths.toc);
     files.Refresh(); say("tables of contents ready");
     std::vector<rpf9::Archives::Row> rows = files.All({2, 3, 4, 73, 74}, paths.names);
@@ -320,7 +321,7 @@ Reply Build(const Paths& paths, Progress* progress, int threads) {
         else if (map || Starts(p, "levels/")) maps.push_back({&r, map});
     }
     auto byPath = [](const Job& a, const Job& b) { return a.row->path < b.row->path; }; std::sort(side.begin(), side.end(), byPath); std::sort(maps.begin(), maps.end(), byPath); std::sort(hashed.begin(), hashed.end());
-    if (progress) { progress->all = (int)(side.size() + maps.size() + hashed.size()); progress->done = 0; }
+    if (progress) { progress->all = (int)(side.size() + maps.size() + hashed.size()); progress->done = 0; progress->part = 2; }
     int errors = 0, others = 0; auto step = [&] { if (progress) { progress->done++; if (progress->stop) throw std::runtime_error("stopped"); } };
     auto read = [&](const Job& j, const Wants& w) {
         Out o; o.version = j.row->e.version;
@@ -411,6 +412,7 @@ Reply Build(const Paths& paths, Progress* progress, int threads) {
             r.model = modelOf(g.model, none); r.count = (uint32_t)(g.raw.size() / 16); r.first = grassRecords; grassRecords += r.count; grassRows.push_back(r); grass.Put(g.raw.data(), g.raw.size());
         }
     });
+    if (progress) progress->part = 3;
     say(std::to_string(list.size()) + " maps, " + std::to_string(recs.size()) + " entities, " + std::to_string(instances) + " instances, " + std::to_string(errors) + " errors, " + std::to_string(others) + " files of another kind");
     grass.Put(grassRows.data(), grassRows.size() * 64); fseek(grass.f, 0, SEEK_SET);
     { struct { uint32_t magic = 0x31535247, version = 1, batches, zero = 0; uint64_t records, table; uint8_t pad[32] = {}; } h; h.batches = (uint32_t)grassRows.size(); h.records = grassRecords; h.table = 64 + grassRecords * 16; static_assert(sizeof h == 64); grass.Put(&h, 64); }

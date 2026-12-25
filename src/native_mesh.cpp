@@ -822,7 +822,10 @@ std::vector<std::pair<std::vector<float>, std::vector<int>>> raw::VertexSets(con
 }
 std::vector<float> raw::Normals(const std::vector<float>& p, const std::vector<uint32_t>& i) { return SmoothNormals(p, i); }
 
+static std::wstring g_toc;
+void NativeMeshes::TocDir(const std::wstring& folder) { g_toc = folder; }
 std::wstring NativeMeshes::TocDir() {
+    if (!g_toc.empty()) return g_toc;
     if (const wchar_t* t = _wgetenv(L"RPF9_TOC_DIR")) return t;
     const wchar_t* home = _wgetenv(L"USERPROFILE"); return (fs::path(home ? home : L".") / L".cache" / L"openvi" / L"toc").wstring();
 }
