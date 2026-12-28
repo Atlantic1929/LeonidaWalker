@@ -5,15 +5,18 @@
 struct ID3D11Device; struct ID3D11DeviceContext; struct ID3D11ShaderResourceView; struct ID3D11RenderTargetView;
 class Bloom {
 public:
-    // scene: the finished picture as the shaders wrote it (grade.h, Bright); target: 8 bits. share 0: only copied.
+    // several samples a pixel to one; direct: the direct sunlight (or null), joined the same way. false: not done
+    bool Join(ID3D11Device* dev, ID3D11DeviceContext* ctx, ID3D11ShaderResourceView* many, ID3D11ShaderResourceView* direct, ID3D11RenderTargetView* one, ID3D11RenderTargetView* directOne, int w, int h);
+    // the last steps. scene: the picture as light, exposed; target: 8 bits. share 0: scene is what the screen shows, only copied.
+    // stops: the exposure now (log2, per cd/m2), least: its lower end, around: how far each place goes to the exposure of its own surroundings,
+    // gain: the picture's unit in cd/m2 for that.
     // false: nothing was drawn. The constants of grade.h must be bound
-    bool Draw(ID3D11Device* dev, ID3D11DeviceContext* ctx, ID3D11ShaderResourceView* scene, ID3D11RenderTargetView* target, int w, int h, float share);
-    ID3D11ShaderResourceView* linear() const { return linSrv_; }      // the picture as light, exposed, without the gradient (when share > 0)
+    bool Draw(ID3D11Device* dev, ID3D11DeviceContext* ctx, ID3D11ShaderResourceView* scene, ID3D11RenderTargetView* target, int w, int h, float share, float stops, float least, float around, float gain);
     void Release();                         // the pictures
     void Shutdown();
 private:
     static const int kLevels = 8;
-    bool Size(ID3D11Device* dev, int w, int h);
-    void *linTex_ = nullptr, *tex_[kLevels] = {}, *rtv_[kLevels] = {}, *srv_[kLevels] = {}, *linRtv_ = nullptr; ID3D11ShaderResourceView* linSrv_ = nullptr;
+    bool Make(ID3D11Device* dev); bool Size(ID3D11Device* dev, int w, int h);
+    void *tex_[kLevels] = {}, *rtv_[kLevels] = {}, *srv_[kLevels] = {};
     void *vs_ = nullptr, *ps_[5] = {}, *cb_ = nullptr, *smp_ = nullptr, *blend_ = nullptr; bool failed_ = false; int w_ = 0, h_ = 0;
 };

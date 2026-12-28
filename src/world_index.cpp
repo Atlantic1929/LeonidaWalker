@@ -10,6 +10,8 @@
 #include <fstream>
 #include <functional>
 #include <map>
+#include <set>
+#include <sstream>
 #include <thread>
 #include <tuple>
 #include <unordered_map>
@@ -21,11 +23,12 @@
 #include "ttpf.h"
 #include "world_index.h"
 #include "effects.h"
+#include "decode.h"
 
 namespace fs = std::filesystem;
 namespace world_index {
 using pres::Obj; using pres::File;
-constexpr int kVersion = 6;                  // of the files this makes: raise it when they change
+constexpr int kVersion = 13;                  // of the files this makes: raise it when they change
 
 // ---- member names (joaat; the ones in hexadecimal are not known as text)
 enum : uint32_t {
@@ -60,17 +63,18 @@ struct Lamp { uint64_t arch; LightList own; std::map<uint32_t, LightList> varian
 struct Room { float box[6]; uint32_t mod[2], name; bool operator==(const Room& o) const { return !memcmp(this, &o, sizeof o); } };
 struct Interior { uint64_t id; Box box; std::vector<Local> ents; std::vector<std::pair<uint32_t, std::vector<Local>>> sets; std::vector<Room> rooms;
                   std::vector<Placed> lit; std::vector<std::pair<uint32_t, std::vector<Placed>>> litSets; };
-struct Place { uint64_t arch; std::array<float, 7> where; std::vector<uint32_t> on; auto key() const { return std::tie(arch, where, on); } };
+struct Place { uint64_t arch; std::array<float, 7> where; std::vector<uint32_t> on; uint32_t group = 0; auto key() const { return std::tie(arch, where, on); } };
 struct Ent { float pos[3], rot[4], sxy, sz, lod, child; int kids, level, parent, parentMap; uint32_t model; uint64_t arch; };
 struct Inst { uint32_t model; uint64_t arch; float lod; std::vector<float> m; };
 struct Batch { uint32_t model; float lo[3], hi[3], scale[2], lod, start, end, orient; std::vector<uint8_t> raw; };
 struct Text { uint32_t model; float pos[3]; int ent; std::string json; };
-using world_index::Far;
+using world_index::Far; using world_index::Window; using world_index::WindowGroup;
 struct Out {
-    std::vector<Far> far_;
+    std::vector<Far> far_; std::vector<Window> windows; std::vector<WindowGroup> groups;
     int version = 0; std::string error; bool other = false;
     std::vector<Arch> arch; std::vector<Interior> inside; std::vector<Lamp> lamps; std::vector<std::pair<uint32_t, int>> dict;
-    uint32_t name = 0; std::vector<uint32_t> parents; std::vector<Ent> ents; std::vector<Inst> inst; std::vector<Batch> grass; std::vector<Text> texts;
+    uint32_t name = 0, group = 0; uint64_t groupId = 0; std::vector<uint32_t> parents;       // group: the name scripts load it by, 0: always there
+    std::vector<Ent> ents; std::vector<Inst> inst; std::vector<Batch> grass; std::vector<Text> texts;
     std::vector<Place> places; std::vector<Placed> lit;
     std::vector<std::pair<uint64_t, std::vector<effects::Item>>> effects; std::vector<std::pair<int, effects::Item>> ownEffects;       // of an archetype; of one of ents
 };
@@ -180,12 +184,48 @@ static void ReadFar(const Obj& t, std::vector<Far>& o) {
     }
 }
 
+// The windows seen from far, group after group
+static void ReadFarWindows(const Obj& t, Out& o) {
+    if (!t) return; const pres::List all = t.list(0xF3CF83F7); if (!all.count || all.size != 28) return;
+    for (auto& g : t.objs(File::Joaat("groups"))) {
+        WindowGroup r = {}; const size_t first = (size_t)g.u(0x75DD6895); const pres::List flags = g.list(0x909AB2EF), mids = g.list(0x329ADD76); const Obj box = g.sub(0x1180F0B8);
+        if (!flags.count || flags.size != 4 || first + flags.count > all.count) continue;
+        box.vec(File::Joaat("min"), r.lo, 3); box.vec(File::Joaat("max"), r.hi, 3); for (int a = 0; a < 3; a++) r.mid[a] = (r.lo[a] + r.hi[a]) / 2;
+        if (mids.count > 2 && mids.size >= 12) memcpy(r.mid, &mids.f->d[mids.at + 2 * mids.size], 12);        // of the level at which the pictures take over
+        const pres::List reach = g.list(0xB6F6DE8E); for (size_t k = 0; k < 6; k++) r.reach[k] = k < reach.count ? (float)(uint32_t)reach.f->Whole(reach.spec.type, reach.spec.ref, reach.at + k * reach.size) : 600.f;
+        r.seed = (uint32_t)g.u(0xFFEC781A); r.type = -1; r.first = (uint32_t)o.windows.size(); r.count = (uint32_t)flags.count;
+        for (size_t k = 0; k < flags.count; k++) {
+            const uint8_t* p = (const uint8_t*)&all.f->d[all.at + (first + k) * 28]; Window w; memcpy(w.pos, p, 12); memcpy(w.edge, p + 12, 12); w.group = (uint32_t)o.groups.size();
+            w.flags = (flags.f->get<uint32_t>(flags.at + k * 4) & 0xFF00FFFF) | (uint32_t)p[26] << 16; o.windows.push_back(w);
+        }
+        o.groups.push_back(r);
+    }
+}
+
+// When lights are on: every group of lights of the map (92,262) is of a kind (offices, homes, a lobby ..), and a kind has its states
+// through the day. A file of blocks: a table of type and size, then each block; lists hold count, size, block | offset << 20
+static void ReadSchedule(const std::vector<uint8_t>& d, world_index::Windows& o) {
+    auto u = [&](size_t at) { if (at + 4 > d.size()) throw std::runtime_error("light groups: damaged"); uint32_t v; memcpy(&v, &d[at], 4); return v; };
+    struct Block { uint32_t type; size_t size, at; }; std::vector<Block> b; size_t at = 8;
+    while (u(at + 8) == 0xAAAAAAAA && u(at + 12) == 0xAAAAAAAA) { b.push_back({u(at), u(at + 4), 0}); at += 16; }
+    at = (at + 15) / 16 * 16; for (auto& x : b) { x.at = at; at = (at + x.size + 15) / 16 * 16; }
+    auto place = [&](size_t p) { const uint64_t ref = u(p) | (uint64_t)u(p + 4) << 32; const size_t k = ref & 0xFFFFF; if (!k || k > b.size()) throw std::runtime_error("light groups: damaged"); return b[k - 1].at + (size_t)(ref >> 20); };
+    std::unordered_map<uint32_t, int> kinds;
+    for (auto& x : b) if (x.type == 0xF798E8D1) for (size_t k = 0; k + 48 <= x.size; k += 48) {
+        const uint32_t n = u(x.at + k + 8); kinds[u(x.at + k)] = (int)o.types.size(); o.types.push_back((uint32_t)o.states.size()); const size_t from = n ? place(x.at + k + 16) : 0;
+        for (uint32_t i = 0; i < n; i++) { const size_t s = from + i * 24; world_index::WindowState w = {u(s + 8), u(s + 12), 0, u(s + 20)}; const uint32_t l = u(s + 16); memcpy(&w.light, &l, 4); o.states.push_back(w); }
+    }
+    o.types.push_back((uint32_t)o.states.size()); std::unordered_map<uint32_t, int> of;
+    for (auto& x : b) if (x.type == 0x44971DEE) for (size_t k = 0; k + 12 <= x.size; k += 12) if (auto it = kinds.find(u(x.at + k + 4)); it != kinds.end()) of[u(x.at + k)] = it->second;
+    for (auto& g : o.groups) if (auto it = of.find(g.seed); it != of.end()) g.type = it->second;
+}
+
 static void ReadFile73(const Obj& root, bool map, const Wants& w, Out& o) {         // map: part of the index; else only interiors and lamps count
-    o.name = (uint32_t)root.u(NAME); o.parents = root.hashes(PARENTS);
+    o.name = (uint32_t)root.u(NAME); o.parents = root.hashes(PARENTS); o.group = (uint32_t)root.u(0x4C0ACB96); o.groupId = root.u(0x65876A4D);        // (the same name, as members of archives are named)
     for (auto& e : root.objs(ENTITIES)) {
         if (!e.has(POSITION)) continue;
         const uint64_t arch = e.u(ARCHETYPE);
-        if (w.interiors->count(arch)) { Place p; p.arch = arch; p.where = {0, 0, 0, 0, 0, 0, 1}; e.vec(POSITION, p.where.data(), 3); e.vec(ROTATION, p.where.data() + 3, 4); p.on = e.hashes(SETS_ON); o.places.push_back(std::move(p)); }
+        if (w.interiors->count(arch)) { Place p; p.arch = arch; p.where = {0, 0, 0, 0, 0, 0, 1}; e.vec(POSITION, p.where.data(), 3); e.vec(ROTATION, p.where.data() + 3, 4); p.on = e.hashes(SETS_ON); p.group = o.group; o.places.push_back(std::move(p)); }
         const bool more = e.list(EXTENSIONS).count != 0;
         if (more || w.lamps->count(arch)) { Placed p = ReadPlaced(e); if (p.hasOwn || w.lamps->count(arch)) o.lit.push_back(std::move(p)); }
         if (!map) continue;
@@ -198,7 +238,7 @@ static void ReadFile73(const Obj& root, bool map, const Wants& w, Out& o) {     
         o.ents.push_back(x);
     }
     if (!map) return;
-    ReadFar(root.sub(FAR_LAMPS), o.far_);
+    ReadFar(root.sub(FAR_LAMPS), o.far_); ReadFarWindows(root.sub(0xCCC6411F), o);
     const Obj inst = root.sub(INSTANCED);
     for (auto& i : inst.objs(BATCHES)) {
         const pres::List l = i.list(RECORDS); if (!l.count || File::Base(l.spec.type) != 5) continue;
@@ -285,7 +325,7 @@ std::string Stamp(const Paths& p) {          // changes with the game's archives
 
 // the kept description only fits these very files (OpenVI's old scripts write some of the same names)
 static std::string Mark(const Paths& p) {
-    std::string o; std::error_code ec; for (auto n : {L"all.bin", L"all.grass", L"native_all.interiors", L"native_all.bulbs"}) { const fs::path f = fs::path(p.cache) / n; o += " " + std::to_string(fs::file_size(f, ec)) + ":" + std::to_string(fs::last_write_time(f, ec).time_since_epoch().count()); }
+    std::string o; std::error_code ec; for (auto n : {L"all.bin", L"all.grass", L"native_all.interiors", L"native_all.bulbs", L"native_all.sets", L"native_all.groups", L"native_all.places"}) { const fs::path f = fs::path(p.cache) / n; o += " " + std::to_string(fs::file_size(f, ec)) + ":" + std::to_string(fs::last_write_time(f, ec).time_since_epoch().count()); }
     return o;
 }
 struct Model { std::string path; int drawable; uint32_t name; std::string sign; };
@@ -308,7 +348,7 @@ Reply Kept(const Paths& p) {
     std::ifstream f(fs::path(p.cache) / L"native_all.reply", std::ios::binary); std::string stamp; if (!f || !std::getline(f, stamp) || stamp != Stamp(p) + Mark(p)) return r;
     std::string text((std::istreambuf_iterator<char>(f)), {});
     try { r.head = json::Parse(text); } catch (std::exception&) { return r; }
-    for (auto& name : {r.head["file"].str(), r.head["grass_file"].str(), r.head["interiors"]["file"].str(), r.head["bulbs"]["file"].str()}) { std::error_code ec; if (!name.empty() && !fs::exists(fs::u8path(name), ec)) return r; }
+    for (auto& name : {r.head["file"].str(), r.head["grass_file"].str(), r.head["interiors"]["file"].str(), r.head["bulbs"]["file"].str(), r.head["sets"]["file"].str()}) { std::error_code ec; if (!name.empty() && !fs::exists(fs::u8path(name), ec)) return r; }
     r.ok = true; return r;
 }
 template <class T> static bool ReadAll(std::ifstream& f, std::vector<T>& v, size_t n) { v.resize(n); return !n || (bool)f.read((char*)v.data(), (std::streamsize)(n * sizeof(T))); }
@@ -317,7 +357,120 @@ bool ReadLights(const Paths& p, Lights& o) {
     o.lights = (size_t)n[0]; o.cuts = (size_t)n[1]; return ReadAll(f, o.data, o.lights * kLightRecord + o.cuts * 20);
 }
 bool ReadFar(const Paths& p, std::vector<Far>& o) { std::ifstream f(fs::path(p.cache) / L"native_all.far", std::ios::binary); uint64_t n; return f.read((char*)&n, 8) && ReadAll(f, o, (size_t)n); }
+bool ReadWindows(const Paths& p, Windows& o) {
+    std::ifstream f(fs::path(p.cache) / L"native_all.windows", std::ios::binary); uint64_t n[4]; if (!f.read((char*)n, 32)) return false;
+    return ReadAll(f, o.list, (size_t)n[0]) && ReadAll(f, o.groups, (size_t)n[1]) && ReadAll(f, o.types, (size_t)n[2]) && ReadAll(f, o.states, (size_t)n[3]);
+}
+bool ReadGroups(const Paths& p, Groups& o) {
+    std::ifstream f(fs::path(p.cache) / L"native_all.groups", std::ios::binary); uint64_t n[3]; if (!f.read((char*)n, 24)) return false;
+    o.scripts = (size_t)n[2]; o.names.resize((size_t)n[0]); if (!ReadAll(f, o.hashes, (size_t)n[0]) || !ReadAll(f, o.spans, (size_t)n[1])) return false;
+    for (auto& s : o.names) if (!std::getline(f, s, '\0')) return false;
+    o.layers.resize(o.names.size()); for (auto& s : o.layers) if (!std::getline(f, s, '\0')) return false;
+    return ReadAll(f, o.start, o.names.size());
+}
+bool ReadPlaces(const Paths& p, std::vector<Spot>& o) {
+    std::ifstream f(fs::path(p.cache) / L"native_all.places", std::ios::binary); if (!f) return false;
+    const std::string text((std::istreambuf_iterator<char>(f)), {}); json::Value v; try { v = json::Parse(text); } catch (std::exception&) { return false; }
+    for (auto& e : v["places"].arr) {
+        Spot q; q.name = e["name"].str(); q.layer = e["layer"].str(); q.active = e["active"].boolean(); q.first = e["first"].i32(); for (int a = 0; a < 3; a++) q.at[a] = (float)e["at"][a].num();
+        for (auto& s : e["states"].arr) { Spot::State t; t.name = s["name"].str(); t.what = s["what"].str(); for (auto& x : s["on"].arr) t.on.push_back((uint32_t)x.i64()); for (auto& x : s["off"].arr) t.off.push_back((uint32_t)x.i64()); q.states.push_back(std::move(t)); }
+        if (q.first >= 0 && q.first < (int)q.states.size()) o.push_back(std::move(q));
+    }
+    return true;
+}
+std::vector<uint8_t> InStates(size_t groups, const std::vector<Spot>& places, const std::map<int, int>& chosen) {
+    std::vector<uint8_t> o(groups); auto set = [&](const std::vector<uint32_t>& list, uint8_t v) { for (uint32_t g : list) if (g < groups) o[g] = v; };
+    for (int i = 0; i < (int)places.size(); i++) if (places[i].active && !chosen.count(i)) set(places[i].states[places[i].first].on, 1);
+    for (auto& [i, s] : chosen) if (i >= 0 && i < (int)places.size() && s >= 0 && s < (int)places[i].states.size()) set(places[i].states[s].off, 0);        // what was chosen by hand has the last word
+    for (auto& [i, s] : chosen) if (i >= 0 && i < (int)places.size() && s >= 0 && s < (int)places[i].states.size()) set(places[i].states[s].on, 1);
+    return o;
+}
 bool ReadRooms(const Paths& p, Rooms& o) { std::ifstream f(fs::path(p.cache) / L"native_all.rooms", std::ios::binary); uint64_t n; return f.read((char*)&n, 8) && ReadAll(f, o.rows, (size_t)n * 18) && ReadAll(f, o.names, (size_t)n * 3); }
+
+// ============================================================ the states of places
+// The game's layers ("gameshapes"): a layermanifest names each one, its file and whether it loads by itself. In a layer's files lie places
+// with states (closed, open ..), one of them the default, and what a state does: 0x3984b82e and 0x568d1e9f load some groups of the map and
+// drop others; 0x27070e82, 0x5d2e40e0 and 0xc653ed59 (which leaves nothing else) do it with sets the place has names for. A shop (0x2c8f8f2) is open, or has its shutters down for a while after a robbery
+// The files hold the hashes of names. These words were found by hashing what the names of the game's files are made of
+static const char* const kStateNames =
+    "active after aftermath aftermath_initial air_recru_warehouse airboat ambulance2 available Base before bench big blocked boarded boatchase "
+    "bobcatkey bonfire_medium bonfire_small broken burning burnt busted cabin capricoast clean closed coastguardraid completed cover crash crashed "
+    "crimescene damaged day default default_state destroyed dirty Disable Disabled dodo_egg_enclosure doorclosed dooropen empty Enable Enabled end "
+    "excon_policesupercar exploded fight firstencounter fixed fixing Flag flagdown flagup fog full fullloop graysoncoast hamlet helitank_open High "
+    "ie_abufo ie_glocn ie_murder_island inactive incomplete indiankey initial intact intro introboatchase introduction ky_50_flower_stall_closed "
+    "lawaftermath Level1 Level2 Level3 Level4 Level5 lite lock lockdown locked longloop Low main manure min moneyescort morning new night "
+    "nm_16_scissor_lift nocover nodrunkpassengers none Normal off offmission old on open opening openworld penthouse pickups pileup portgellhorncoast "
+    "post prisonrelease prologue Props pull pump race ransacked raulshouseboat raulshouseboat_waningsands regular repair rum_request salton sat "
+    "sb_30_pier_e_gate_closed sb_30_pier_e_gate_open sign sign01 sign02 sign03 sign04 sign1 sign2 sign3 smashed stage_1 stage_2 start tidy torture "
+    "unblocked unlock void wallintact waningsands wipe";
+struct States {
+    struct One { std::vector<std::string> layers; }; std::unordered_map<uint64_t, One> of;       // by the group's 64 bit name
+    struct State { std::string name; std::vector<uint64_t> on, off; }; struct Place { std::string name, layer; bool active = false; float at[3] = {}; int first = -1; std::vector<State> states; }; std::vector<Place> list;
+    size_t places = 0, layers = 0, autoload = 0, errors = 0;
+};
+static States ReadStates(rpf9::Archives& files, const std::vector<const rpf9::Archives::Row*>& rows, int threads) {
+    using tree::V; using Place = States::Place; using State = States::State; struct Layer { std::string name; bool autoload; };
+    struct R { std::vector<Place> places; std::vector<Layer> layers; bool bad = false; }; States o; std::vector<Place>& places = o.list; std::unordered_map<std::string, Layer> layers;
+    auto str = [](const V* v) { return v && v->t == V::Str ? v->s : std::string(); };
+    auto read = [&](size_t i) {
+        R r; const auto& row = *rows[i]; static const decode::Names none;
+        try {
+            if (row.e.decoded > (6 << 20)) return r;           // (archives)
+            const auto d = files.Read(row.archive(), row.e); V t; if (d.size() < 16 || memcmp(d.data(), "PSIN", 4) || !decode::Structured(d, 0, none, t) || t.t != V::Dict) return r;
+            if (Ends(row.path, "/layermanifest")) {
+                if (const V* l = t.find("0xef888d7e")) for (auto& e : l->l) {
+                    std::string f = str(e.find("0x6204d173")); f = f.substr(f.rfind('/') + 1); if (const size_t k = f.find(".pso.meta"); k != std::string::npos) f.resize(k); for (char& c : f) c = (char)tolower((uint8_t)c);
+                    const V* a = e.find("0xb012deba"); r.layers.push_back({f, a && a->n.i != 0});
+                }
+                return r;
+            }
+            const std::string layer = str(t.find("0x19579573"));
+            struct Where { std::string name; float at[3] = {}; };
+            std::function<void(const V&, const Where&)> walk = [&](const V& v, const Where& up) {
+                Where here = up;
+                if (v.t == V::Dict) if (const V* n = v.find("0xacec22be"); n && v.find("0x183b01c0")) {
+                    here.name = str(n); if (const V* z = v.find("0xab0b13d9")) for (const char* k : {"0x82dcc546", "0xb72c5e85"}) if (const V* p = z->find(k); p && p->l.size() >= 3) for (int a = 0; a < 3; a++) here.at[a] = p->l[a].t == V::Real ? (float)p->l[a].n.r : (float)p->l[a].n.i;
+                }
+                auto start = [&] { Place p; p.name = here.name; p.layer = layer; memcpy(p.at, here.at, 12); return p; };
+                auto does = [&](const std::string& name, const V* state, Place& p, const V* sets = nullptr) {
+                    p.states.push_back({name}); State& to = p.states.back(); const V* list = state ? state->find("0x67524b05") : nullptr; if (!list) return;
+                    auto id = [&](const std::string& s, bool on) { if (const uint64_t x = strtoull(s.c_str(), nullptr, 16)) (on ? to.on : to.off).push_back(x); };
+                    auto set = [&](const std::string& name, bool on) {
+                        if (const V* s = sets ? sets->find(name.c_str()) : nullptr) if (const V* ids = s->find("0xabb1e011")) for (auto& x : ids->l) if (x.t == V::Str) id(x.s, on); else for (const char* n : {"0xe2554b92", "0x93c31523"}) id(str(x.find(n)), on);
+                    };
+                    for (auto& c : list->l) {
+                        const std::string type = str(c.find("_type"));
+                        if (type == "0x27070e82") for (const char* k : {"0x2072e786", "0xdd22aea5"}) if (const V* names = c.find(k)) for (auto& x : names->l) set(x.s, k[2] == '2');
+                        if (type == "0x5d2e40e0") set(str(c.find("0x7dbb4f60")), true);
+                        if (type == "0xc653ed59") if (const V* names = c.find("0xc735f125")) for (auto& x : names->l) set(x.s, true);
+                        if (type == "0x3984b82e") for (const char* k : {"0x26995cf4", "0xc8bd754a"}) if (const V* ids = c.find(k)) for (auto& x : ids->l) id(x.s, k[2] == '2');
+                        if (type == "0x568d1e9f") for (const char* k : {"0x8105b9f3", "0x67f6a736"}) if (const V* ids = c.find(k)) for (auto& x : ids->l) for (const char* n : {"0xe2554b92", "0x93c31523"}) id(str(x.find(n)), k[2] == '8');
+                    }
+                };
+                if (v.t == V::Dict && str(v.find("_type")) == "0x2c8f8f2") { Place p = start(); p.first = 0; does("open", v.find("0x35640cab"), p); does("shutters down", v.find("0xaf91674e"), p); r.places.push_back(std::move(p)); }
+                if (v.t == V::Dict) if (const V *first = v.find("0x957aa8ce"), *all = v.find("0x4fbf409b"); first && all && all->t == V::Dict) {
+                    Place p = start();
+                    for (auto& [name, state] : all->d) { if (name == str(first)) p.first = (int)p.states.size(); does(name, &state, p, v.find("0x3bb67467")); }
+                    r.places.push_back(std::move(p));
+                }
+                for (auto& e : v.d) walk(e.second, here); for (auto& e : v.l) walk(e, here);
+            };
+            walk(t, Where());
+        } catch (std::exception&) { r.bad = true; }
+        return r;
+    };
+    InOrder<R>(rows.size(), threads, 1024, read, [&](size_t, R& r) {
+        o.errors += r.bad; for (auto& p : r.places) if (std::any_of(p.states.begin(), p.states.end(), [](auto& s) { return !s.on.empty() || !s.off.empty(); })) places.push_back(std::move(p));
+        for (auto& l : r.layers) { auto& at = layers.try_emplace(tree::HexOf(rpf9::Joaat(l.name)), Layer{l.name, false}).first->second; at.autoload |= l.autoload; }
+    });
+    o.places = places.size(); o.layers = layers.size(); for (auto& l : layers) o.autoload += l.second.autoload;
+    for (auto& p : places) {
+        auto l = layers.find(p.layer); const std::string name = l == layers.end() ? p.layer : l->second.name;
+        p.layer = name; p.active = l != layers.end() && l->second.autoload;
+        for (auto& s : p.states) for (auto* list : {&s.on, &s.off}) for (uint64_t x : *list) { auto& v = o.of[x].layers; if (v.size() < 4 && std::find(v.begin(), v.end(), name) == v.end()) v.push_back(name); }
+    }
+    return o;
+}
 
 // ============================================================ the build
 struct Record { float pos[3], rot[4], sxy, sz, lod, child, lo[3], hi[3]; int model, kids, level, parent; };      // openvi_world.ENTITY
@@ -332,13 +485,14 @@ Reply Build(const Paths& paths, Progress* progress, int threads) {
     if (progress) progress->part = 1;                  // listing; 2: reading, counted; 3: writing
     rpf9::Archives files; files.Open(paths.game, paths.toc);
     files.Refresh(); say("tables of contents ready");
-    std::vector<rpf9::Archives::Row> rows = files.All({2, 3, 4, 73, 74}, paths.names);
+    std::vector<rpf9::Archives::Row> rows = files.All({-1, 2, 3, 4, 73, 74}, paths.names); std::vector<const rpf9::Archives::Row*> shapes;
     say(std::to_string(rows.size()) + " members listed");
 
     // ---- model names, and which files to read
     struct Job { const rpf9::Archives::Row* row; bool map; }; std::vector<Job> side, maps; std::vector<std::string> hashed;
     std::unordered_map<uint32_t, std::pair<const std::string*, int>> named;                     // joaat of a file's name -> path, resource type
     for (auto& r : rows) {
+        if (r.e.version == -1) { if (r.path.find("gameshapes") != std::string::npos && r.path.find("changesets") == std::string::npos) shapes.push_back(&r); continue; }
         const std::string& p = r.path; const bool map = p.find(kTerrain) != std::string::npos || p.find(kEnvironment) != std::string::npos, any = p.find("/map/") != std::string::npos;
         if (r.e.version == 2 || r.e.version == 3) {
             const std::string label = p.substr(p.rfind('/') + 1);
@@ -412,15 +566,31 @@ Reply Build(const Paths& paths, Progress* progress, int threads) {
     const Wants wants{&interiorIds, &roomIds, &lampIds};
     struct Map { uint32_t name; std::vector<uint32_t> parents; size_t first, count; }; std::vector<Map> list;
     std::vector<Record> recs; recs.reserve(1800000); std::vector<std::pair<int, int>> parent; parent.reserve(1800000);       // parentIndex, which of the parents
-    std::vector<Text> texts; std::vector<Place> places; LightList lights; std::vector<Far> farLamps; size_t instances = 0, grassRecords = 0;
+    std::vector<Text> texts; std::vector<Place> places; LightList lights; std::vector<Far> farLamps; Windows windows; size_t instances = 0, grassRecords = 0;
     auto carried = [](const Record& r, const effects::Item& f) { effects::Placed p; memcpy(p.pos, r.pos, 12); memcpy(p.rot, r.rot, 16); p.sxy = r.sxy; p.sz = r.sz; p.model = r.model; p.item = f; return p; };
     struct GrassRow { float lo[3], hi[3], scale[2], start, end, lod, orient; int model; uint32_t count; uint64_t first; }; static_assert(sizeof(GrassRow) == 64); std::vector<GrassRow> grassRows;
+    // what scripts switch: spans of everything below, in the order it is put away
+    Groups groups; std::unordered_map<uint32_t, uint32_t> groupAt; std::unordered_map<uint32_t, uint64_t> groupId;
+    auto mark = [&](Span::Of of, size_t first, size_t end, uint32_t hash) {
+        if (!hash || end <= first) return;
+        auto [it, fresh] = groupAt.try_emplace(hash, (uint32_t)groups.hashes.size()); if (fresh) groups.hashes.push_back(hash);
+        groups.spans.push_back({of, (uint32_t)first, (uint32_t)(end - first), it->second});
+    };
     const fs::path base = fs::path(paths.cache) / L"all.bin"; Writer inst(base.wstring() + L".inst"), grass(fs::path(paths.cache) / L"all.grass"); { const uint8_t zero[64] = {}; grass.Put(zero, 64); }
     InOrder<Out>(maps.size(), threads, 2048, [&](size_t i) { return read(maps[i], wants); }, [&](size_t i, Out& o) {
         step(); if (failed(maps[i], o)) return;
+        struct Last { std::function<void()> f; ~Last() { f(); } } last{[&, e = recs.size(), n = instances, g = grassRows.size(), l = lights.size(), f = farLamps.size(), w = windows.groups.size(), s = shown.size()] {
+            mark(Span::Entity, e, recs.size(), o.group); mark(Span::Instance, n, instances, o.group); mark(Span::Grass, g, grassRows.size(), o.group); mark(Span::Lamp, l, lights.size(), o.group);
+            mark(Span::FarLamp, f, farLamps.size(), o.group); mark(Span::Windows, w, windows.groups.size(), o.group); mark(Span::Effect, s, shown.size(), o.group);
+        }};
+        if (o.group && o.groupId) groupId.try_emplace(o.group, o.groupId);
         for (auto& p : o.places) places.push_back(std::move(p));
         if (Starts(maps[i].row->path, "levels/")) Spread(o.lit, lamps, lights);
         if (Starts(maps[i].row->path, "levels/")) farLamps.insert(farLamps.end(), o.far_.begin(), o.far_.end());
+        if (Starts(maps[i].row->path, "levels/")) {
+            const uint32_t w0 = (uint32_t)windows.list.size(), g0 = (uint32_t)windows.groups.size();
+            for (auto& w : o.windows) { w.group += g0; windows.list.push_back(w); } for (auto& g : o.groups) { g.first += w0; windows.groups.push_back(g); }
+        }
         if (!maps[i].map || o.other) return;
         const size_t first = recs.size(); list.push_back({o.name, std::move(o.parents), first, o.ents.size()});
         for (auto& t : o.texts) { t.ent += (int)first; texts.push_back(std::move(t)); }
@@ -519,10 +689,12 @@ Reply Build(const Paths& paths, Progress* progress, int threads) {
     // ---- interiors: their entities placed in the world
     std::sort(places.begin(), places.end(), [](auto& a, auto& b) { return a.key() < b.key(); });
     static const std::string undraped = "/prop_am_mattress_queen_megarig_01a";       // bedclothes stored as a flat sheet in the place of the made bed (openvi_interiors.UNDRAPED)
-    std::vector<Record> inner; int count = 0; Rooms rooms;
+    groups.scripts = groups.hashes.size();
+    std::vector<Record> inner, extra; int count = 0; Rooms rooms;        // extra: what stands in the sets that are off until a script says so
     std::map<std::array<float, 6>, std::vector<Room>> roomsOf; for (auto& [id, in] : inside) { std::array<float, 6> k; memcpy(k.data(), in.box.lo, 12); memcpy(&k[3], in.box.hi, 12); auto& v = roomsOf[k]; for (auto& r : in.rooms) if (std::find(v.begin(), v.end(), r) == v.end()) v.push_back(r); }
     for (auto& p : places) {
         const Interior& in = inside[p.arch]; float pq[4] = {-p.where[3], -p.where[4], -p.where[5], p.where[6]};       // an interior's rotation is stored as it is, unlike every other entity's
+        const size_t inner0 = inner.size(), shown0 = shown.size(), rooms0 = rooms.names.size() / 3;
         {   // its rooms: a matrix from the world into it, and their boxes
             double q[4] = {p.where[3], p.where[4], p.where[5], p.where[6]}; const double l = std::max(sqrt(q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]), 1e-9); for (double& x : q) x /= l;
             double m[3][4]; for (int k = 0; k < 3; k++) { double v[3] = {}, u[3] = {-q[0], -q[1], -q[2]}, t[3]; v[k] = 1; for (int a = 0; a < 3; a++) t[a] = 2 * (u[(a + 1) % 3] * v[(a + 2) % 3] - u[(a + 2) % 3] * v[(a + 1) % 3]);
@@ -531,22 +703,27 @@ Reply Build(const Paths& paths, Progress* progress, int threads) {
             std::array<float, 6> k; memcpy(k.data(), in.box.lo, 12); memcpy(&k[3], in.box.hi, 12);
             for (auto& r : roomsOf[k]) { for (auto& row : m) for (double x : row) rooms.rows.push_back((float)x); rooms.rows.insert(rooms.rows.end(), r.box, r.box + 6); rooms.names.insert(rooms.names.end(), {r.mod[0], r.mod[1], r.name}); }
         }
+        mark(Span::Room, rooms0, rooms.names.size() / 3, p.group);
         if (!(p.where[0] >= lo[0] && p.where[0] <= hi[0] && p.where[1] >= lo[1] && p.where[1] <= hi[1])) continue;
         count++; const float sx = in.box.hi[0] - in.box.lo[0], sy = in.box.hi[1] - in.box.lo[1], sz = in.box.hi[2] - in.box.lo[2], reach = in.box.lod + 0.5f * sqrtf(sx * sx + sy * sy + sz * sz);     // the game drops the whole interior there
-        auto put = [&](const std::vector<Local>& es) {
+        auto put = [&](const std::vector<Local>& es, std::vector<Record>& to) {
             for (auto& e : es) {
                 auto it = named.find(e.model); if (it != named.end() && Ends(*it->second.first, undraped)) continue;
                 const int m = it == named.end() ? -1 : models.Add(*it->second.first, -1, e.model); auto a = plain.find(e.arch); const Box& b = a == plain.end() ? none : a->second;
                 Record r = {}; const V3 at = Turn(pq, {e.pos[0], e.pos[1], e.pos[2]}); r.pos[0] = p.where[0] + at.x; r.pos[1] = p.where[1] + at.y; r.pos[2] = p.where[2] + at.z;
                 const float *c = e.rot, *q = pq; const V3 x = Cross({c[0], c[1], c[2]}, {q[0], q[1], q[2]});        // stored ones are inverted: conj(p c) = conj(c) conj(p)
                 r.rot[0] = c[3] * q[0] + q[3] * c[0] + x.x; r.rot[1] = c[3] * q[1] + q[3] * c[1] + x.y; r.rot[2] = c[3] * q[2] + q[3] * c[2] + x.z; r.rot[3] = c[3] * q[3] - (c[0] * q[0] + c[1] * q[1] + c[2] * q[2]);
-                const float lod = e.lod > 0 ? e.lod : b.lod; r.sxy = e.sxy; r.sz = e.sz; r.lod = std::min(lod > 0 ? lod : 60.0f, reach); memcpy(r.lo, b.lo, 12); memcpy(r.hi, b.hi, 12); r.model = m; r.parent = -1; inner.push_back(r);
-                if (auto fx = withEffects.find(e.arch); fx != withEffects.end()) for (auto& f : fx->second) shown.push_back(carried(r, f));
+                const float lod = e.lod > 0 ? e.lod : b.lod; r.sxy = e.sxy; r.sz = e.sz; r.lod = std::min(lod > 0 ? lod : 60.0f, reach); memcpy(r.lo, b.lo, 12); memcpy(r.hi, b.hi, 12); r.model = m; r.parent = -1; to.push_back(r);
+                if (auto fx = withEffects.find(e.arch); &to == &inner && fx != withEffects.end()) for (auto& f : fx->second) shown.push_back(carried(r, f));
             }
         };
-        put(in.ents); for (uint32_t s : p.on) for (size_t k = in.sets.size(); k--;) if (in.sets[k].first == s) { put(in.sets[k].second); break; }
+        put(in.ents, inner); for (uint32_t s : p.on) for (size_t k = in.sets.size(); k--;) if (in.sets[k].first == s) { put(in.sets[k].second, inner); break; }
+        mark(Span::Entity, recs.size() + inner0, recs.size() + inner.size(), p.group); mark(Span::Effect, shown0, shown.size(), p.group);
+        if (!p.group) for (size_t k = 0; k < in.sets.size(); k++) if (std::find(p.on.begin(), p.on.end(), in.sets[k].first) == p.on.end()) { const size_t from = extra.size(); put(in.sets[k].second, extra); mark(Span::Set, from, extra.size(), in.sets[k].first); }
     }
     { Writer w(fs::path(paths.cache) / L"native_all.interiors"); w.Put(inner.data(), inner.size() * sizeof(Record)); w.Done(); Writer q(fs::path(paths.cache) / L"native_all.rooms"); const uint64_t n = rooms.names.size() / 3; q.Put(&n, 8); q.Put(rooms.rows.data(), rooms.rows.size() * 4); q.Put(rooms.names.data(), rooms.names.size() * 4); q.Done(); }
+    { Writer w(fs::path(paths.cache) / L"native_all.sets"); w.Put(extra.data(), extra.size() * sizeof(Record)); w.Done(); }
+    head += ", \"sets\": {\"file\": " + file(L"native_all.sets") + ", \"entities\": " + std::to_string(extra.size()) + "}"; say(std::to_string(extra.size()) + " entities in sets of rooms that are off"); std::vector<Record>().swap(extra);
     if (count) head += ", \"interiors\": {\"file\": " + file(L"native_all.interiors") + ", \"entities\": " + std::to_string(inner.size()) + ", \"count\": " + std::to_string(count) + "}";
     say(std::to_string(count) + " interiors with " + std::to_string(inner.size()) + " entities, " + std::to_string(rooms.names.size() / 3) + " rooms");
 
@@ -560,7 +737,9 @@ Reply Build(const Paths& paths, Progress* progress, int threads) {
         if (it == litRooms.end()) { it = litRooms.emplace(p.arch, std::pair<LightList, std::map<uint32_t, LightList>>()).first; const Interior& in = inside[p.arch]; Spread(in.lit, lamps, it->second.first); for (auto& [s, l] : in.litSets) { auto& o = it->second.second[s]; o.clear(); Spread(l, lamps, o); } }
         const float q[4] = {-p.where[3], -p.where[4], -p.where[5], p.where[6]};
         auto put = [&](const LightList& ls) { for (Light l : ls) { const V3 at = Turn(q, {l.pos[0], l.pos[1], l.pos[2]}); l.pos[0] = p.where[0] + at.x; l.pos[1] = p.where[1] + at.y; l.pos[2] = p.where[2] + at.z; Aim(l, q); l.inside = n; lights.push_back(l); } };
+        const size_t l0 = lights.size();
         put(it->second.first); for (uint32_t s : p.on) if (auto x = it->second.second.find(s); x != it->second.second.end()) put(x->second);
+        mark(Span::Lamp, l0, lights.size(), p.group);
     }
     // the bulbs (openvi_lights._bulbs): a model laid into each light, z along its direction and x along its tangent
     struct Bulb { float m[12], lod, box[6]; int model; uint32_t rgb; int inside; }; static_assert(sizeof(Bulb) == 88); std::vector<Bulb> bulbs;
@@ -583,7 +762,15 @@ Reply Build(const Paths& paths, Progress* progress, int threads) {
         Writer w(fs::path(paths.cache) / L"native_all.far"); const uint64_t n = farLamps.size(); w.Put(&n, 8); w.Put(farLamps.data(), farLamps.size() * sizeof(Far)); w.Done();
         say(std::to_string(farLamps.size()) + " lamps seen from far, " + std::to_string(same) + " of them known");
     }
+    {   // the windows seen from far, and when they are lit
+        try { ReadSchedule(files.Read("levels/#da3a430302e91b6a/#ca695997ad375416"), windows); } catch (std::exception& e) { say(std::string("windows seen from far: always lit, ") + e.what()); }
+        size_t known = 0; for (auto& g : windows.groups) known += g.type >= 0;
+        Writer w(fs::path(paths.cache) / L"native_all.windows"); const uint64_t n[4] = {windows.list.size(), windows.groups.size(), windows.types.size(), windows.states.size()}; w.Put(n, 32);
+        w.Put(windows.list.data(), windows.list.size() * sizeof(Window)); w.Put(windows.groups.data(), windows.groups.size() * sizeof(WindowGroup)); w.Put(windows.types.data(), windows.types.size() * 4);
+        w.Put(windows.states.data(), windows.states.size() * sizeof(WindowState)); w.Done(); say(std::to_string(n[0]) + " windows seen from far in " + std::to_string(n[1]) + " groups, " + std::to_string(known) + " of them known");
+    }
     auto unit = [](V3 v) { const float l = std::max(sqrtf(v.x * v.x + v.y * v.y + v.z * v.z), 1e-6f); return V3{v.x / l, v.y / l, v.z / l}; };
+    std::vector<uint32_t> lampGroup(lights.size()); for (auto& s : groups.spans) if (s.of == Span::Lamp) std::fill_n(lampGroup.begin() + s.first, s.count, groups.hashes[s.group]);
     for (auto& l : lights) if (l.bulb) {
         const V3 z = unit({l.dir[0], l.dir[1], l.dir[2]}); const float d = l.tan[0] * z.x + l.tan[1] * z.y + l.tan[2] * z.z; const V3 x = unit({l.tan[0] - z.x * d, l.tan[1] - z.y * d, l.tan[2] - z.z * d}), y = Cross(z, x);
         const float R[3][3] = {{x.x, y.x, z.x}, {x.y, y.y, z.y}, {x.z, y.z, z.z}}, q[4] = {-l.turn[0], -l.turn[1], -l.turn[2], l.turn[3]}; Bulb b = {};
@@ -592,6 +779,54 @@ Reply Build(const Paths& paths, Progress* progress, int threads) {
         if (!std::all_of(b.m, b.m + 12, [](float v) { return std::isfinite(v); }) || !(b.m[3] >= lo[0] && b.m[3] <= hi[0] && b.m[7] >= lo[1] && b.m[7] <= hi[1])) continue;
         auto it = named.find(l.bulb); if (it == named.end() || it->second.first->find("/le_proxy") != std::string::npos) continue;         // le_proxy_*: only the game's probes see them
         b.model = models.Add(*it->second.first, -1, l.bulb); b.lod = l.inside < 0 && l.falloff >= 8 ? 150 : std::max(l.fade, 40.0f); for (int a = 0; a < 6; a++) b.box[a] = a < 3 ? -0.6f : 0.6f; b.rgb = l.rgb; b.inside = l.inside >= 0; bulbs.push_back(b);
+        mark(Span::Bulb, bulbs.size() - 1, bulbs.size(), lampGroup[&l - lights.data()]);
+    }
+    {   // the names of the groups: those among the names of the game's files
+        groups.names.resize(groups.hashes.size()); size_t known = 0, ents = 0;
+        for (auto& r : rows) { const std::string label = r.path.substr(r.path.rfind('/') + 1); if (label.empty() || label[0] == '#') continue; auto it = groupAt.find(rpf9::Joaat(label)); if (it != groupAt.end() && groups.names[it->second].empty()) groups.names[it->second] = label; }
+        for (size_t i = 0; i < groups.scripts; i++) known += !groups.names[i].empty(); for (auto& s : groups.spans) if (s.of == Span::Entity) ents += s.count;
+        // which of them a new game has: the places in the layers that load by themselves, each in its default state
+        groups.start.resize(groups.hashes.size()); groups.layers.resize(groups.hashes.size());
+        States states; try { states = ReadStates(files, shapes, threads); } catch (std::exception& e) { say(std::string("states of places: ") + e.what()); }
+        size_t told = 0, there = 0; if (states.of.empty()) std::fill(groups.start.begin(), groups.start.end(), (uint8_t)1);         // (not known: all of them, as before)
+        for (size_t i = 0; i < groups.scripts; i++) if (auto id = groupId.find(groups.hashes[i]); id != groupId.end()) if (auto it = states.of.find(id->second); it != states.of.end()) {
+            told++; for (auto& l : it->second.layers) groups.layers[i] += (groups.layers[i].empty() ? "" : ", ") + l;
+        }
+        {   // the places: named, laid where their things are
+            std::unordered_map<uint64_t, uint32_t> of; for (size_t i = 0; i < groups.scripts; i++) if (auto id = groupId.find(groups.hashes[i]); id != groupId.end()) of[id->second] = (uint32_t)i;
+            std::unordered_map<std::string, std::string> words; { std::istringstream f(kStateNames); for (std::string w; f >> w;) { std::string l = w; for (char& c : l) c = (char)tolower((uint8_t)c); words[tree::HexOf(rpf9::Joaat(l))] = w; } }
+            auto named_ = [&](const std::string& s) { auto it = words.find(s); return it != words.end() ? it->second : s.compare(0, 2, "0x") ? s : "#" + s.substr(2); };
+            struct Things { double at[3] = {}; size_t n = 0; std::map<std::string, int> models; }; std::vector<Things> things(groups.scripts);
+            for (auto& s : groups.spans) if (s.of == Span::Entity && s.group < things.size()) for (uint32_t i = s.first; i < s.first + s.count; i++) {
+                const Record* r = i < recs.size() ? &recs[i] : i - recs.size() < inner.size() ? &inner[i - recs.size()] : nullptr; if (!r) continue; Things& t = things[s.group]; for (int a = 0; a < 3; a++) t.at[a] += r->pos[a]; t.n++;
+                if (r->model < 0) continue; const std::string& path = models.list[r->model].path; std::string m = path.substr(path.rfind('/') + 1); if (m[0] == '#' || m.find("lod") != std::string::npos || m.find("proxy") != std::string::npos) continue; t.models[m]++;
+            }
+            std::string text = "{\"places\": ["; std::vector<Spot> list; size_t n = 0;
+            for (auto& p : states.list) {
+                if (p.first < 0) continue; Spot q; q.layer = p.layer; q.active = p.active; q.first = p.first; double at[3] = {}; size_t many = 0; std::map<std::string, int> names, prefix; std::set<uint32_t> seen;
+                for (auto& s : p.states) {
+                    Spot::State t; t.name = named_(s.name); std::map<std::string, int> all;
+                    for (int k = 0; k < 2; k++) for (uint64_t x : k ? s.off : s.on) if (auto it = of.find(x); it != of.end()) {
+                        (k ? t.off : t.on).push_back(it->second); const Things& g = things[it->second]; if (!k) for (auto& [m, c] : g.models) all[m] += c;
+                        if (seen.insert(it->second).second) { for (int a = 0; a < 3; a++) at[a] += g.at[a]; many += g.n; for (auto& [m, c] : g.models) { names[m] += c; if (const size_t u = m.find('_'); u != std::string::npos && m.compare(0, 5, "prop_") && m.compare(0, 7, "prefab_") && m.compare(0, 5, "mint_") && m.compare(0, 4, "veg_") && m.compare(0, 3, "gi_")) prefix[m.substr(0, m.find('_', u + 1))] += c; } }
+                    }
+                    std::vector<std::pair<int, std::string>> top; for (auto& [m, c] : all) top.push_back({(m.compare(0, 5, "prop_") && m.compare(0, 7, "prefab_") && m.compare(0, 5, "mint_") ? -1000000 : 0) - c, m}); std::sort(top.begin(), top.end());
+                    for (size_t i = 0; i < std::min<size_t>(top.size(), 6); i++) t.what += (i ? "\n" : "") + top[i].second; if (top.size() > 6) t.what += "\n... " + std::to_string(top.size() - 6) + " more kinds"; q.states.push_back(std::move(t));
+                }
+                if (seen.empty()) continue; auto most = [](auto& m) { std::string b; int c = 0; for (auto& [k, v] : m) if (v > c) { c = v; b = k; } return b; };
+                q.name = named_(p.name); if (q.name[0] == '#') if (std::string s = most(prefix); !s.empty() || !(s = most(names)).empty()) q.name = s;
+                if (many) for (int a = 0; a < 3; a++) q.at[a] = (float)(at[a] / many); else memcpy(q.at, p.at, 12);
+                text += (n++ ? ",\n{\"name\": " : "\n{\"name\": ") + Quote(q.name) + ", \"layer\": " + Quote(q.layer) + ", \"active\": " + (q.active ? "true" : "false") + ", \"first\": " + std::to_string(q.first) + ", \"at\": [" + Real(q.at[0]) + ", " + Real(q.at[1]) + ", " + Real(q.at[2]) + "], \"states\": [";
+                for (size_t i = 0; i < q.states.size(); i++) { auto& t = q.states[i]; auto put = [&](const std::vector<uint32_t>& v) { std::string o; for (uint32_t x : v) o += (o.empty() ? "" : ", ") + std::to_string(x); return "[" + o + "]"; }; text += (i ? ", " : "") + ("{\"name\": " + Quote(t.name)) + ", \"what\": " + Quote(t.what) + ", \"on\": " + put(t.on) + ", \"off\": " + put(t.off) + "}"; }
+                text += "]}"; list.push_back(std::move(q));
+            }
+            text += "\n]}"; Writer w(fs::path(paths.cache) / L"native_all.places"); w.Put(text.data(), text.size()); w.Done();
+            if (!states.of.empty()) { groups.start = InStates(groups.hashes.size(), list, {}); }
+        }
+        for (size_t i = 0; i < groups.scripts; i++) there += groups.start[i];
+        say(std::to_string(states.places) + " places with states in " + std::to_string(states.layers) + " layers (" + std::to_string(states.autoload) + " load by themselves), " + std::to_string(states.errors) + " files not read; " + std::to_string(told) + " groups in them, " + std::to_string(there) + " there in a new game");
+        Writer w(fs::path(paths.cache) / L"native_all.groups"); const uint64_t n[3] = {groups.hashes.size(), groups.spans.size(), groups.scripts}; w.Put(n, 24); w.Put(groups.hashes.data(), groups.hashes.size() * 4); w.Put(groups.spans.data(), groups.spans.size() * sizeof(Span));
+        for (auto& s : groups.names) w.Put(s.c_str(), s.size() + 1); for (auto& s : groups.layers) w.Put(s.c_str(), s.size() + 1); w.Put(groups.start.data(), groups.start.size()); w.Done(); say(std::to_string(groups.scripts) + " groups loaded by scripts, " + std::to_string(known) + " with a name, " + std::to_string(ents) + " entities");
     }
     { Writer w(fs::path(paths.cache) / L"native_all.bulbs"); w.Put(bulbs.data(), bulbs.size() * sizeof(Bulb)); w.Done(); }
     head += ", \"bulbs\": {\"file\": " + file(L"native_all.bulbs") + ", \"count\": " + std::to_string(bulbs.size()) + "}";

@@ -6,7 +6,7 @@
 
 ![Windows](https://img.shields.io/badge/Windows-10%20%7C%2011-0078D6)
 ![C++17](https://img.shields.io/badge/C%2B%2B-17-00599C)
-![Direct3D](https://img.shields.io/badge/Direct3D-11%20%2B%20DXR%201.1-5C2D91)
+![Direct3D](https://img.shields.io/badge/Direct3D-12%20%2B%20DXR%201.1-5C2D91)
 [![Licence: MIT](https://img.shields.io/badge/licence-MIT-green)](LICENSE)
 
 [What it does](#what-it-does) · [Requirements](#requirements) · [Build](#build) · [Run](#run) · [Technical notes](docs/TECHNICAL.md)
@@ -78,7 +78,9 @@ it is not connected to CodeWalker and uses none of its code.
 
 - **World:** the whole map (about 2.5 million objects and 25 million instances), loaded nearest first, with levels of detail that fade into each other,
   grass, far-away plant pictures, water, power lines, sign texts and building interiors.
-- **Light:** time of day, weather, volumetric clouds with their shadows and the light of the city on them, cirrus, rain with wet ground and puddles, haze and exposure from the game's own data, street and room lamps, the city's lights from miles away, ray traced sun shadows (DXR 1.1).
+- **Light:** time of day, weather, volumetric clouds with their shadows and the light of the city on them, cirrus, rain with wet ground and puddles, haze and exposure from the game's own data, street and room lamps, the city's lights from miles away and mirrored in the water, windows that are lit and go dark by the game's own timetable, ray traced sun shadows (DXR 1.1).
+- **States of places:** the map starts as a new game does. The tab **Places** puts some 500 places into any state the game's scripts have for them: a tower standing or fallen, a shop open
+  or with its shutters down, a building site at another stage.
 - **Materials:** drawn by the rules of the game's materials: terrain and road blends, layered paint, decals, metal and gloss, vehicle paint and wear, foliage.
 - **Model:** one model on its own, by name or by right-clicking it in the world. OBJ export.
 - **Clothes:** the game's characters and everything there is to wear, in pictures beside them. Put it on, choose the colour from pictures, shave or dye the hair, and save a
@@ -86,7 +88,7 @@ it is not connected to CodeWalker and uses none of its code.
 - **Archives:** a tree of the game's archives with search, hex and decoded views, textures and 3D.
 - **Textures:** `.ttpf` texture packs: preview, channels, mips, PNG export.
 
-<img src="docs/img/window.jpg" alt="The program's window: toolbar, world view and information panel" width="100%">
+<img src="docs/img/window.jpg" alt="The program's window at dusk: the map in the middle, at the right the tab Places with a light show switched on" width="100%">
 
 It is a viewer. It cannot edit or write game files. It shows the map, without traffic or people. Some effects are stand-ins; the
 [technical notes](docs/TECHNICAL.md) say which.
@@ -99,7 +101,7 @@ Ready-made for Windows on the [releases page](https://github.com/Atlantic1929/Le
 
 ## Requirements
 
-- Windows 10 or 11 (64-bit) and a Direct3D 11 graphics card. 8 GB of video memory is what it was made on (RTX 4070 Laptop, 32 GB of RAM); the program itself uses 3 to 4 GB of RAM. Ray traced
+- Windows 10 or 11 (64-bit) and a Direct3D 12 graphics card (without one it draws with Direct3D 11, but no ray traced shadows). 8 GB of video memory is what it was made on (RTX 4070 Laptop, 32 GB of RAM); the program itself uses 3 to 4 GB of RAM. Ray traced
   shadows need DXR 1.1 and can be switched off.
 - Your own copy of the game (build 1.0.2.1). The program asks once for its folder; nothing else has to be set up. Texture packs open without it.
 
@@ -133,7 +135,8 @@ The first start of the whole map builds an index with its interiors and lamps (u
 | Drag | look around |
 | W A S D / arrows, E or Space, Q | move, up, down |
 | Shift / Ctrl, wheel | faster / slower, speed |
-| Right click | what is this object |
+| Right click | what is this object (tab **Info**) |
+| Tabs at the right | **Options**, **Places**, **Info** |
 | H | back to the start |
 
 If it stutters, switch off **RT shadows** and close other programs that use video memory.

@@ -253,9 +253,10 @@ the whole map (`all`) and starts over the city. **Tiles...** opens a map of all 
 
 ### Direct3D 12 and ray traced shadows
 
-- The program draws with Direct3D 11 on the fast GPU of a laptop (the export `NvOptimusEnablement` and
-  `EnumAdapterByGpuPreference`). Ray traced shadows have a Direct3D 12 device of their own on the same card: colour, first-sample
-  depth and direct sunlight are shared textures, a shared fence keeps the order. `--dx11` leaves that device out.
+- The program draws with Direct3D 12 on the fast GPU of a laptop (the export `NvOptimusEnablement` and
+  `EnumAdapterByGpuPreference`). `src/d3d12_layer.cpp` stands between: it offers the calls of Direct3D 11 the program is written with and
+  does the work of a driver itself (memory rooms, uploads, barriers, pipeline states, descriptors). Ray traced shadows use the same device and queue. `TTPF_DX12_DEBUG=1` writes
+  a log to `%TEMP%/leonidawalker_dx12.txt`. If Direct3D 12 does not start, or with `--dx11`, the system's Direct3D 11 draws, without ray traced shadows.
 - "RT shadows" (DXR 1.1): each loaded model gets a bottom-level structure built from its positions (cut-out, decal and
   placeholder parts left out, decided from their decoded textures); the entities chosen by the LOD rule within 1.5 km
   (off screen too, small far ones left out) form the top level, rebuilt only when that set changes. A compute shader
@@ -281,13 +282,13 @@ Test options: `--rpf9-open PATH`, `--rpf9-tab info|hex|decoded|textures|3d`, `--
 ### Sky, sun, haze and time of day
 
 `tools/python_reference/openvi_timecycle.py` reads the game's timecycle, `src/sky.cpp` turns it into light, the shaders in `src/world_view.cpp` use it (cbuffer A,
-texture t28). The toolbar has a time slider and the weathers.
+texture t28). The toolbar has a time slider and the weathers; the other settings are in the right panel's Options tab, numbers and the clicked object in its Info tab.
 
 - **Data:** `common/data/timecycle/w_*.xml` (region GLOBAL, 13 hours a day), hours and easing from `levels/americas/time.xml`.
 - **Sky:** the game's model is Hillaire 2020 (`CS_Transmittance`, `CS_MultipleScattering`, `CS_SkyView`), computed on the CPU (about 20 ms) when the
   hour, weather or room changes. Light from the sky and ground is taken from that picture; sunlight is its colour after the air.
 - **Haze:** `local_atmosphere_fog_*` with height, plus the blue of the air; scattered forward as the game does (`haze_phase_anisotropy`).
-- **Picture:** the game's tone curve (Hable, `visualsettings.dat`). `Tone` / `UnTone` in the shader.
+- **Picture:** the game's tone curve (Hable, `visualsettings.dat`), once, when everything is in the picture (see The finished picture).
 - **Rooms:** `interior_rooms.npz` (built once, 40 s) has 5,802 rooms with their timecycle modifiers. The one the camera is in is shown under LIGHT; its sky,
   sun, haze and water settings are used. Rooms' `light_interior_tint_*`, `light_intensity_mult` and `postfx_exposure_min` are used (see Lamps).
 - **Stand-ins:** the date (21 June) and the full moon opposite the sun; the overall brightness (the game's curve gives the change between day and night, the
@@ -332,17 +333,21 @@ of them in rooms, and 172,233 bulbs. Without that file the map opens first and t
   variant (`0x11867b6f`) or brings its own lights. A light (`0xf54b227b`): position, direction, colour, candela, falloff, cone, tube length, hours,
   and up to 8 planes that keep its light in its room. Field names are in the script.
 - **Bulbs**: a light names its bulb model (`le_streetlight_led_corn_01` ...) with offset, turn and scale; z runs along the light's direction, x along its tangent.
-  Glass is blended after the tone curve here (before it in the game), so a pass puts 15 % (a stand-in) of the bulb's light back through it (`psg`).
 - **Lighting** (`src/lamps.cpp`, `LampLight` in `world_view.cpp`): the formula of `CS_lightAtlas_Sprite`: (1 - (d/r)^4)^2 / d^2, the spot's edge t (t - t^2 + t^4 (3 - 2 t^2)),
   tubes as the nearest point of their line. Up to 2,048 lamps a frame, sorted into 32 x 18 x 24 cells of the view.
-- **Shining surfaces** (`standard_emissive*`, `signs_emissive`; a shader's hash is joaat of its name): (map x colour)^power x cd/m2, a second strength by day.
+- **Shining surfaces** (`standard_emissive*`, `signs_emissive`; a shader's hash is joaat of its name): (map x colour x second vertex colour)^power x cd/m2,
+  a second strength by day. The vertex colour (`COLOR1`) lights only the tubes of a neon sign, or tells the rooms behind a shop window apart; about a third of the materials use it.
+- **Screens of bulbs** (`standard_emissive_animated*`): the glow map holds the bulbs (texcoord0), `0xe5b043d3` is the picture they show (texcoord1). The `_3lyr` kind lays `0x5737dcca` over it by its alpha
+  (texcoord2 + `0xade5f713` x seconds; `0xb62a61fc`: 0 over, 1 darker, 2 multiply, 3 screen, 4 overlay). **Missing:** the first picture can also move by a clip (track `0x98c98378`); the clip
+  dictionaries (`*_clip`, member `0x19471791` of a model's definition) are not read, so it stands still: the dome of the Eris shop is white at night. A map file with a group (member `0x4c0acb96`) is
+  switched by the game's scripts (see "What scripts load"): with all of them drawn two states can lie in one place (`ds_01b_stunt_party_led_net_01`, `_02`). `TTPF_SKIP=name` leaves one model out.
 - **Exposure**: `PS_CalculateExposure`: 2^(-3.1 - 1.15 ln L), L = cd/m2 of the picture without its darkest 30 % and brightest 20 %. Used after sunset and in
   rooms; by day outside the sun still sets it (sky.cpp), so that look is unchanged.
 
 Cost (4070 Laptop, 22:00): 22 -> 17 fps over a street, 24 -> 20 in a room; no difference in a fast flight.
 
 Stand-ins and gaps: sign strengths are held to 2,000 cd/m2; light off a room's walls (the game has probes) and daylight in rooms are rough shares; lamps cast no shadows; their thrown pictures, animated and
-flickering lamps, lightmapped far windows (`standard_emissive_lightmap*`) are not drawn; big street lamps light the ground up to
+flickering lamps, a few lightmapped rooms (`standard_emissive_lightmap*`) are not drawn; big street lamps light the ground up to
 600 m instead; water, wires and far plant pictures take no lamp light; `EXP_*` exposure curves only count in the game's key-value mode, which its settings leave off.
 Testing: `TTPF_HOUR=22`, `TTPF_LAMPS=0`.
 
@@ -353,12 +358,31 @@ class, blinking), 294,754 in all, kept in `native_all.far`. The colour's fourth 
 - **Blinking**: `0x9c2fad0e` (colour) and `0x3a1fbda0` (strength), twelve rows a pattern, 30 columns a second x speed. Patterns 0 to 7 are steady.
 - As in the game, tubes, type 32 and those with the first flag set are left out. They are lit into a picture of their own, then added to the scene before the clouds. 0.9 ms. `TTPF_FAR=0`: none.
 - **Stand-ins:** the table has no hours, they come from the lamp at the same place (202,130 found, the rest burn all night); the last 5 % of the range fade out; the haze is the viewer's own.
-  The groups that switch lamps are taken as on. Water does not mirror the dots.
+  The groups that switch lamps are taken as on. The water mirrors them.
+
+**Lit windows** (`WorldView::DrawWindows`, after `VS_DistantWindowEmissives` / `PS_DistantWindowEmissives`): the maps list them (`pres.v73`, member `0xccc6411f`), 526,152 in
+22,451 groups, kept in `native_all.windows`. A window is a middle, two edges (halves), a cell of the atlas `0x275af488` (16 x 16 pictures of curtains, blinds, rooms) and flags: colour (0 - 5, one of 64
+written into the program), random group (6 - 11), kind of glass (12 - 14), colour of the light instead of its own (31), always lit (29), black (28).
+- **When they are lit**: `levels/#da3a430302e91b6a/#ca695997ad375416` (blocks, not a resource) names the kind of each of the map's 92,262 groups of lights (`residential_..`, `commercial_offices`, `hotel_lobby` ..). A kind has states:
+  minute of the day, spread, strength, colour. After that minute every window changes over at its own time within the spread: hash(random group + light group) mod spread. 20,477 groups are known. The others
+  (nearly all of them carry the number 0, no group) are always lit, in the game too: a number that is not in the table gets strength 1 and the window's own colour (`0x1df0b0`, `0x4da33f0`).
+- Light: picture^1.3 x colour x strength x 5 (`windowemissives.additiveQuadIntensityMultiplier`) x what the glass lets through. Lifted off the wall by 0.004 to 1 m, by the level of detail. 0.24 ms. Drawn from 100 m before `reach[2]` of its group on
+  (about 1,000 m). A very far one grows by clamp(depth of its middle / (picture height x cot(fov / 2)), 1, 4). `TTPF_WINDOWS=0`: no lit windows, `1`: flat ones everywhere and no rooms.
+- **Rooms behind the glass** (`RoomBehind` in `src/world_view.cpp`, after `standard_interior`, `standard_2lyr_interior`, `.._pxm_interior`, `.._curved_interior`): nearer than that a window
+  shows a room with depth that is not modelled. The view ray goes on into a box whose width, height, depth and place come with the vertices (`colour2`, `texcoord2`, `texcoord3`, tangent; `mode` 0:
+  from the constants) and is split into rooms side by side. What it meets is looked up in two cubes, colours (BC1) and light (BC6H), turned by quarter turns; between glass and back wall
+  stands a sheet of furniture (one of four pictures and their mirrors). Then: glass that swallows light, curtains (alpha of the base picture), light x 5 x the group's light at this hour. The window
+  of a point is found through a grid of 4 m cells (`winHeads`, `winItems`).
+- **Cubes in `.ttpf`**: tile mode 8 + number of versions; each chunk is one version, whole: six faces, each with all its levels, the smallest first.
+- They are drawn before the water, which so mirrors them, as it does the lamps seen from far.
+- **Stand-ins:** how much daylight falls into a room (0.25; the game's number was not found, by night it does not matter); a room that no listed window covers is always lit; with refracting glass the ray
+  is not bent; the five samples that smear what the water mirrors up and down, so that single ripples do not flash.
 
 ### The finished picture
 
-`src/grade.h`, from `PS_Composite` and the code that fills its constants. The steps are part of every shader that writes a finished colour, before the
-8-bit picture, so nothing bands.
+`src/grade.h` and the last pass of `src/bloom.cpp`, from `PS_Composite` and the code that fills its constants. Up to there the picture is light, exposed, in 16 bit
+numbers; then come, in this order: the samples of a pixel become one, ray traced shadows, bloom, gradient, the exposure of each place, tone curve, a noise of one step of 256.
+How the game's frames join samples was not found: here a sample counts less the brighter it is (a stand-in), so that a lamp in a corner of a pixel is not all of it.
 
 - **Gradient**: the picture is multiplied by one colour at its top, one in the middle (`postfx_grad_midpoint`) and one at the bottom
   (`postfx_grad_*_col_*` x `_mult`): lerp(lerp(top, middle, y / m), lerp(middle, bottom, (y - m) / (1 - m)), y). On a sunny noon the sky gets about half
@@ -372,12 +396,18 @@ class, blinking), 294,754 in all, kept in `native_all.far`. The colour's fourth 
 - **Bloom** (`src/bloom.cpp`; `PS_DownSampleBloomFilter`, `PS_UpSampleBloomFilterBlend`): the picture is halved eight times (13 taps), then blended back up
   (9 taps), so that the half size picture is the mean of all eight, weighted by `bloom.airy.weight2` .. `weight256` in `visualsettings.dat`. `postfx_intensity_bloom`
   (0.15) of it is added after the gradient, before the tone curve. The luminance filter is 0 in every weather and left out; so is the noise the game moves its lookup by.
-  For it the shaders write 16 bits: what is above the curve's white (11.2) is kept from 2 up (`Over` in `grade.h`). About 0.4 ms of GPU time at 2184 x 1392.
+  About 0.4 ms of GPU time at 2184 x 1392.
 - **Sun's disc**: the sun's lux x `sky_scattering_sun_disk_intensity_multiplier` (256, 32 in the evening) x the air. The unit is read from the name; the step that
   draws the disc was not found. The moon's disc is a stand-in.
-- With ray traced shadows the bloom is that of the picture before the shadows: sunlit ground that turns out to be in shadow still counts.
-- **Not done**: the exposure of each pixel, which moves by up to a fifth towards that of its surroundings (`postfx_exposure_localized_*`). The surroundings are the third
-  bloom picture after the way back up (an eighth of the size); how its share is worked out was not found, and by day the exposure here is a stand-in to begin with.
+- Decals, wires and falling water hold their opacity to 0 .. 1: their vertex colours run past it at the rim of a triangle, and in this picture of open range that made
+  single pixels negative or thousands of times too bright, which the bloom spread into blazes that came and went in flight.
+- The game's first step down can weigh bright pixels less (`..Karis..`), but its settings for that are 0 in every weather.
+- **Exposure of each place**: `PS_Composite` works out the exposure curve again for the light around a pixel (the third bloom picture after the way back up, an eighth of the
+  size) and goes `postfx_exposure_perpixel_amount` (0.2 in every weather) of the way from the picture's exposure to that one, in stops: 6.9 - 10 - 1.15 ln(cd/m2),
+  `Exposure.curve.perPixel.*`, not below `postfx_exposure_min`. The share is a plain constant: the program copies it next to the curve's four numbers; the second share, for the pixel by
+  itself, is 0, and the `postfx_exposure_localized_*` and `_perpixel_start/_end/_max` values are not used on this way. Ten times as bright as the rest is so held back by half a stop:
+  signs, windows and stage lamps keep their drawing at night. By day the light there is measured against the picture's mean, as our sunlight is not in the
+  game's unit. `TTPF_LOCAL=0` leaves it out. The bilateral grid of the game (`postfx_local_exposure_enabled`) is off in every weather.
 
 ### Rain
 `src/rain.cpp` (drops), `Soak` / `Rings` / `PastMirror` in `src/world_view.cpp` (wet ground), `DrawRoofs` (what the drops land on).
@@ -470,7 +500,7 @@ near model has its textures, it is drawn instead (`far_model_without_texture`). 
   left a hole, until a visit from another side had taught the viewer the model's real size.
 
 ### Interiors
-Same design as GTA V's MLOs (`tools/python_reference/openvi_interiors.py`, "Interiors" checkbox on the World tab):
+Same design as GTA V's MLOs (`tools/python_reference/openvi_interiors.py`, "Interiors" checkbox in the World tab's Options):
 - `levels/.../interiors/*_metadata` (pres.v74): an archetype of type `10506455` is an interior (1358). It lists its entities
   (`ccab9307`, relative to the interior), rooms (`cd20d7a8`), portals (`89f7e992`) and entity sets (`45bcb930`).
 - A map entity of type `09cc28be` places one (2242). `53df8649` names the entity sets that are on from the start.
@@ -480,7 +510,26 @@ Same design as GTA V's MLOs (`tools/python_reference/openvi_interiors.py`, "Inte
 - 605,027 entities, kept in `interiors.npz` (built once, about 5.5 minutes) and written next to the index as `*.bin.interiors`. 59 have
   no model. Drawn up to their own LOD distance, at most the interior's own plus half its size.
 - Left out: `prop_am_mattress_queen_megarig_01a`, a sheet the game drapes by animation; it is stored flat, on top of a finished bed.
-- Not done: entity sets that scripts switch on, hiding by rooms and portals, the rooms' own lights (they get the outdoor light).
+- Entity sets that scripts switch on: see "What scripts load". Not done: hiding by rooms and portals, the rooms' own lights (they get the outdoor light).
+
+### What scripts load
+There is no folder of its own for it. A map file (type 73) that only a script loads has bit 0 of its flags (`0x67d26872`) and the name of its group (`0x4c0acb96`, joaat), like the IPL groups of GTA V.
+1,616 groups in 8,240 of the 166,070 map files, 1,590 of them with something to draw; 88 names are known. They hold ships, races, events and the states of a place (`ds_08_druglab_intact` / `_burnt`).
+- Rooms have the same in small: sets of entities, of which each placed interior names those that are on (`0x53df8649`); the rest, 1.47 million entities, waits for a script.
+- `native_all.groups` tells which entities, instances, grass batches, lamps, far lamps, windows, effects, bulbs and rooms belong to which group (spans), `native_all.sets` holds the sets that are off.
+- **What a new game starts with** (`ReadStates` in `src/world_index.cpp`): the 64 bit name of a map file's group is `0x65876a4d`. The game's layers ("gameshapes") are listed in 69 `layermanifest` files:
+  name, file, and `0xb012deba`, whether the layer loads by itself (250 of 1,561). In a layer's files (PSO) lie places with states: `0x957aa8ce` is the default one, `0x4fbf409b` all of them, and a state's
+  parts load and drop groups: `0x3984b82e` (`0x26995cf4` / `0xc8bd754a`), `0x568d1e9f` (`0x8105b9f3` / `0x67f6a736`), and with sets the place names in `0x3bb67467`: `0x27070e82` (`0x2072e786` / `0xdd22aea5`),
+  `0x5d2e40e0` (loads one), `0xc653ed59` (only those in its list). A shop (`0x2c8f8f2`) has two: open (`0x35640cab`) and its shutters down (`0xaf91674e`). The names agree: `.._notburned`, `.._unvandalised`
+  and `.._not_exploded` are on, their opposites off. 570 places tell of 1,255 groups; 302 are there from the start. The other 335 are asked for by scripts themselves (their names stand in the 746 script programs, all but 14).
+- Scripts change a place with native `0x03c18770` (owner, place, state) and ask for layers with `0x03c1a050`.
+- Options tab, "Loaded by scripts": only what is always there, as in a new game (the start), or every state at once, some over each other; a LOD whose children all are missing stays. "Other furniture in rooms" (off) reads the
+  sets and loads the map again. A right click tells an object's group and layer. `TTPF_SCRIPTS=0`, `1`, `2` and `TTPF_ROOM_SETS=1`: the same for tests.
+- Places tab: the places within 1 km (or found by name, model or state), each with its states. A choice goes into `Groups::start` (`InStates`: the default states, then what the chosen states drop, then what they load) and
+  marks everything again (`ApplyPlaces`, some 25 ms); nothing is loaded again. The index keeps the places in `native_all.places`. The files only hold hashes of the names: some 130 were found by hashing words
+  (`kStateNames`), 7 of 512 places have none at all; a place without one is called after its models. `TTPF_PLACE=place:state,..` sets states after 120 frames, `TTPF_PLACES=1` opens the tab.
+- **Missing:** states that depend on conditions (`0x1b50b2d`: distance, time) stay in the default one; states also switch sets of rooms and other things that are not followed;
+  the lamps of room sets that are off are not lit.
 
 ### Metal and gloss
 `speculartex` (`c6f46e79`): r = metalness, g = roughness. Read from the `standard` pixel shader (PS 6084): painted colour = colour x
@@ -716,9 +765,9 @@ entity's own sign texts. The meshes near the ray are read back from the GPU on t
   Prop shaders (`standard_retroreflection_dirt` and relatives): palette factor = 1 - (1 - a) * 0x381999f3 with a = alpha
   of texture 0x739e3d0d (sharpened by 0x73511514); overlay weight = its alpha x colour0.a x 0x3eecfe54 x 0x3bb5eb4c;
   0x458013dc set: "overlay" blend over the desaturated base. All in linear colour.
-- Not confirmed: whether the text colour (street names 0x808080) is sRGB or linear (converted outside the shader; used
-  as sRGB); the text layout (measured from the data); font 0x2b6619ff (headstones), drawn with a similar one; the
-  overlay level the game can set per entity (the material's value is used).
+- The text colour (street names 0x808080) is linear light. The letters sit 8 font pixels to the right of and below the text's place. Both measured on a picture
+  of the real game (the board "Catalan Blvd"; every letter then falls within 0.004 of the board's size), not found in the code.
+- Not confirmed: font 0x2b6619ff (headstones), drawn with a similar one; the overlay level the game can set per entity (the material's value is used).
 ### Two-layer materials (standard_2lyr*)
 
 Building, prop, kerb and road-decal materials, read from the compiled shaders (`two_layer_constants()` in

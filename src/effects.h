@@ -39,7 +39,9 @@ class Particles {
 public:
     Particles(); ~Particles();
     void Start(std::shared_ptr<NativeMeshes> meshes);
-    void Set(std::vector<Placed>&& placed, std::vector<std::string>&& paths, std::vector<int>&& drawables);        // the models' files, by index
+    void Set(std::vector<Placed>&& placed, std::vector<std::string>&& paths, std::vector<int>&& drawables, std::vector<uint8_t>&& scripted);        // the models' files, by index; scripted: Groups::Mark
+    void Mark(std::vector<uint8_t>&& scripted);        // the same, changed
+    int scripts = 1;                             // as WorldView's
     // moves everything near the camera on by dt (clock < 0) or holds it at a moment that is always the same (testing aid)
     void Move(const float cam[3], const float fwd[3], float dt, bool still);
     std::vector<Sprite> sprites; std::vector<Batch> batches;         // farthest first; those that lie on things before all others

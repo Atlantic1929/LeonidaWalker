@@ -55,9 +55,9 @@ float4 cones(VO i) : SV_Target {
     }
     sum /= 8; return float4(kRight.xyz * sum.x - kUp.xyz * sum.y + kFwd.xyz * sum.z, 1);
 }
-struct TO { float4 c : SV_Target0; float4 d : SV_Target1; };
+struct TO { float4 c : SV_Target0; };
 TO use(VO i) {
-    TO o; o.c = o.d = 1; int3 at = int3(i.p.xy, 0);
+    TO o; o.c = 1; int3 at = int3(i.p.xy, 0);
     float3 A = 0; for (int s = 0; s < 4; s++) A += light.Load(at.xy, s).rgb * 0.25;
     if (max(A.r, max(A.g, A.b)) <= 0) return o;
     float3 N = normalize(normal.Load(at.xy, 0).rgb * 2 - 1), b = bent.Load(at).rgb, sum = b; if (dot(b, b) < 1e-6) return o;
@@ -69,10 +69,7 @@ TO use(VO i) {
     float3 before = max(kAmb[0].rgb + kAmb[1].rgb * N.x + kAmb[2].rgb * N.y + kAmb[3].rgb * N.z, 1e-9);
     float3 after = max(kAmb[0].rgb * (1 - c * c) + (kAmb[1].rgb * n.x + kAmb[2].rgb * n.y + kAmb[3].rgb * n.z) * (1 - c * c * c), 0);
     if (kFwd.w > 0) before = 1, after = 1 - c * c;                                  // in a room
-    GradeAt(i.p.y / kSize.y); float3 lost = A * (1 - clamp(after / before, 0, 2)), y = scene.Load(at).rgb, x = UnFinish(y), now = Finish(x - lost);
-    o.c.rgb = y > 1 ? 1 : min(now / max(y, 1e-4), 4);
-    float3 d = direct.Load(at).rgb;
-    [branch] if (any(d > 1e-3)) { float3 rest = Finish(UnFinish(saturate(y - d)) - lost); o.d.rgb = d > 1e-3 ? clamp((min(now, 1) - rest) / max(d, 1e-3), 0, 4) : 1; }
+    float3 x = scene.Load(at).rgb; o.c.rgb = max(x - A * (1 - clamp(after / before, 0, 2)), 0) / max(x, 1e-6); o.c = min(o.c, 4);
     return o;
 }
 )";
@@ -122,10 +119,10 @@ void Occlusion::Draw(ID3D11Device* dev, ID3D11DeviceContext* ctx, const View& v)
     ctx->UpdateSubresource((ID3D11Buffer*)cb_, 0, nullptr, &c, 0, 0);
     ID3D11Buffer* old = nullptr; ctx->PSGetConstantBuffers(0, 1, &old); ID3D11ShaderResourceView *was[7] = {}, *none[7] = {}; ctx->PSGetShaderResources(0, 7, was);
     ctx->IASetInputLayout(nullptr); ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST); ctx->VSSetShader((ID3D11VertexShader*)vs_, nullptr, 0); ctx->PSSetConstantBuffers(0, 1, (ID3D11Buffer**)&cb_);
-    const float bf[4] = {}; ID3D11ShaderResourceView* in[7] = {v.depth, v.light, v.normal, v.scene, v.direct, nullptr, nullptr}; ctx->OMSetBlendState(nullptr, bf, 0xffffffff);
+    const float bf[4] = {}; ID3D11ShaderResourceView* in[7] = {v.depth, v.light, v.normal, v.scene, nullptr, nullptr, nullptr}; ctx->OMSetBlendState(nullptr, bf, 0xffffffff);
     for (int k = 0; k < 3; k++) {
-        ID3D11RenderTargetView* t[2] = {k < 2 ? (ID3D11RenderTargetView*)rtv_[k] : v.target, k < 2 ? nullptr : v.directTarget};
-        ctx->PSSetShaderResources(0, 7, none); ctx->OMSetRenderTargets(t[1] ? 2 : 1, t, nullptr); if (k) in[4 + k] = (ID3D11ShaderResourceView*)srv_[k - 1]; ctx->PSSetShaderResources(0, 7, in);
+        ID3D11RenderTargetView* t = k < 2 ? (ID3D11RenderTargetView*)rtv_[k] : v.target;
+        ctx->PSSetShaderResources(0, 7, none); ctx->OMSetRenderTargets(1, &t, nullptr); if (k) in[4 + k] = (ID3D11ShaderResourceView*)srv_[k - 1]; ctx->PSSetShaderResources(0, 7, in);
         if (k == 2) ctx->OMSetBlendState((ID3D11BlendState*)blend_, bf, 0xffffffff);
         ctx->PSSetShader((ID3D11PixelShader*)ps_[k], nullptr, 0); ctx->Draw(3, 0);
     }

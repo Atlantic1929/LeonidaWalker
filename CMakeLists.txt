@@ -19,7 +19,7 @@ add_executable(LeonidaWalker WIN32
     src/main.cpp
     src/ttpf.cpp
     src/mesh_view.cpp
-    src/rpf9_ui.cpp src/atlas.cpp src/world_view.cpp src/sky.cpp src/clouds.cpp src/ao.cpp src/bloom.cpp src/rain.cpp src/lamps.cpp src/rt_shadow.cpp src/rpf9.cpp src/places.cpp src/native_mesh.cpp src/special.cpp src/world_index.cpp src/timecycle_files.cpp src/pso.cpp src/readers.cpp src/texdict.cpp src/service.cpp src/effects.cpp src/rig.cpp src/clothes.cpp src/clothes_data.cpp src/hair.cpp
+    src/rpf9_ui.cpp src/atlas.cpp src/world_view.cpp src/sky.cpp src/clouds.cpp src/ao.cpp src/bloom.cpp src/rain.cpp src/lamps.cpp src/rt_shadow.cpp src/d3d12_layer.cpp src/rpf9.cpp src/places.cpp src/native_mesh.cpp src/special.cpp src/world_index.cpp src/timecycle_files.cpp src/pso.cpp src/readers.cpp src/texdict.cpp src/service.cpp src/effects.cpp src/rig.cpp src/clothes.cpp src/clothes_data.cpp src/hair.cpp
     ${CMAKE_BINARY_DIR}/rt_shadow_cs.h
     src/app.rc
     ${IMGUI}/imgui.cpp
@@ -55,4 +55,9 @@ if(BCPACK_LIB AND EXISTS "${BCPACK_LIB}")
     message(STATUS "BCPack: ${BCPACK_LIB}")
 else()
     message(STATUS "BCPack: yok (cargo bulunamadı)")
+endif()
+
+# testing aid: a copy of Microsoft's Direct3D 12 with its checks (d3d12_layer.cpp)
+if(DEFINED ENV{DX12_DEBUG_COPY})
+    target_compile_definitions(LeonidaWalker PRIVATE DX12_DEBUG_COPY=$ENV{DX12_DEBUG_COPY})
 endif()

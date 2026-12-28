@@ -49,6 +49,7 @@ ID3D11ShaderResourceView* GetWhole(uint64_t hash, bool* failed = nullptr);     /
 void Poll();                                  // main thread: uploads decoded textures
 bool Busy();                                  // still decoding requested textures
 ID3D11ShaderResourceView* Ramps();            // the vehicles' colour ramps: 8 layers of 256 rows (sRGB), null until decoded
+ID3D11ShaderResourceView* Cube(uint64_t hash);      // six pictures around a point (colours come linear), null until decoded or where there is none
 ID3D11ShaderResourceView* Detail();           // the game's close-up detail array (32 layers), null until decoded
 void Clear();                                 // drops every uploaded texture
 size_t GpuBytes();

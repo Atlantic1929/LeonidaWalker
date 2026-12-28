@@ -79,10 +79,20 @@ constexpr uint32_t FLOW_NORMAL1 = 0xAD2AB117;
 constexpr uint32_t FLOW_TEXTURE1 = 0xED5F5957;
 constexpr uint32_t NORMAL_MAP = 0x1E77BF4C;
 constexpr uint32_t METAL_MAP = 0xC6F46E79;
+// glass with a room behind it: standard_interior, standard_2lyr_interior, .._pxm_interior, .._curved_interior. Its pictures (colours and light
+// of the six walls, the furniture), then its constants as the shader wants them (cbuffer R)
+constexpr uint32_t ROOM_SHADERS[] = {0xB77D4C90, 0x281E9287, 0x4DBCAECB, 0x6D8B28B2};
+constexpr uint32_t ROOM_TEXTURES[] = {0x17D3B5C2, 0x633AEF4D, 0x6994EF3F};
+struct RoomConstant { uint32_t name; int size; float def; };
+constexpr RoomConstant ROOM_CONSTANTS[] = {{0x818A8599, 1, -1}, {0xA51FCCCB, 1, 1}, {0x423C65A2, 1, 1}, {0x2881A0FF, 1, 2.5f}, {0x6E910098, 1, 1}, {0xEB3BE113, 1, 0.5f}, {0xC09632A5, 1, 0.5f}, {0xA1C8E7E6, 1, 7},
+    {0x1C250A16, 4, 0}, {0x0F2E7960, 1, 0.02f}, {0x5775351A, 1, 1}, {0x4C844830, 1, 0.5f}, {0x39FE9222, 1, 0}, {0x6AD714D8, 1, 1}, {0x5EEBED48, 1, 5}, {0xE71DFB5F, 1, 1}, {0xFCB8B63C, 1, 0}, {0x4C9A8B79, 1, 0.75f}};
 constexpr uint32_t PAINT_NORMAL = 0x84C69350;
 constexpr uint32_t GLOW_strength = 0x5EEBED48, GLOW_day = 0x823D5749, GLOW_colour = 0x7AB0FD74, GLOW_power = 0x5FCB8723, GLOW_view = 0x7FBC292C, GLOW_uv = 0x4126AC02,
     GLOW_turn = 0xAEE83FA0;
 constexpr uint32_t GLOW_MAP = 0x8E0D63EE;
+// a screen of light bulbs: the glow map is the bulbs, a second picture over the whole of it (texcoord1) says what they show
+constexpr uint32_t GLOW_SCREEN_SHADERS[] = {0x416806DB, 0x0CAA248E, 0x9A410D39, 0x89DD12F7, 0x59C1D684, 0x98B45D86};      // standard_emissive_animated, .._inst, _3lyr, _3lyr_inst, _bones, _bones_alpha
+constexpr uint32_t GLOW_SCREEN = 0xE5B043D3, GLOW_OVER = 0x5737DCCA, GLOW_OVER_SPEED = 0xADE5F713, GLOW_OVER_MODE = 0xB62A61FC;      // .._3lyr: another one over it (texcoord2), that slides
 constexpr uint32_t GLOW_PLAIN[] = {0xEFCD993D, 0x3FDCA6D4};
 constexpr uint32_t GLOW_SIGN = 0x15320F7B;
 // 0x00B1ECAC plain, 0xFAEC4FC8 sign, 0x60643F2E sign

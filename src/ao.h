@@ -7,8 +7,8 @@ class Occlusion {
 public:
     struct View {
         ID3D11ShaderResourceView *depth, *light, *normal;       // several samples: reversed depth, the sky's light in the picture, normals
-        ID3D11ShaderResourceView *scene, *direct;               // one sample: the picture and (or null) the direct light's part of it
-        ID3D11RenderTargetView *target, *directTarget;          // several samples: both are multiplied
+        ID3D11ShaderResourceView *scene;                        // one sample: the picture
+        ID3D11RenderTargetView *target;                         // several samples: multiplied
         float right[4], up[4], fwd[4], amb[4][4];               // sky.h
         int W, H; bool room;
     };

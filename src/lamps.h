@@ -9,15 +9,17 @@ struct ID3D11Device; struct ID3D11DeviceContext;
 
 struct Lamp {                                // openvi_lights.RECORD
     float pos[3], falloff, dir[3], inner, tan[3], outer, col[3], length;
-    uint32_t hours, type, flags; int32_t inside; uint64_t picture; float fade; uint32_t planes;
+    uint32_t hours, type, flags;                 // hours: bits 30, 31: Groups::Mark
+    int32_t inside; uint64_t picture; float fade; uint32_t planes;
 };
 static_assert(sizeof(Lamp) == 96);
 
 class Lamps {
 public:
     static const int kX = 32, kY = 18, kZ = 24, kMost = 2048;      // the grid, and the most lamps at once
-    struct View { float cam[3], fwd[3], right[3], up[3], tanX, tanY; int W, H, hour; bool outside, inside; float scale, tint[3]; };
+    struct View { float cam[3], fwd[3], right[3], up[3], tanX, tanY; int W, H, hour; bool outside, inside; int scripts; float scale, tint[3]; };
     void Set(const uint8_t* data, size_t size, size_t lamps, size_t cuts);
+    void Mark(const std::vector<uint8_t>& marks);      // Groups::Mark of each, in the order Set got them
     bool empty() const { return lamps_.empty(); }
     // picks the lamps of this view and binds them (t29..t31); grid: cells per pixel x, y, slices per doubling of the depth, 1
     void Bind(ID3D11Device* dev, ID3D11DeviceContext* ctx, const View& v, float grid[4]);
@@ -30,7 +32,7 @@ public:
     int lit = 0; float ms = 0, luminance = 0;
 private:
     bool Room(ID3D11Device* dev, int k, size_t bytes, int format);
-    std::vector<Lamp> lamps_; std::vector<float> cuts_;
+    std::vector<Lamp> lamps_; std::vector<uint32_t> from_; std::vector<float> cuts_;      // from_: a lamp's place in what Set got
     std::unordered_map<int64_t, std::pair<uint32_t, uint32_t>> cells_;
     void *buf_[3] = {}, *srv_[3] = {}; size_t cap_[3] = {};
     static const int kMW = 64, kMH = 36, kRing = 4;

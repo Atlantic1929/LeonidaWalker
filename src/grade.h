@@ -1,5 +1,5 @@
 // The last steps of the game's picture (PS_Composite): the screen's gradient, the tone curve and what the eye sees in the dark.
-// They are part of every shader that writes a finished colour; Grade is filled by WorldView from the timecycle (postfx_*).
+// They come once, when everything is in the picture (bloom.cpp); Grade is filled by WorldView from the timecycle (postfx_*).
 #pragma once
 struct Grade { float top[4], mid[4], low[4], night[4], eye[4]; };      // top.w: E of the tone curve, mid.w: where the middle is; night: colour, strength; eye: scale, bias, cd/m2 per exposed unit, 1 / height
 #define GRADE_HLSL R"(
@@ -30,12 +30,10 @@ float3 Rods(float3 c) {
 float RodShare(float3 x) { return saturate(0.04 / (dot(x, float3(0.2125, 0.7154, 0.0721)) * grEye.z + 0.04) * grEye.x + grEye.y); }
 float3 FinishLit(float3 x) { float3 c = Curve(x); float s = RodShare(x); return s > 0 ? lerp(c, Rods(c), s) : c; }
 float3 Finish(float3 x) { return FinishLit(max(x, 0) * grade); }
-// for the picture itself (16 bits): what is brighter than the curve's white (11.2) is kept, from 2 up, for the bloom (bloom.cpp)
-float3 Over(float3 x, float3 c) { x = max(x, 0) * grade; return float3(x.r > 11.2 ? 2 + log2(x.r / 11.2) / 8 : c.r, x.g > 11.2 ? 2 + log2(x.g / 11.2) / 8 : c.g, x.b > 11.2 ? 2 + log2(x.b / 11.2) / 8 : c.b); }
-float3 UnFinish(float3 y0) {
-    float3 y = min(y0, 1);
+// the light the screen would show as y (lines, markers)
+float3 UnFinish(float3 y) {
     float3 x = UnCurve(y); float s = RodShare(x);
     if (s > 0) for (int k = 0; k < 2; k++) { float3 c = saturate((y - Rods(Curve(x)) * s) / (1 - s)); x = UnCurve(c); s = RodShare(x); }
-    return float3(y0.r > 2 ? 11.2 * exp2(min(y0.r - 2, 2) * 8) : x.r, y0.g > 2 ? 11.2 * exp2(min(y0.g - 2, 2) * 8) : x.g, y0.b > 2 ? 11.2 * exp2(min(y0.b - 2, 2) * 8) : x.b) / grade;
+    return x / grade;
 }
 )"

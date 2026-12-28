@@ -16,7 +16,7 @@ public:
     struct Layer { float low[4], high[4], erosion[2], density[2], blend0[4], blend1[4], alt[2], light, multi, fade, dilation, shift, pad; };      // as in the shader
     struct Map { std::string weather; int a = -1, b = -1; float wind[2] = {}; };      // textures; metres a second
     struct Picture { int width = 0, height = 0, depth = 0, dxgi = 0; std::vector<std::vector<uint8_t>> levels; };
-    struct Data { Layer layers[4] = {}; float scatter[3] = {1, 1, 1}, absorb[3] = {}, scale[3] = {4000, 1000, 200}, speed[3] = {1, 1.1f, 1.2f}, bend[4] = {800, 4000, 8000, 1.15f}, skyShare = 1.5f, bias = -0.01f; std::vector<Map> maps; int cirrus = -1, city = -1, dot = -1, twinkle = -1, blink[2] = {-1, -1}; float cirrusTile[2] = {0.6f, 0.6f}, cityBox[4] = {-12551, -8199, 3591, 17671}; std::vector<Picture> pictures; int profile = -1, noise = -1; };
+    struct Data { Layer layers[4] = {}; float scatter[3] = {1, 1, 1}, absorb[3] = {}, scale[3] = {4000, 1000, 200}, speed[3] = {1, 1.1f, 1.2f}, bend[4] = {800, 4000, 8000, 1.15f}, skyShare = 1.5f, bias = -0.01f; std::vector<Map> maps; int cirrus = -1, city = -1, dot = -1, twinkle = -1, blink[2] = {-1, -1}, rooms = -1; float cirrusTile[2] = {0.6f, 0.6f}, cityBox[4] = {-12551, -8199, 3591, 17671}; std::vector<Picture> pictures; int profile = -1, noise = -1; };
     static std::shared_ptr<Data> Read(rpf9::Archives& files);       // throws
 
     struct View {
@@ -38,7 +38,7 @@ public:
     ID3D11ShaderResourceView* shadow() const { return shadowSrv_; }           // 32 km, repeated: height where the cloud begins, extinction, optical depth
     ID3D11ShaderResourceView* sky() const { return panoSrv_; }                // Sky::picture with the clouds in it
     // for the lamps seen from far: a dot of light, noise in a, how lamps blink: colour, strength. Null until Prepare has run
-    ID3D11ShaderResourceView* farPicture(int k) const { const int i = !data_ ? -1 : k > 1 ? data_->blink[k - 2] : k ? data_->twinkle : data_->dot; return i < 0 || (size_t)i >= pic_.size() ? nullptr : pic_[i]; }
+    ID3D11ShaderResourceView* farPicture(int k) const { const int i = !data_ ? -1 : k == 4 ? data_->rooms : k > 1 ? data_->blink[k - 2] : k ? data_->twinkle : data_->dot; return i < 0 || (size_t)i >= pic_.size() ? nullptr : pic_[i]; }
     void Offset(float o[2]) const { o[0] = drift_[0]; o[1] = drift_[1]; }
     // light of the cloudy sky as Sky::Consts::amb, from the last picture read back; mean sunlight that gets through around the camera
     bool Ambient(float amb[4][4], float& through) const;

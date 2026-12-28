@@ -2,7 +2,7 @@
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <windows.h>
-#include <d3d11_4.h>
+#include <d3d11.h>
 #include <d3d12.h>
 #include <dxgi1_4.h>
 #include <iterator>
@@ -13,6 +13,7 @@
 #include <string>
 #include <unordered_map>
 #include "rt_shadow.h"
+#include "d3d12_layer.h"
 #include "rt_shadow_cs.h"      // g_rtShadowCS: rt_shadow.hlsl compiled by dxc at build time
 
 namespace rt {
@@ -20,9 +21,7 @@ namespace {
 
 ID3D12Device5* dev = nullptr;
 ID3D12CommandQueue* queue = nullptr;
-ID3D11Device5* dev11 = nullptr;
-ID3D11DeviceContext4* ctx11 = nullptr;
-ID3D12Fence* turn = nullptr; ID3D11Fence* turn11 = nullptr; uint64_t turnValue = 0;      // whose turn it is
+ID3D11Device* dev11 = nullptr;      // the program's (d3d12_layer.h): the same card, the same queue
 ID3D12RootSignature* rootSig = nullptr;
 ID3D12PipelineState* pso = nullptr;
 ID3D12CommandAllocator* alloc[2] = {};
@@ -129,18 +128,16 @@ template <class T> void Rel(T*& p) { if (p) { p->Release(); p = nullptr; } }
 
 } // namespace
 
-bool Init(ID3D11Device* d11, ID3D11DeviceContext* c11, void* adapter, const wchar_t* adapterName) {
+bool Init(ID3D11Device* d11, const wchar_t* adapterName) {
     char name[256] = "GPU";
     if (adapterName) WideCharToMultiByte(CP_UTF8, 0, adapterName, -1, name, sizeof name, nullptr, nullptr);
-    if (FAILED(d11->QueryInterface(IID_PPV_ARGS(&dev11))) || FAILED(c11->QueryInterface(IID_PPV_ARGS(&ctx11)))) { status = "Windows too old for shared fences"; return false; }
-    if (FAILED(D3D12CreateDevice((IUnknown*)adapter, D3D_FEATURE_LEVEL_12_0, IID_PPV_ARGS(&dev)))) { status = std::string("no Direct3D 12 (ID3D12Device5) on ") + name; return false; }
-    D3D12_COMMAND_QUEUE_DESC qd0 = {}; qd0.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
-    if (FAILED(dev->CreateCommandQueue(&qd0, IID_PPV_ARGS(&queue)))) { status = "command queue failed"; return false; }
+    if (FAILED(dx12::Device()->QueryInterface(IID_PPV_ARGS(&dev)))) { status = std::string("no Direct3D 12 (ID3D12Device5) on ") + name; return false; }
+    dev11 = d11; queue = dx12::Queue(); queue->AddRef();
     D3D12_FEATURE_DATA_D3D12_OPTIONS5 o5 = {};
     if (FAILED(dev->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS5, &o5, sizeof o5)) || o5.RaytracingTier < D3D12_RAYTRACING_TIER_1_1 || getenv("TTPF_NO_DXR")) {      // (testing aid)
         status = std::string("no DXR 1.1 on ") + name; return false;
     }
-    D3D12_FEATURE_DATA_FORMAT_SUPPORT fs = {DXGI_FORMAT_R8G8B8A8_UNORM};
+    D3D12_FEATURE_DATA_FORMAT_SUPPORT fs = {DXGI_FORMAT_R16G16B16A16_FLOAT};
     if (FAILED(dev->CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, &fs, sizeof fs)) || !(fs.Support2 & D3D12_FORMAT_SUPPORT2_UAV_TYPED_LOAD)) {
         status = std::string("no typed UAV loads on ") + name; return false;
     }
@@ -166,10 +163,6 @@ bool Init(ID3D11Device* d11, ID3D11DeviceContext* c11, void* adapter, const wcha
     if (FAILED(dev->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, alloc[0], nullptr, IID_PPV_ARGS(&list)))) { status = "command list failed"; return false; }
     list->Close();
     dev->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence));
-    HANDLE th = nullptr;
-    if (FAILED(dev->CreateFence(0, D3D12_FENCE_FLAG_SHARED, IID_PPV_ARGS(&turn))) || FAILED(dev->CreateSharedHandle(turn, nullptr, GENERIC_ALL, nullptr, &th)) ||
-        FAILED(dev11->OpenSharedFence(th, IID_PPV_ARGS(&turn11)))) { if (th) CloseHandle(th); status = "shared fence failed"; return false; }
-    CloseHandle(th);
     fenceEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
     D3D12_DESCRIPTOR_HEAP_DESC hd = {D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 3, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0};
     if (FAILED(dev->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&heap)))) { status = "descriptor heap failed"; return false; }
@@ -193,13 +186,8 @@ void GpuTimes(float& build, float& rays) { build = gpuBuild; rays = gpuRays; }
 
 void ReleaseTargets() {
     if (!dev) return;
-    if (color11 && ctx11) {                              // both sides done with them
-        ctx11->ClearState(); ctx11->Signal(turn11, ++turnValue); ctx11->Flush();
-        if (turn->GetCompletedValue() < turnValue) { turn->SetEventOnCompletion(turnValue, fenceEvent); WaitForSingleObject(fenceEvent, INFINITE); }
-    }
     Rel(color11); Rel(depth11); Rel(direct11);
-    WaitIdle();
-    Rel(color12); Rel(depth12); Rel(direct12);
+    WaitIdle(); color12 = depth12 = direct12 = nullptr;          // (theirs)
 }
 
 bool CreateTargets(int w, int h, Targets& t) {
@@ -207,16 +195,10 @@ bool CreateTargets(int w, int h, Targets& t) {
     ReleaseTargets();
     auto make = [&](DXGI_FORMAT f, UINT bind, ID3D11Texture2D*& a, ID3D12Resource*& b) {
         D3D11_TEXTURE2D_DESC d = {}; d.Width = w; d.Height = h; d.MipLevels = d.ArraySize = 1; d.Format = f; d.SampleDesc.Count = 1;
-        d.BindFlags = D3D11_BIND_SHADER_RESOURCE | bind; d.MiscFlags = D3D11_RESOURCE_MISC_SHARED | D3D11_RESOURCE_MISC_SHARED_NTHANDLE;
-        IDXGIResource1* r = nullptr; HANDLE sh = nullptr;
-        bool good = SUCCEEDED(dev11->CreateTexture2D(&d, nullptr, &a)) && SUCCEEDED(a->QueryInterface(IID_PPV_ARGS(&r))) &&
-                    SUCCEEDED(r->CreateSharedHandle(nullptr, DXGI_SHARED_RESOURCE_READ | DXGI_SHARED_RESOURCE_WRITE, nullptr, &sh)) &&
-                    SUCCEEDED(dev->OpenSharedHandle(sh, IID_PPV_ARGS(&b)));
-        if (sh) CloseHandle(sh);
-        if (r) r->Release();
-        return good;
+        d.BindFlags = D3D11_BIND_SHADER_RESOURCE | bind;
+        const bool good = SUCCEEDED(dev11->CreateTexture2D(&d, nullptr, &a)); b = good ? dx12::Of(a) : nullptr; return good;
     };
-    if (!make(DXGI_FORMAT_R8G8B8A8_UNORM, D3D11_BIND_UNORDERED_ACCESS | D3D11_BIND_RENDER_TARGET, color11, color12) ||
+    if (!make(DXGI_FORMAT_R16G16B16A16_FLOAT, D3D11_BIND_UNORDERED_ACCESS | D3D11_BIND_RENDER_TARGET, color11, color12) ||
         !make(DXGI_FORMAT_R32_FLOAT, D3D11_BIND_RENDER_TARGET, depth11, depth12) ||
         !make(DXGI_FORMAT_R16G16B16A16_FLOAT, D3D11_BIND_RENDER_TARGET, direct11, direct12)) { ReleaseTargets(); return false; }
     // shader views: depth, direct, colour (UAV)
@@ -226,7 +208,7 @@ bool CreateTargets(int w, int h, Targets& t) {
     dev->CreateShaderResourceView(depth12, &sv, hc); hc.ptr += descSize;
     sv.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
     dev->CreateShaderResourceView(direct12, &sv, hc); hc.ptr += descSize;
-    D3D12_UNORDERED_ACCESS_VIEW_DESC uv = {}; uv.Format = DXGI_FORMAT_R8G8B8A8_UNORM; uv.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
+    D3D12_UNORDERED_ACCESS_VIEW_DESC uv = {}; uv.Format = DXGI_FORMAT_R16G16B16A16_FLOAT; uv.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
     dev->CreateUnorderedAccessView(color12, nullptr, &uv, hc);
     t.color = color11; t.depth = depth11; t.direct = direct11;
     return true;
@@ -267,15 +249,13 @@ void Shutdown() {
     Rel(qheap); Rel(qread);
     Rel(heap); Rel(pso); Rel(rootSig); Rel(list); Rel(alloc[0]); Rel(alloc[1]); Rel(fence);
     if (fenceEvent) CloseHandle(fenceEvent);
-    Rel(turn11); Rel(turn); Rel(ctx11); Rel(dev11); Rel(queue); Rel(dev);
+    dev11 = nullptr; Rel(queue); Rel(dev);
     ok = false;
 }
 
 void Trace(const std::vector<Instance>& inst, const float ivp[16], const float sun[3], const float cam[3], float maxDist, int w, int h) {
     if (!ok || !color11) return;
-    // Direct3D 11's drawing first
-    ctx11->Signal(turn11, ++turnValue); ctx11->Flush();
-    queue->Wait(turn, turnValue);
+    ID3D11Texture2D* all[3] = {color11, depth11, direct11}; dx12::HandOver(all, 3);      // the drawing so far goes to the card first
 
     slot ^= 1;
     Perf::Get().Mark("rt-submit", false);
@@ -492,9 +472,6 @@ void Trace(const std::vector<Instance>& inst, const float ivp[16], const float s
     queue->ExecuteCommandLists(1, lists);
     queue->Signal(fence, ++fenceValue);
     slotFence[slot] = fenceValue;
-
-    queue->Signal(turn, ++turnValue);                // then Direct3D 11 again, which shows the picture
-    ctx11->Wait(turn11, turnValue);
 }
 
 } // namespace rt

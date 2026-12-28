@@ -4,7 +4,7 @@
 RaytracingAccelerationStructure scene : register(t0);
 Texture2D<float> depth : register(t1);            // each pixel's first sample; reversed Z: 0 is the far plane (sky)
 Texture2D<float4> direct : register(t2);          // resolved direct sunlight of each pixel (already fogged)
-RWTexture2D<unorm float4> color : register(u0);   // resolved colour, changed in place
+RWTexture2D<float4> color : register(u0);         // the picture (light, exposed), changed in place
 
 cbuffer C : register(b0) {
     row_major float4x4 invViewProj;   // clip -> world, row vectors (as the raster pass's viewProj)
@@ -20,7 +20,7 @@ void main(uint3 id : SV_DispatchThreadID) {
     float z = depth[id.xy];
     if (z <= 0) return;
     float3 dl = direct[id.xy].rgb;
-    if (max(dl.r, max(dl.g, dl.b)) < 1.0 / 512) return;     // no sunlight here anyway
+    if (max(dl.r, max(dl.g, dl.b)) < 1e-4) return;     // no sunlight here anyway
     // the depth is that of the first sample, which is not the pixel's middle: taken for it, flat ground far away came out some
     // 0.1 m under itself and lay in its own shadow
     float2 at = id.xy + 0.5 + float2(-0.125, -0.375)      /* the first of 4 samples */;
@@ -47,7 +47,7 @@ void main(uint3 id : SV_DispatchThreadID) {
             return;
         }
         float4 c = color[id.xy];
-        c.rgb = saturate(c.rgb - dl);
+        c.rgb = max(c.rgb - dl, 0);
         color[id.xy] = c;
     }
 }

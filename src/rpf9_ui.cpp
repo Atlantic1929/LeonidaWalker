@@ -87,6 +87,9 @@ struct State {
     Settings cfg;
     std::unique_ptr<Service> files; std::shared_ptr<NativeMeshes> meshes; std::string filesError;      // files: null when it could not start
     std::future<std::function<void()>> worldBuild;         // the map being put together; what to do with it on the main thread
+    std::shared_ptr<const world_index::Groups> groups;     // what the game's scripts load
+    std::vector<world_index::Spot> places; std::map<int, int> placeState;       // the places with states, and those whose state was chosen by hand
+    bool stay = false; float stayAt[5] = {};               // the map is loaded again: the camera stays where it is
     std::unique_ptr<struct NativePool> native; int nativeDone = 0, nativeFailed = 0;       // the threads that read the world's models
     bool started = false;
     std::vector<Node> nodes;
@@ -1033,6 +1036,32 @@ std::vector<Area> ChosenAreas() {
     return o;
 }
 
+// Which of n things of a kind scripts of the game load (Groups::Mark; 0: none)
+std::vector<uint8_t> ScriptMarks(world_index::Span::Of of, size_t n) {
+    std::vector<uint8_t> o(n);
+    if (S.groups) for (auto& s : S.groups->spans) if (s.of == of) for (size_t i = s.first; i < std::min(n, (size_t)s.first + s.count); i++) o[i] = S.groups->Mark(s);
+    return o;
+}
+
+void LoadFarLamps() {
+    std::vector<world_index::Far> f; if (S.world.HasFarLamps() || !world_index::ReadFar(IndexPaths(), f)) return;
+    const auto script = ScriptMarks(world_index::Span::FarLamp, f.size()); std::vector<world_index::Far> last[2]; size_t k = 0;
+    for (size_t i = 0; i < f.size(); i++) if (script[i]) last[script[i] == 1].push_back(f[i]); else f[k++] = f[i];
+    for (auto& l : last) k = std::copy(l.begin(), l.end(), f.begin() + k) - f.begin(); S.world.SetFarLamps(f.data(), f.size(), sizeof f[0], last[0].size(), last[1].size());
+}
+// A place was put into another state: what is there changes at once, nothing is loaded again
+void ApplyPlaces() {
+    if (!S.groups || S.places.empty()) return;
+    auto q = std::make_shared<world_index::Groups>(*S.groups); q->start = world_index::InStates(q->hashes.size(), S.places, S.placeState);
+    std::vector<uint8_t> changed(q->start.size()); for (size_t i = 0; i < changed.size() && i < S.groups->start.size(); i++) changed[i] = q->start[i] != S.groups->start[i];
+    bool lamps = false, far_ = false, fx = false; using world_index::Span;
+    for (auto& s : q->spans) if (s.group < changed.size() && changed[s.group]) { lamps |= s.of == Span::Lamp; far_ |= s.of == Span::FarLamp; fx |= s.of == Span::Effect; }
+    S.groups = q; S.world.SetStates(q); auto count = [&](Span::Of of) { size_t n = 0; for (auto& s : q->spans) if (s.of == of) n = std::max(n, (size_t)s.first + s.count); return n; };
+    if (lamps) S.world.lamps.Mark(ScriptMarks(Span::Lamp, count(Span::Lamp)));
+    if (fx) S.world.particles.Mark(ScriptMarks(Span::Effect, count(Span::Effect)));
+    if (far_ && S.world.HasFarLamps()) { S.world.DropFarLamps(); LoadFarLamps(); }
+}
+
 void LoadWorld(bool rebuild) {
     StartLog("asked for the map");
     if (S.worldLoading) return;
@@ -1043,8 +1072,13 @@ void LoadWorld(bool rebuild) {
     if (!S.world.HasWaterMap()) Ask("world_water", "", [](Reply& r) {
         if (r.ok) S.world.SetWaterMap(r.bin.data(), r.bin.size(), (int)r.head["width"].i64(), (int)r.head["height"].i64());
     });
-    if (world_index::Lights l; S.world.lamps.empty() && world_index::ReadLights(IndexPaths(), l)) S.world.lamps.Set(l.data.data(), l.data.size(), l.lights, l.cuts);
-    if (std::vector<world_index::Far> f; !S.world.HasFarLamps() && world_index::ReadFar(IndexPaths(), f)) S.world.SetFarLamps(f.data(), f.size(), sizeof f[0]);
+    using world_index::Span;
+    if (world_index::Lights l; S.world.lamps.empty() && world_index::ReadLights(IndexPaths(), l)) {
+        const auto script = ScriptMarks(Span::Lamp, l.lights); for (size_t i = 0; i < l.lights; i++) { uint32_t h; uint8_t* at = &l.data[i * sizeof(Lamp) + offsetof(Lamp, hours)]; memcpy(&h, at, 4); h = (h & 0xFFFFFF) | (uint32_t)script[i] << 30; memcpy(at, &h, 4); }
+        S.world.lamps.Set(l.data.data(), l.data.size(), l.lights, l.cuts);
+    }
+    LoadFarLamps();
+    if (world_index::Windows w; !S.world.HasWindows() && world_index::ReadWindows(IndexPaths(), w)) { S.world.SetWindows(std::move(w)); if (S.groups) S.world.SetGroups(S.groups); }
     if (world_index::Rooms q; S.world.rooms.empty() && world_index::ReadRooms(IndexPaths(), q) && !q.names.empty()) {
         std::set<uint32_t> want; for (size_t i = 0; i < q.names.size(); i++) if (i % 3 < 2 && q.names[i]) want.insert(q.names[i]);
         std::string list; for (uint32_t h : want) list += (list.empty() ? "" : ",") + std::to_string(h);
@@ -1085,7 +1119,7 @@ void LoadWorld(bool rebuild) {
         // 27 million records: put together on threads, the window stays alive
         auto kept = std::make_shared<Reply>(std::move(reply));
         const bool turned = S.world.invertRot;
-        S.worldBuild = std::async(std::launch::async, [kept, g, turned, areas = ChosenAreas(), meshes = S.meshes]() -> std::function<void()> {
+        S.worldBuild = std::async(std::launch::async, [kept, g, turned, areas = ChosenAreas(), meshes = S.meshes, withSets = S.world.roomSets, groups = S.groups]() -> std::function<void()> {
         Reply& r = *kept;
         StartLog("map's index came");
         std::vector<WorldModel> models;
@@ -1118,7 +1152,7 @@ void LoadWorld(bool rebuild) {
                 }
             }
             void Close() { if (view) UnmapViewOfFile(view); if (mh) CloseHandle(mh); if (fh != INVALID_HANDLE_VALUE) CloseHandle(fh); view = nullptr; mh = nullptr; fh = INVALID_HANDLE_VALUE; }
-        } index, inner, bulbs;
+        } index, inner, bulbs, sets;
         std::string file = r.head["file"].str();
         const uint8_t* data = r.bin.data(); size_t size = r.bin.size();
         if (!file.empty()) { index.Open(file); data = (const uint8_t*)index.view; size = index.size; }
@@ -1129,9 +1163,12 @@ void LoadWorld(bool rebuild) {
         const size_t brec = 88;
         bulbs.Open(r.head["bulbs"]["file"].str());
         size_t nb = bulbs.view ? std::min((size_t)r.head["bulbs"]["count"].i64(), bulbs.size / brec) : 0;
-        const size_t nmap = n, nrec = n + nx; n += nx + nb;
+        // ... and what stands in the rooms' sets that are off, if asked for
+        if (withSets) sets.Open(r.head["sets"]["file"].str());
+        const size_t ns = sets.view ? std::min((size_t)r.head["sets"]["entities"].i64(), sets.size / rec) : 0;
+        const size_t nmap = n, nin = n + nx, nrec = nin + ns; n += nx + ns + nb;
         std::vector<uint32_t> bulbColour(nb);
-        auto unmap = [&] { index.Close(); inner.Close(); bulbs.Close(); };
+        auto unmap = [&] { index.Close(); inner.Close(); bulbs.Close(); sets.Close(); };
         if (!data || nmap * rec + ni * irec > size) { unmap(); return [file] { S.worldErr = file.empty() ? "short world data" : "could not read " + file; }; }
         std::vector<WorldEntity> ents(n); std::vector<WorldInstance> insts(ni); InstanceFile irecs;
         std::vector<WorldEntitySrc> src(n);
@@ -1146,7 +1183,7 @@ void LoadWorld(bool rebuild) {
             bulbColour[i] = ((uint32_t)k[1] & 0xFFFFFFu) | (k[2] ? 2u : 1u) << 24;
         } });
         ParallelRanges(nrec, [&](size_t from, size_t to) { for (size_t i = from; i < to; i++) {
-            const uint8_t* b = i < nmap ? data + i * rec : (const uint8_t*)inner.view + (i - nmap) * rec;
+            const uint8_t* b = i < nmap ? data + i * rec : i < nin ? (const uint8_t*)inner.view + (i - nmap) * rec : (const uint8_t*)sets.view + (i - nin) * rec;
             WorldEntity& e = ents[i]; WorldEntitySrc& q = src[i];
             float f[17]; int32_t k[4];
             memcpy(f, b, 68); memcpy(k, b + 68, 16);
@@ -1156,6 +1193,11 @@ void LoadWorld(bool rebuild) {
             e.model = k[0] < (int)models.size() ? k[0] : -1; e.children = k[1]; e.lodLevel = (int16_t)k[2]; e.parent = k[3];
             e.inside = i >= nmap;
         } });
+        if (groups) for (auto& s : groups->spans) {
+            using world_index::Span; const bool of = s.of == Span::Entity || s.of == Span::Bulb || (s.of == Span::Set && ns); if (!of) continue;
+            const size_t at = s.first + (s.of == Span::Bulb ? nrec : s.of == Span::Set ? nin : 0), end = std::min(at + s.count, s.of == Span::Entity ? nin : s.of == Span::Set ? nrec : n);
+            for (size_t i = at; i < end; i++) { ents[i].group = (uint16_t)(s.group + 1); ents[i].script = s.of == Span::Set ? 0 : groups->Mark(s); }
+        }
         // the instances' matrices stay in the file
         if (file.empty()) { auto kept = std::make_shared<std::vector<uint8_t>>(std::move(r.bin)); data = kept->data(); irecs.held = kept; }
         else irecs.held = std::shared_ptr<void>(new Mapped(index), [](void* p) { ((Mapped*)p)->Close(); delete (Mapped*)p; });
@@ -1167,7 +1209,7 @@ void LoadWorld(bool rebuild) {
             q.pos[0] = e.px(); q.pos[1] = e.py(); q.pos[2] = e.pz(); q.radius = e.radius; q.nearDist = 0; q.reach = MatrixReach(e.m);
             q.model = mi < (int)models.size() ? mi : -1;
         } });
-        inner.Close(); bulbs.Close();
+        inner.Close(); bulbs.Close(); sets.Close();
         if (!file.empty()) VirtualUnlock((void*)data, size);          // read through once: out of the program's memory again (what is drawn comes back)
         for (auto& q : r.head["signs"].arr) {        // entities with texts of their own: a model each
             size_t e = (size_t)q[0].i64(); int m = (int)q[1].i64();
@@ -1202,19 +1244,20 @@ void LoadWorld(bool rebuild) {
         built->SetWorld(std::move(ents), std::move(src), std::move(models), mn, mx, std::move(insts), std::move(irecs));
         built->bulbFirst = bulbAt; built->bulbs = std::move(bulbColour);
         StartLog("tree and grid");
-        return [kept, built, g, n, ni, nx, areas] {
+        return [kept, built, g, n, ni, nx, areas, groups] {
         if (g != S.worldGen) return;
         Reply& r = *kept;
-        S.world.Adopt(*built);
+        S.world.groups = groups; S.world.Adopt(*built);
         StartLog("map there");
         if (std::vector<effects::Placed> fx; S.meshes && effects::Read(IndexPaths(), fx)) {
-            std::vector<std::string> paths; std::vector<int> which; for (auto& m : r.head["models"].arr) { paths.push_back(m["path"].str()); which.push_back((int)m["drawable"].i64()); }
-            S.world.particles.Start(S.meshes); S.world.particles.Set(std::move(fx), std::move(paths), std::move(which));
+            const size_t nfx = fx.size(); std::vector<std::string> paths; std::vector<int> which; for (auto& m : r.head["models"].arr) { paths.push_back(m["path"].str()); which.push_back((int)m["drawable"].i64()); }
+            S.world.particles.Start(S.meshes); S.world.particles.Set(std::move(fx), std::move(paths), std::move(which), ScriptMarks(world_index::Span::Effect, nfx));
         }
         if (static bool first = true; std::exchange(first, false) && !S.worldCamSet && areas.empty()) S.world.SetCamera(-1100, -1130, 960, 46, -31);      // over the city, not over the whole state
         if (S.worldCamSet) S.world.SetCamera(S.worldCam[0], S.worldCam[1], S.worldCam[2], S.worldCam[3], S.worldCam[4]);
+        if (std::exchange(S.stay, false)) S.world.SetCamera(S.stayAt[0], S.stayAt[1], S.stayAt[2], S.stayAt[3], S.stayAt[4]);
         std::string gfile = r.head["grass_file"].str();
-        if (!gfile.empty()) { S.world.SetGrassFile(Wide(gfile)); std::vector<float> boxes; for (auto& a : areas) boxes.insert(boxes.end(), {a.lo[0], a.lo[1], a.hi[0], a.hi[1]}); S.world.KeepGrass(boxes); }
+        if (!gfile.empty()) { S.world.SetGrassFile(Wide(gfile)); std::vector<float> boxes; for (auto& a : areas) boxes.insert(boxes.end(), {a.lo[0], a.lo[1], a.hi[0], a.hi[1]}); S.world.KeepGrass(boxes); S.world.SetGroups(groups); }
         char t[160]; snprintf(t, sizeof t, "%zu entities, %zu instances, %zu models, %d maps%s", n, ni, S.world.models().size(),
                               (int)r.head["maps"].i64(), r.head["cached"].boolean() ? " (index from cache)" : "");
         S.worldInfo = t;
@@ -1234,7 +1277,12 @@ void LoadWorld(bool rebuild) {
         try { if (!rebuild) r = world_index::Kept(paths); if (!r.ok) r = world_index::Build(paths, &S.worldSteps); } catch (std::exception& e) { r = {}; r.error = e.what(); }
         return r;
     });
-    S.worldIndexed = [g, put, later](Reply& r) { if (g != S.worldGen) return; const bool ok = r.ok; put(r); if (ok) later(); };
+    S.worldIndexed = [g, put, later](Reply& r) { if (g != S.worldGen) return; const bool ok = r.ok; if (auto q = std::make_shared<world_index::Groups>(); ok && world_index::ReadGroups(IndexPaths(), *q)) {
+            std::vector<world_index::Spot> places; world_index::ReadPlaces(IndexPaths(), places); if (places.size() != S.places.size()) S.placeState.clear(); S.places = std::move(places);
+            if (!S.placeState.empty()) q->start = world_index::InStates(q->hashes.size(), S.places, S.placeState);
+            S.groups = q;
+        }
+        put(r); if (ok) later(); };
 }
 
 int LoadThreads() { return g_loadThreadsArg > 0 ? g_loadThreadsArg : S.cfg.loadThreads > 0 ? S.cfg.loadThreads : DefaultLoadThreads(); }
@@ -1276,6 +1324,10 @@ static std::vector<WorldPart> ParseParts(Reply& r) {
         }
         auto& gl = pi["glow"].arr;
         if (gl.size() == 12) { p.glowMap = strtoull(pi["glowmap"].str().c_str(), nullptr, 16); for (int l = 0; l < 12; l++) p.glow[l] = (float)gl[l].num(); }
+        std::string gs = pi["glowscreen"].str();
+        if (!gs.empty()) p.glowScreen = strtoull(gs.c_str(), nullptr, 16);
+        if (auto& sl = pi["glowslide"].arr; sl.size() == 3) { p.glowOver = strtoull(pi["glowover"].str().c_str(), nullptr, 16); for (int l = 0; l < 3; l++) p.glow[12 + l] = (float)sl[l].num(); p.glow[15] = 1; }
+        if (pi["glowtint"].boolean()) p.glow[15] += 2;
         std::string me = pi["metalmap"].str();
         if (!me.empty()) p.metalMap = strtoull(me.c_str(), nullptr, 16);
         std::string m1 = pi["metalmap1"].str();
@@ -1335,6 +1387,12 @@ static std::vector<WorldPart> ParseParts(Reply& r) {
             if (off + padded > n) throw std::runtime_error("short tint data");
             p.tintOff.assign(b + off, b + off + nv); off += padded;
         }
+        if (auto& rm = pi["room"].arr; rm.size() == 24) {
+            if (off + nv * 16 > n) throw std::runtime_error("short room data");
+            for (int l = 0; l < 24; l++) p.roomK[l] = (float)rm[l].num();
+            auto& rt = pi["roomtex"].arr; for (size_t l = 0; l < rt.size() && l < 3; l++) p.roomMaps[l] = strtoull(rt[l].str().c_str(), nullptr, 16);
+            p.room.assign(b + off, b + off + nv * 16); off += nv * 16;
+        }
         if (off + nt * 12 > n) throw std::runtime_error("short index data");
         p.idx.resize(nt * 3); memcpy(p.idx.data(), b + off, nt * 12); off += nt * 12;
         // native_mesh.cpp says how many bytes it wrote: a mismatch means it sends fields this build does
@@ -1356,7 +1414,9 @@ void NativePool::Loop(int k) {
             old.swap(trash); j = std::move(jobs.front()); jobs.pop_front(); busy++;
         }
         old.clear(); Done d; d.gen = j.gen; d.model = j.model;
-        try { Reply r = meshes->Mesh({j.path, j.drawable, -1, j.sign}); d.parts = ParseParts(r); auto& u = r.head["until"].arr; for (size_t k = 0; k < 4 && k < u.size(); k++) d.until[k] = (float)u[k].num(); d.made = PackMesh(g_dev, d.parts, d.until, rays); d.lod = r.head["lod"].i32(); d.ok = true; } catch (std::exception& e) { d.parts.clear(); static const char* tell = getenv("TTPF_FAILED"); if (tell) { std::lock_guard<std::mutex> l(m); std::ofstream(tell, std::ios::app) << j.path << "\t" << j.drawable << "\t" << e.what() << "\n"; } }        // (testing aid)
+        try { Reply r = meshes->Mesh({j.path, j.drawable, -1, j.sign}); d.parts = ParseParts(r);
+            static const char* skip = getenv("TTPF_SKIP"); if (skip && j.path.size() >= strlen(skip) && !j.path.compare(j.path.size() - strlen(skip), std::string::npos, skip)) d.parts.clear();      // testing aid: a model left out
+            auto& u = r.head["until"].arr; for (size_t k = 0; k < 4 && k < u.size(); k++) d.until[k] = (float)u[k].num(); d.made = PackMesh(g_dev, d.parts, d.until, rays); d.lod = r.head["lod"].i32(); d.ok = true; } catch (std::exception& e) { d.parts.clear(); static const char* tell = getenv("TTPF_FAILED"); if (tell) { std::lock_guard<std::mutex> l(m); std::ofstream(tell, std::ios::app) << j.path << "\t" << j.drawable << "\t" << e.what() << "\n"; } }        // (testing aid)
         std::lock_guard<std::mutex> l(m); busy--; done.push_back(std::move(d));
     }
 }
@@ -1490,12 +1550,6 @@ void DrawWorld() {
     static bool pickerEnv = GetEnvironmentVariableW(L"TTPF_OPEN_TILES", nullptr, 0) > 0;   // testing aid
     if (pickerEnv && S.files && !w.empty()) { pickerEnv = false; OpenTilePicker(); }
     DrawTilePicker();
-    ImGui::SameLine(); ImGui::TextColored(C_DIM, "LOD distance"); ImGui::SameLine(); ImGui::SetNextItemWidth(110);
-    ImGui::SliderFloat("##lods", &w.lodScale, 0.25f, 4.0f, "x%.2f", ImGuiSliderFlags_Logarithmic);
-    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Multiplies every lodDist / childLodDist: higher = more detail further away");
-    ImGui::SameLine(); ImGui::TextColored(C_DIM, "Finest"); ImGui::SameLine(); ImGui::SetNextItemWidth(80);
-    ImGui::Combo("##finest", &w.finestLevel, "HD\0LOD\0SLOD1\0SLOD2\0SLOD3\0");
-    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Most detailed LOD level to switch to (coarser levels stay in place of finer ones)");
     ImGui::SameLine(); ImGui::TextColored(C_DIM, "Time"); ImGui::SameLine(); ImGui::SetNextItemWidth(220);
     {
         char clock[16]; int mins = std::clamp((int)(w.hour * 60 + 0.5f), 0, 1439); snprintf(clock, sizeof clock, "%02d:%02d", mins / 60, mins % 60);
@@ -1511,50 +1565,8 @@ void DrawWorld() {
         ImGui::EndDisabled();
         if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) ImGui::SetTooltip("Light, sky, clouds, rain and wet ground of one of the game's weathers");
     }
-    ImGui::Checkbox("Textured", &w.textured);
-    ImGui::SameLine(); ImGui::Checkbox("Wireframe", &w.wire);
-    ImGui::SameLine(); ImGui::Checkbox("Instances", &w.instances);
-    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Instanced rocks and plants from the tile's instance placement maps");
-    ImGui::SameLine(); ImGui::Checkbox("Model LODs", &w.modelLevels);
-    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Plants, rocks and props change to their own lighter models with the distance, where the game's files say.\nOff: always the most detailed one (slower).");
-    ImGui::SameLine(); ImGui::Checkbox("Interiors", &w.interiors);
-    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Rooms and furniture inside buildings, loaded as you get near");
-    ImGui::SameLine(); ImGui::Checkbox("Lamps", &w.lampsOn);
-    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Street lamps, room lamps and lit signs. They matter after sunset and indoors");
-    ImGui::SameLine(); ImGui::Checkbox("Fog", &w.fog);
-    ImGui::SameLine(); ImGui::Checkbox("Clouds", &w.cloudsOn);
-    if (ImGui::IsItemHovered()) ImGui::SetTooltip("The game's clouds for this weather, with their shadows");
-    ImGui::SameLine(); ImGui::Checkbox("Rain", &w.rainOn);
-    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Falling drops, wet ground and puddles in the weathers that have rain");
-    ImGui::SameLine(); ImGui::Checkbox("Occlusion", &w.aoOn);
-    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Corners and what lies under things get less of the sky's light");
-    ImGui::SameLine(); ImGui::Checkbox("Water", &w.water);
-    ImGui::SameLine(); ImGui::Checkbox("Decals", &w.decals);
-    ImGui::SameLine(); ImGui::Checkbox("Grass", &w.grass);
-    ImGui::SameLine(); ImGui::Checkbox("Particles", &w.particlesOn);
-    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Grass, weeds and ground litter from the maps' grass batches,\nfaded out at the batches' own distances");
-    ImGui::SameLine(); ImGui::Checkbox("Normal maps", &w.normalMaps); ImGui::SameLine(); ImGui::Checkbox("Detail", &w.detail);
-    ImGui::SameLine(); WearSlider(w);
-    ImGui::SameLine();
-    ImGui::BeginDisabled(!rt::Available());
-    ImGui::Checkbox("RT shadows", &w.rtShadows);
-    ImGui::EndDisabled();
-    if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) ImGui::SetTooltip("Ray traced sun shadows (Direct3D 12, DXR 1.1): %s", rt::Status());
-    ImGui::SameLine();
-    {
-        int lt = LoadThreads(), maxT = std::max(2, (int)std::thread::hardware_concurrency());
-        ImGui::SetNextItemWidth(130);
-        if (ImGui::SliderInt("##loadthreads", &lt, 1, maxT, "Load threads %d")) { S.cfg.loadThreads = lt; g_loadThreadsArg = 0; }
-        if (ImGui::IsItemDeactivatedAfterEdit()) SaveSettings();
-        if (ImGui::IsItemHovered()) {
-            ImGui::SetTooltip("Models are read by this many threads at once (%d CPU threads).\n%d read so far, %d could not be read.", (int)std::thread::hardware_concurrency(), S.nativeDone, S.nativeFailed);
-        }
-    }
-    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Blend soft-alpha parts (stains, puddles, tyre marks) over the ground instead of cutting them");
-    ImGui::SameLine(); ImGui::Checkbox("Boxes for missing", &w.showMissing);
-    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Draws the archetype box of entities whose model is still loading (gray) or was not found (red)");
-    ImGui::SameLine(); if (ImGui::Checkbox("Invert rotations", &w.invertRot)) w.Derive();
     ImGui::SameLine(); if (ImGui::Button("Home (H)")) w.Home();
+    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Above the middle of what is loaded, looking down at it");
 
     ImVec2 p0 = ImGui::GetCursorScreenPos(), sz = ImGui::GetContentRegionAvail();
     if (sz.x < 20 || sz.y < 20) return;
@@ -1780,6 +1792,12 @@ static void DrawPicked() {
         ImGui::TableSetupColumn("k", ImGuiTableColumnFlags_WidthFixed, 80); ImGui::TableSetupColumn("v");
         KV("Type", "%s", !e ? "grass batch plant" : e->hasM && e->lodLevel == 0 ? "a lamp's bulb" : e->hasM ? m.batch ? "instance, batch LOD" : "instance" : e->inside ? "interior" : "map entity");
         if (e) KV("LOD level", "%s", kLodLevelNames[std::clamp((int)e->lodLevel, 0, 6)]);
+        if (e && e->group && w.groups && e->group <= w.groups->hashes.size()) {
+            const std::string& known = w.groups->names[e->group - 1]; char id[16]; snprintf(id, sizeof id, "#%08x", w.groups->hashes[e->group - 1]);
+            KV(e->script ? "Script group" : "Room set", "%s", known.empty() ? id : known.c_str());
+            if (ImGui::IsItemHovered()) ImGui::SetTooltip(e->script ? e->script == 2 ? "There now, as the states of places say (tab Places); scripts of the game can take it away" : "Not there as places stand now: a script of the game loads it" : "Only there when a script of the game switches this set on");
+        }
+        if (e && e->script && w.groups && e->group && e->group <= w.groups->layers.size() && !w.groups->layers[e->group - 1].empty()) KV("Layer", "%s", w.groups->layers[e->group - 1].c_str());
         KV("Position", "%.2f, %.2f, %.2f", q.m[3], q.m[7], q.m[11]);
         KV("Rotation", "%.1f\xC2\xB0 about z", atan2f(q.m[4], q.m[0]) * 57.29578f);
         if (fabsf(sc[0] - 1) > 0.005f || fabsf(sc[1] - 1) > 0.005f || fabsf(sc[2] - 1) > 0.005f) KV("Scale", "%.2f, %.2f, %.2f", sc[0], sc[1], sc[2]);
@@ -1918,60 +1936,191 @@ static void DrawModelParts() {
     }
 }
 
+// The world's settings, by what they are about: two columns of boxes, sliders below them
+void DrawWorldOptions() {
+    WorldView& w = S.world; int col = 0; const float half = ImGui::GetContentRegionAvail().x / 2;
+    auto title = [&](const char* t) { col = 0; SectionTitle(t); };
+    auto box = [&](const char* label, bool* on, const char* tip) {
+        if (col++ & 1) ImGui::SameLine(half); const bool hit = ImGui::Checkbox(label, on);
+        if (*tip && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) ImGui::SetTooltip("%s", tip); return hit;
+    };
+    auto label = [&](const char* t) { col = 0; ImGui::AlignTextToFramePadding(); ImGui::TextColored(C_DIM, "%s", t); ImGui::SameLine(110); ImGui::SetNextItemWidth(-1); };
+
+    title("MAP");
+    box("Interiors", &w.interiors, "Rooms and furniture inside buildings, loaded as you get near");
+    box("Rocks and plants", &w.instances, "Instanced rocks, plants and small props");
+    box("Grass", &w.grass, "Grass, weeds and ground litter from the maps' grass batches,\nfaded out at the batches' own distances");
+    box("Water", &w.water, "The sea, lakes and canals");
+    box("Decals", &w.decals, "Blend soft-alpha parts (stains, puddles, tyre marks) over the ground instead of cutting them");
+    box("Particles", &w.particlesOn, "Falling and splashing water");
+
+    title("LOADED BY SCRIPTS");
+    auto again = [&] { const float c[5] = {w.cam[0], w.cam[1], w.cam[2], w.yaw * 57.29578f, w.pitch * 57.29578f}; memcpy(S.stayAt, c, sizeof c); S.stay = true; LoadWorld(false); };
+    static int toggle = getenv("TTPF_TOGGLE_SETS") ? 200 : 0; if (toggle && !w.empty() && !--toggle) { w.yaw += 0.5f; w.roomSets = !w.roomSets; again(); }      // testing aid
+    ImGui::BeginDisabled(!S.groups);
+    ImGui::SetNextItemWidth(-1); ImGui::Combo("##scripts", &w.scripts, "Only what is always there\0As in a new game\0Every state at once\0");
+    if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) ImGui::SetTooltip("Parts of the map that the game loads and drops: for missions, races and events, and for the states of a\nplace (intact, burnt ..). As in a new game: each place in the state the game's own files give it at first.\nEvery state at once: things stand in each other.");
+    ImGui::EndDisabled(); col = 0;
+    ImGui::BeginDisabled(!S.groups || S.worldLoading);
+    if (box("Other furniture in rooms", &w.roomSets, "The sets of furniture that scripts switch on in rooms (stages of a story, shops, damage). All of them at\nonce, so they stand in each other. Loads the map again and takes some 300 MB more memory.\nThe lamps of these sets are not lit.")) again();
+    ImGui::EndDisabled();
+    if (S.groups) ImGui::TextColored(C_DIM, "%d groups; right click a thing for its group", (int)S.groups->scripts);
+
+    title("LIGHT AND WEATHER");
+    box("Lamps", &w.lampsOn, "Street lamps, room lamps and lit signs. They matter after sunset and indoors");
+    box("Fog", &w.fog, "The haze of this weather and hour");
+    box("Clouds", &w.cloudsOn, "The game's clouds for this weather, with their shadows");
+    box("Rain", &w.rainOn, "Falling drops, wet ground and puddles in the weathers that have rain");
+    box("Occlusion", &w.aoOn, "Corners and what lies under things get less of the sky's light");
+    const std::string rays = std::string("Ray traced sun shadows (Direct3D 12, DXR 1.1): ") + rt::Status();
+    ImGui::BeginDisabled(!rt::Available()); box("RT shadows", &w.rtShadows, rays.c_str()); ImGui::EndDisabled();
+
+    title("MATERIALS");
+    box("Textured", &w.textured, "Off: plain shapes");
+    box("Normal maps", &w.normalMaps, "The fine relief of surfaces");
+    box("Close-up detail", &w.detail, "The small textures that are added to surfaces near the camera");
+    label("Vehicle wear"); ImGui::SliderFloat("##wear", &w.wear, 0, 1, "%.2f");
+    if (ImGui::IsItemHovered()) ImGui::SetTooltip("How worn boats, wrecks and car parts look.\nThe game rolls this for each vehicle; the map files do not store it.");
+
+    title("LEVEL OF DETAIL");
+    box("Lighter models far off", &w.modelLevels, "Plants, rocks and props change to their own lighter models with the distance, where the game's files say.\nOff: always the most detailed one (slower).");
+    label("LOD distance"); ImGui::SliderFloat("##lods", &w.lodScale, 0.25f, 4.0f, "x%.2f", ImGuiSliderFlags_Logarithmic);
+    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Multiplies every lodDist / childLodDist: higher = more detail further away");
+    label("Finest level"); ImGui::Combo("##finest", &w.finestLevel, "HD\0LOD\0SLOD1\0SLOD2\0SLOD3\0");
+    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Most detailed LOD level to switch to (coarser levels stay in place of finer ones)");
+
+    title("LOADING");
+    {
+        int lt = LoadThreads(), maxT = std::max(2, (int)std::thread::hardware_concurrency()); label("Threads");
+        if (ImGui::SliderInt("##loadthreads", &lt, 1, maxT)) { S.cfg.loadThreads = lt; g_loadThreadsArg = 0; }
+        if (ImGui::IsItemDeactivatedAfterEdit()) SaveSettings();
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Models are read by this many threads at once (%d CPU threads).\n%d read so far, %d could not be read.", (int)std::thread::hardware_concurrency(), S.nativeDone, S.nativeFailed);
+    }
+
+    title("FOR TESTING");
+    box("Wireframe", &w.wire, "Edges of the triangles only");
+    box("Boxes for missing", &w.showMissing, "Draws the archetype box of entities whose model is still loading (gray) or was not found (red)");
+    if (box("Invert rotations", &w.invertRot, "On is right: the map stores its rotations inverted")) w.Derive();
+}
+
+// What is there: the clicked object, the light, the numbers
+void DrawWorldInfo() {
+    WorldView& w = S.world;
+    if (!w.empty()) DrawPicked();
+    SectionTitle("LIGHT");
+    const float* sd = w.timecycle.lightDir();
+    ImGui::Text("%s %.0f deg above the horizon", w.timecycle.consts().sunDir[2] < -0.02f ? "moon" : "sun", asinf(std::clamp(sd[2], -1.0f, 1.0f)) * 57.29578f);
+    if (w.room >= 0) {
+        ImGui::TextUnformatted("inside a room; its timecycle modifiers:");
+        for (float m : w.rooms[w.room].mod) if (m >= 0 && m < w.timecycle.modifiers.size()) {
+            auto& mod = w.timecycle.modifiers[(size_t)m];
+            ImGui::TextColored(C_DIM, "%s", mod.name.c_str());
+            if (ImGui::IsItemHovered() && ImGui::BeginTooltip()) {
+                ImGui::TextUnformatted("Used now: sky, sun, haze, water, the lamps' tint and strength. Not yet: exposure curves, contrast.");
+                for (auto& [k, v] : mod.v) ImGui::Text("%s  %g", k.c_str(), v);
+                ImGui::EndTooltip();
+            }
+        }
+    } else ImGui::TextColored(C_DIM, "outside");
+    ImGui::Text("%d lamps in view (%.1f ms)", w.lamps.lit, w.lamps.ms);
+    if (w.particles.emitters) ImGui::TextUnformatted((std::to_string(w.particles.alive) + " particles from " + std::to_string(w.particles.emitters) + " emitters (" + std::to_string(w.particles.ms).substr(0, 4) + " ms)").c_str());
+    ImGui::TextColored(C_DIM, "sky computed in %.0f ms", w.timecycle.ms);
+    SectionTitle("WORLD");
+    ImGui::TextWrapped("%s", S.worldTile);
+    if (!S.worldInfo.empty()) { ImGui::PushTextWrapPos(0); ImGui::TextColored(C_DIM, "%s", S.worldInfo.c_str()); ImGui::PopTextWrapPos(); }
+    SectionTitle("DRAWN BY LOD LEVEL");
+    for (int i = 0; i < 7; i++) ImGui::Text("%-9s %d", kLodLevelNames[i], w.levelCount[i]);
+    if (w.grassBatches()) ImGui::Text("%-9s %d", "grass", w.grassDrawn);
+    SectionTitle("TEXTURES");
+    auto as = atlas::state();
+    ImGui::TextColored(as == atlas::Ready ? C_OK : as == atlas::Failed ? C_BAD : C_WARN, "%s",
+                       as == atlas::Ready ? "atlas index ready" : as == atlas::Failed ? atlas::error().c_str() : "indexing atlases...");
+    ImGui::Text("%.0f MB on the GPU", atlas::GpuBytes() / 1048576.0);
+    int tr = 0, tb = 0, tm = 0; atlas::Counts(tr, tb, tm);
+    ImGui::Text("%d loaded, %d failed, %d not in atlases", tr, tb, tm);
+    SectionTitle("RENDERER");
+    ImGui::TextWrapped("%s on %s", g_apiName.c_str(), g_gpuName.c_str());
+    ImGui::PushTextWrapPos(0); ImGui::TextColored(rt::Available() ? C_OK : C_DIM, "ray tracing: %s", rt::Status()); ImGui::PopTextWrapPos();
+    ImGui::Text("world view %.1f ms CPU (ray tracing %.1f ms)", w.cpuMs, w.rtMs);
+    if (rt::Available()) { float gb, gr; rt::GpuTimes(gb, gr); ImGui::Text("GPU: structures %.2f ms, shadow rays %.2f ms", gb, gr); }
+    if (rt::Available()) {
+        ImGui::Text("%s, %d casters within %.0f m", w.rtActive ? "shadows on" : "shadows off", w.rtInstances, w.rtDistance);
+        ImGui::Text("%.0f MB of structures, %d models waiting", rt::Bytes() / 1048576.0, rt::Pending());
+    }
+    SectionTitle("HOW IT WORKS");
+    ImGui::PushTextWrapPos(0);
+    ImGui::TextColored(C_DIM, "Entities come from the tile's map data (pres.v73). An entity is drawn while the camera is "
+                              "within its lodDist, unless it has children and the camera is within its childLodDist: "
+                              "then its more detailed children are drawn instead (HD < LOD < SLOD1 < SLOD2 ...). "
+                              "Models are requested nearest first and dropped when GPU memory runs over budget.");
+    ImGui::PopTextWrapPos();
+}
+
+// The places near the camera whose state can be chosen
+void DrawWorldPlaces() {
+    WorldView& w = S.world; static char find[64] = ""; static std::vector<std::pair<float, int>> list; const bool ready = S.groups && !S.worldLoading && !w.empty();
+    ImGui::PushTextWrapPos(0); ImGui::TextColored(C_DIM, "Places the game's scripts put into another state: a door, a stage of building, a wreck. Choose one to see it."); ImGui::PopTextWrapPos();
+    if (S.places.empty()) { ImGui::TextColored(C_DIM, ready ? "The game files tell of none" : "Loading.."); return; }
+    ImGui::SetNextItemWidth(-1); ImGui::InputTextWithHint("##find", "Find anywhere: bk_04, motel, shutters", find, sizeof find);
+    ImGui::BeginDisabled(S.placeState.empty() || !ready); if (ImGui::Button("As in a new game")) { S.placeState.clear(); ApplyPlaces(); } ImGui::EndDisabled();
+    ImGui::SameLine(); ImGui::TextColored(C_DIM, "%d changed", (int)S.placeState.size());
+    if (w.scripts != 1) { ImGui::PushTextWrapPos(0); ImGui::TextColored(C_DIM, "Options, \"Loaded by scripts\" is not on \"As in a new game\": choosing a state sets it to that."); ImGui::PopTextWrapPos(); }
+    if (!ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId | ImGuiPopupFlags_AnyPopupLevel)) {        // (the list stays as it is while one is being chosen)
+        list.clear(); std::string q = find; for (char& c : q) c = (char)tolower((uint8_t)c);
+        for (int i = 0; i < (int)S.places.size(); i++) {
+            auto& p = S.places[i]; const float d = sqrtf((p.at[0] - w.cam[0]) * (p.at[0] - w.cam[0]) + (p.at[1] - w.cam[1]) * (p.at[1] - w.cam[1]) + (p.at[2] - w.cam[2]) * (p.at[2] - w.cam[2]));
+            if (p.active && p.states.size() < 2) continue;
+            if (q.empty()) { if (d > 1000 && !S.placeState.count(i)) continue; }
+            else { std::string all = p.name + " " + p.layer; for (auto& s : p.states) all += " " + s.name + " " + s.what; for (char& c : all) c = (char)tolower((uint8_t)c); if (all.find(q) == std::string::npos) continue; }
+            list.push_back({d, i});
+        }
+        std::sort(list.begin(), list.end());
+    }
+    ImGui::SeparatorText(find[0] ? "FOUND" : "WITHIN 1 KM"); if (list.empty()) ImGui::TextColored(C_DIM, "None");
+    ImGui::BeginChild("places"); ImGui::BeginDisabled(!ready);
+    for (size_t n = 0; n < std::min<size_t>(list.size(), 60); n++) {
+        const auto [d, i] = list[n]; auto& p = S.places[i]; auto it = S.placeState.find(i); const bool changed = it != S.placeState.end(); const int now = changed ? it->second : p.active ? p.first : -1;
+        ImGui::PushID(i);
+        auto called = [&](int s) { if (s < 0) return std::string("not loaded"); auto& t = p.states[s]; std::string o = t.name; if (o[0] == '#') o = "state " + std::to_string(s + 1) + (t.what.empty() ? "" : ": " + t.what.substr(0, t.what.find('\n'))); return o; };
+        ImGui::TextColored(changed ? C_ACC : ImGui::GetStyleColorVec4(ImGuiCol_Text), "%s", p.name.c_str());
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Layer: %s\n%.0f, %.0f, %.0f%s", p.layer.c_str(), p.at[0], p.at[1], p.at[2], p.active ? "" : "\nIts layer is loaded by a script: not there in a new game");
+        ImGui::SameLine(); ImGui::TextColored(C_DIM, d < 1000 ? "%.0f m" : "%.1f km", d < 1000 ? d : d / 1000);
+        const float bw = ImGui::CalcTextSize("Go").x + ImGui::GetStyle().FramePadding.x * 2; ImGui::SetNextItemWidth(ImGui::GetContentRegionAvail().x - bw - ImGui::GetStyle().ItemSpacing.x);
+        if (ImGui::BeginCombo("##state", called(now).c_str(), ImGuiComboFlags_HeightLarge)) {
+            for (int s = p.active ? 0 : -1; s < (int)p.states.size(); s++) {
+                const bool first = s == (p.active ? p.first : -1); ImGui::PushID(s);
+                if (ImGui::Selectable((called(s) + (first ? "  (new game)" : "")).c_str(), s == now)) { if (first) S.placeState.erase(i); else S.placeState[i] = s; w.scripts = 1; ApplyPlaces(); }
+                if (s >= 0 && ImGui::IsItemHovered()) ImGui::SetTooltip("%s\n%s", p.states[s].name.c_str(), p.states[s].what.empty() ? p.states[s].on.empty() ? "takes things away" : "things without a name" : p.states[s].what.c_str());
+                ImGui::PopID();
+            }
+            ImGui::EndCombo();
+        }
+        ImGui::SameLine(); if (ImGui::Button("Go")) w.SetCamera(p.at[0] - 35, p.at[1] - 35, p.at[2] + 25, 45, -25);
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Fly there");
+        ImGui::PopID();
+    }
+    ImGui::EndDisabled(); if (list.size() > 60) ImGui::TextColored(C_DIM, "and %d more", (int)list.size() - 60);
+    ImGui::EndChild();
+}
+
 // ------------------------------------------------------------------ sağ panel
 void DrawRight() {
     Preview& p = S.pv;
     if (S.inWorld) {
         WorldView& w = S.world;
-        if (!w.empty()) DrawPicked();
-        SectionTitle("LIGHT");
-        const float* sd = w.timecycle.lightDir();
-        ImGui::Text("%s %.0f deg above the horizon", w.timecycle.consts().sunDir[2] < -0.02f ? "moon" : "sun", asinf(std::clamp(sd[2], -1.0f, 1.0f)) * 57.29578f);
-        if (w.room >= 0) {
-            ImGui::TextUnformatted("inside a room; its timecycle modifiers:");
-            for (float m : w.rooms[w.room].mod) if (m >= 0 && m < w.timecycle.modifiers.size()) {
-                auto& mod = w.timecycle.modifiers[(size_t)m];
-                ImGui::TextColored(C_DIM, "%s", mod.name.c_str());
-                if (ImGui::IsItemHovered() && ImGui::BeginTooltip()) {
-                    ImGui::TextUnformatted("Used now: sky, sun, haze, water, the lamps' tint and strength. Not yet: exposure curves, contrast.");
-                    for (auto& [k, v] : mod.v) ImGui::Text("%s  %g", k.c_str(), v);
-                    ImGui::EndTooltip();
-                }
-            }
-        } else ImGui::TextColored(C_DIM, "outside");
-        ImGui::Text("%d lamps in view (%.1f ms)", w.lamps.lit, w.lamps.ms);
-    if (w.particles.emitters) ImGui::TextUnformatted((std::to_string(w.particles.alive) + " particles from " + std::to_string(w.particles.emitters) + " emitters (" + std::to_string(w.particles.ms).substr(0, 4) + " ms)").c_str());
-        ImGui::TextColored(C_DIM, "sky computed in %.0f ms", w.timecycle.ms);
-        SectionTitle("WORLD");
-        ImGui::TextWrapped("%s", S.worldTile);
-        if (!S.worldInfo.empty()) ImGui::TextColored(C_DIM, "%s", S.worldInfo.c_str());
-        SectionTitle("DRAWN BY LOD LEVEL");
-        for (int i = 0; i < 7; i++) ImGui::Text("%-9s %d", kLodLevelNames[i], w.levelCount[i]);
-        if (w.grassBatches()) ImGui::Text("%-9s %d", "grass", w.grassDrawn);
-        SectionTitle("TEXTURES");
-        auto as = atlas::state();
-        ImGui::TextColored(as == atlas::Ready ? C_OK : as == atlas::Failed ? C_BAD : C_WARN, "%s",
-                           as == atlas::Ready ? "atlas index ready" : as == atlas::Failed ? atlas::error().c_str() : "indexing atlases...");
-        ImGui::Text("%.0f MB on the GPU", atlas::GpuBytes() / 1048576.0);
-        int tr = 0, tb = 0, tm = 0; atlas::Counts(tr, tb, tm);
-        ImGui::Text("%d loaded, %d failed, %d not in atlases", tr, tb, tm);
-        SectionTitle("RENDERER");
-        ImGui::TextWrapped("%s on %s", g_apiName.c_str(), g_gpuName.c_str());
-        ImGui::TextColored(rt::Available() ? C_OK : C_DIM, "ray tracing: %s", rt::Status());
-        ImGui::Text("world view %.1f ms CPU (ray tracing %.1f ms)", w.cpuMs, w.rtMs);
-        if (rt::Available()) { float gb, gr; rt::GpuTimes(gb, gr); ImGui::Text("GPU: structures %.2f ms, shadow rays %.2f ms", gb, gr); }
-        if (rt::Available()) {
-            ImGui::Text("%s, %d casters within %.0f m", w.rtActive ? "shadows on" : "shadows off", w.rtInstances, w.rtDistance);
-            ImGui::Text("%.0f MB of structures, %d models waiting", rt::Bytes() / 1048576.0, rt::Pending());
+        if (static int wait = getenv("TTPF_PLACE") ? 120 : 0; wait && !w.empty() && !S.worldLoading && !--wait) {      // testing aid: place:state,..
+            for (const char* v = getenv("TTPF_PLACE"); v && *v;) { int p, s; if (sscanf_s(v, "%d:%d", &p, &s) == 2) S.placeState[p] = s; v = strchr(v, ','); if (v) v++; }
+            const auto t = std::chrono::steady_clock::now(); ApplyPlaces(); printf("places set in %.0f ms\n", std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t).count()); fflush(stdout);
         }
-        SectionTitle("HOW IT WORKS");
-        ImGui::PushTextWrapPos(0);
-        ImGui::TextColored(C_DIM, "Entities come from the tile's map data (pres.v73). An entity is drawn while the camera is "
-                                  "within its lodDist, unless it has children and the camera is within its childLodDist: "
-                                  "then its more detailed children are drawn instead (HD < LOD < SLOD1 < SLOD2 ...). "
-                                  "Models are requested nearest first and dropped when GPU memory runs over budget.");
-        ImGui::PopTextWrapPos();
-        return;
+        // a right click shows what was clicked: the Info tab comes up with it
+        static int picks = 0; static const bool info = getenv("TTPF_INFO") != nullptr; static bool first = info; const bool show = w.picks != picks || std::exchange(first, false); picks = w.picks;
+        if (!ImGui::BeginTabBar("wtabs", ImGuiTabBarFlags_FittingPolicyResizeDown)) return;
+        if (ImGui::BeginTabItem("Options")) { ImGui::BeginChild("wopts"); DrawWorldOptions(); ImGui::EndChild(); ImGui::EndTabItem(); }
+        static bool places = getenv("TTPF_PLACES") != nullptr;
+        if (ImGui::BeginTabItem("Places", nullptr, std::exchange(places, false) ? ImGuiTabItemFlags_SetSelected : 0)) { ImGui::BeginChild("wplaces"); DrawWorldPlaces(); ImGui::EndChild(); ImGui::EndTabItem(); }
+        const bool open = ImGui::BeginTabItem("Info", nullptr, show ? ImGuiTabItemFlags_SetSelected : 0);
+        if (open) { ImGui::BeginChild("winfo"); DrawWorldInfo(); ImGui::EndChild(); ImGui::EndTabItem(); }
+        ImGui::EndTabBar(); return;
     }
     if (S.tab == T_3D && !S.mesh.empty()) {
         char t[48]; snprintf(t, sizeof t, "PARTS (%d)", (int)S.mesh.parts().size());
@@ -2214,7 +2363,7 @@ void Rpf9WorldDraw(float h) {
     S.inModel = S.inClothes = false;
     S.inWorld = true;
     Rpf9Frame();
-    float rightW = 340, sp = ImGui::GetStyle().ItemSpacing.x;
+    float rightW = 360, sp = ImGui::GetStyle().ItemSpacing.x;
     float cw = ImGui::GetContentRegionAvail().x - rightW - sp;
     ImGui::BeginChild("wcenter", ImVec2(cw, h), ImGuiChildFlags_Borders, ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
     DrawWorld();

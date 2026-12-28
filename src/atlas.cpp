@@ -698,6 +698,47 @@ static ID3D11ShaderResourceView* Array(GlobalArray& g) {
     return g.srv;
 }
 
+// The rooms behind windows are few and looked at from everywhere: kept, up to kCubeRoom, until unused for some seconds
+struct CubeSlot { std::future<ID3D11ShaderResourceView*> job; ID3D11ShaderResourceView* srv = nullptr; uint64_t used = 0; size_t bytes = 0; bool done = false; };
+static std::unordered_map<uint64_t, CubeSlot> cubes; static size_t cubeBytes = 0; const size_t kCubeRoom = (size_t)256 << 20;
+
+static ID3D11ShaderResourceView* MakeCube(Entry e) {
+    try {
+        ttpf::Archive& ar = Opened(e.file); const ttpf::Texture& t = ar.textures.at(e.index);
+        const int f = t.dxgi == 71 || t.dxgi == 72 ? DXGI_FORMAT_BC1_UNORM_SRGB : t.dxgi == 77 || t.dxgi == 78 ? DXGI_FORMAT_BC3_UNORM_SRGB : t.dxgi == 98 || t.dxgi == 99 ? DXGI_FORMAT_BC7_UNORM_SRGB : t.dxgi == 95 ? DXGI_FORMAT_BC6H_UF16 : 0;
+        if (!f || t.arraySize != 6 || t.width != t.height) return nullptr;
+        ttpf::DecodeOptions o; o.blocksOnly = true; std::vector<std::vector<uint8_t>> px; std::vector<D3D11_SUBRESOURCE_DATA> in; const UINT bb = f == DXGI_FORMAT_BC1_UNORM_SRGB ? 8 : 16;
+        for (int s = 0; s < 6; s++) for (int l = 0; l < t.mipCount; l++) { o.slice = s; ttpf::Decoded m = ar.DecodeMip(t, l, o); px.push_back(std::move(m.blocks)); in.push_back({nullptr, (UINT)(std::max(1, t.width >> l) + 3) / 4 * bb, 0}); }
+        for (size_t i = 0; i < px.size(); i++) in[i].pSysMem = px[i].data();
+        D3D11_TEXTURE2D_DESC d = {}; d.Width = t.width; d.Height = t.height; d.MipLevels = t.mipCount; d.ArraySize = 6; d.Format = (DXGI_FORMAT)f; d.SampleDesc.Count = 1; d.Usage = D3D11_USAGE_IMMUTABLE; d.BindFlags = D3D11_BIND_SHADER_RESOURCE; d.MiscFlags = D3D11_RESOURCE_MISC_TEXTURECUBE;
+        ID3D11Texture2D* x = nullptr; ID3D11ShaderResourceView* srv = nullptr; if (FAILED(g_dev->CreateTexture2D(&d, in.data(), &x))) return nullptr;
+        g_dev->CreateShaderResourceView(x, nullptr, &srv); x->Release(); return srv;
+    } catch (std::exception& ex) { std::lock_guard<std::mutex> l(mu); LogFail(0, e, ex.what()); return nullptr; }
+}
+
+static void DropCubes(bool all) {
+    for (auto it = cubes.begin(); it != cubes.end();) {
+        CubeSlot& c = it->second; if (all && c.job.valid()) { c.srv = c.job.get(); c.done = true; }
+        if (!all && (!c.done || c.used + 300 > frame)) { ++it; continue; }
+        if (c.srv) c.srv->Release();
+        cubeBytes -= c.bytes; { std::lock_guard<std::mutex> l(mu); gpuBytes -= c.bytes; } it = cubes.erase(it);
+    }
+}
+
+ID3D11ShaderResourceView* Cube(uint64_t hash) {
+    if (st != Ready || !hash) return nullptr;
+    auto it = cubes.find(hash);
+    if (it == cubes.end()) {
+        Entry e; { std::lock_guard<std::mutex> l(mu); auto i = index.find(Kept(hash)); if (i == index.end()) return nullptr; e = i->second; }
+        if (cubeBytes > kCubeRoom) DropCubes(false);
+        it = cubes.emplace(hash, CubeSlot{}).first; it->second.bytes = (size_t)e.w * e.h * (e.dxgi == 71 || e.dxgi == 72 ? 4 : 8); it->second.job = std::async(std::launch::async, MakeCube, e);
+        cubeBytes += it->second.bytes; std::lock_guard<std::mutex> l(mu); gpuBytes += it->second.bytes;
+    }
+    CubeSlot& c = it->second; c.used = frame;
+    if (!c.done && c.job.wait_for(std::chrono::seconds(0)) == std::future_status::ready) { c.srv = c.job.get(); c.done = true; }
+    return c.srv;
+}
+
 ID3D11ShaderResourceView* Detail() { return Array(detailArray); }
 ID3D11ShaderResourceView* Ramps() { return Array(rampArray); }
 
@@ -706,10 +747,12 @@ bool Busy() {
     if (st == Scanning) return true;
     if (pending > 0 || !jobs.empty()) return true;
     for (auto& [hash, s] : slots) if (s.busy) return true;
+    for (auto& [hash, c] : cubes) if (!c.done) return true;
     return false;
 }
 
 void Clear() {
+    DropCubes(true);
     std::lock_guard<std::mutex> l(mu); era++;
     for (auto it = slots.begin(); it != slots.end();) {
         if (it->second.busy || it->second.st == Slot::Queued) { ++it; continue; }       // a worker may have it

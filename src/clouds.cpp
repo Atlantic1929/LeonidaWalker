@@ -252,7 +252,7 @@ PO Ps(SO i) {
         w /= 1e-3 + abs(farNow[at].y - end) / max(end, 1); s += now[at] * w; sum += w;
     }
     s /= sum; bool high = z <= 0 && kCirMore.z > 0.5; if (s.a > 0.9995 && !high) discard;
-    float n = Noise(i.p.xy) - 0.5; PO o; float3 x = UnFinish(scene.Load(int3(i.p.xy, 0)).rgb); if (high) x = Cirrus(normalize(Dir(i.q)), x); x = x * s.a + s.rgb; o.c = float4(Over(x, Finish(x)) + n / 255, 1); o.d = float4(0, 0, 0, s.a); return o;
+    PO o; float3 x = scene.Load(int3(i.p.xy, 0)).rgb; if (high) x = Cirrus(normalize(Dir(i.q)), x); x = x * s.a + s.rgb; o.c = float4(min(x, 60000), 1); o.d = float4(0, 0, 0, s.a); return o;
 }
 )";
 struct Consts {
@@ -302,7 +302,7 @@ std::shared_ptr<Clouds::Data> Clouds::Read(rpf9::Archives& files) {
         have.push_back({hash, at}); return at;
     };
     out->profile = picture(0x0e5628eb); out->noise = picture(0x8c026145); if (out->profile < 0 || out->noise < 0) throw std::runtime_error("clouds: textures");
-    out->cirrus = picture(0x9c2b9948, true); out->city = picture(0x3884dde1, true); out->dot = picture(0xb660425c); out->twinkle = picture(0xdfe89cd3, true); out->blink[0] = picture(0x9c2fad0e); out->blink[1] = picture(0x3a1fbda0);
+    out->cirrus = picture(0x9c2b9948, true); out->city = picture(0x3884dde1, true); out->dot = picture(0xb660425c); out->twinkle = picture(0xdfe89cd3, true); out->blink[0] = picture(0x9c2fad0e); out->blink[1] = picture(0x3a1fbda0); out->rooms = picture(0x275af488, true);
     const std::string vs = Text(files, "common/data/visualsettings.dat"); auto set = [&](const char* k, float& to) { const size_t p = vs.find(k); if (p != std::string::npos && strchr(" \t", vs[p + strlen(k)])) to = strtof(vs.c_str() + p + strlen(k), nullptr); };
     set("misc.fog.cirrus_control_scale", out->cirrusTile[0]); set("misc.fog.cirrus_scale", out->cirrusTile[1]); const char* const box[4] = {"min_x", "min_y", "max_x", "max_y"};
     for (int k = 0; k < 4; k++) set((std::string("misc.fog.light_pollution.bounds_") + box[k]).c_str(), out->cityBox[k]);

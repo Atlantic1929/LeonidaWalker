@@ -614,7 +614,7 @@ std::unique_ptr<Archive> Archive::Open(const std::wstring& path) {
     }
     a->byV_ = byV;
     for (auto& t : a->textures) {
-        t.supported = !t.chunks.empty() && CodecSupported(t.guess) && (t.guess != Codec::Raw || RawBytes(t.dxgi)) && t.bTop <= 3;
+        t.supported = !t.chunks.empty() && CodecSupported(t.guess) && (t.guess != Codec::Raw || RawBytes(t.dxgi)) && (t.bTop <= 3 || (t.bTop > 8 && t.bTop < 16 && t.arraySize == 6));
         for (int ci : t.chunks) if (!a->chunks[ci].zlib) t.supported = false;
     }
     for (auto& c : a->chunks) { if (c.flags == 0x20 || c.flags == 0x00) a->stats.zlib++; else a->stats.other++; if (c.tex < 0) a->stats.orphan++; }
@@ -745,7 +745,10 @@ Decoded Archive::DecodeMip(const Texture& t, int level, const DecodeOptions& o) 
     Codec c = o.codecOverride ? o.codec : ResolveCodec(t);
     if (c == Codec::Raw && !RawBytes(t.dxgi)) throw std::runtime_error(std::string("Uncompressed format (") + DxgiName(t.dxgi) + ") is not supported yet");
     if (!CodecSupported(c)) throw std::runtime_error(std::string(CodecName(c)) + ": no decoder for this format (see the raw data in the Hex tab)");
-    if (t.bTop > 3) throw std::runtime_error("This tile mode is not supported yet");
+    // The six pictures of a cube: whole versions one after the other, from the smallest on, each with all its faces, a face with all its
+    // levels (the smallest first). The mode says how many versions there are
+    const bool cube = t.bTop > 8 && t.bTop < 16 && t.arraySize == 6;
+    if (t.bTop > 3 && !cube) throw std::runtime_error("This tile mode is not supported yet");
     if (o.slice < 0 || o.slice >= t.arraySize) throw std::runtime_error("This array layer does not exist");
     Decoded d;
     d.mips = MipLayout(t, c);
@@ -755,7 +758,12 @@ Decoded Archive::DecodeMip(const Texture& t, int level, const DecodeOptions& o) 
     d.codec = c; d.level = level; d.width = m.w; d.height = m.h; d.bb = c == Codec::Raw ? RawBytes(t.dxgi) : BlockBytes(c);
     d.pw = m.pw; d.ph = m.ph; d.bw = m.pw / blk; d.bh = m.ph / blk;
     size_t need = (size_t)d.bw * d.bh * d.bb;
-    d.raw = ReadVirtual(((uint64_t)t.vpage << 12) + m.off * t.arraySize + (uint64_t)m.bytes * o.slice,   // arrays: every layer of a level, then the next level
+    uint64_t at = ((uint64_t)t.vpage << 12) + m.off * t.arraySize + (uint64_t)m.bytes * o.slice;   // arrays: every layer of a level, then the next level
+    if (cube) {
+        const int k = std::max(0, t.nonTail - level); if (k >= (int)t.chunks.size()) throw std::runtime_error("This size of the cube is missing");
+        const Mip& top = d.mips[t.nonTail - k]; at = chunks[t.chunks[k]].vstart + (top.off + top.bytes) * o.slice + m.off;
+    }
+    d.raw = ReadVirtual(at,
          std::min(need, m.bytes));
     d.raw.resize(need, 0);
     std::vector<uint8_t> region;

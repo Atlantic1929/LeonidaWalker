@@ -23,6 +23,7 @@
 #include "imgui.h"
 #include "imgui_impl_win32.h"
 #include "imgui_impl_dx11.h"
+#include "d3d12_layer.h"
 #include "native_mesh.h"
 #include "service.h"
 #include "timecycle_files.h"
@@ -38,8 +39,8 @@ using namespace ttpf;
 namespace fs = std::filesystem;
 
 // ============================================================ D3D
-// The program draws with Direct3D 11; ray traced shadows have a Direct3D 12 device of their own on the same card (rt_shadow.cpp,
-// left out by --dx11). Drawing through D3D11On12 on one shared device cost some 11 ms a frame.
+// The program draws with Direct3D 12 through a layer of its own (d3d12_layer.h); --dx11, or a card without it: the system's
+// Direct3D 11 and no ray traced shadows. (Microsoft's D3D11On12 cost some 11 ms a frame.)
 ID3D11Device* g_dev = nullptr;
 ID3D11DeviceContext* g_ctx = nullptr;
 static IDXGISwapChain* g_swap = nullptr;
@@ -53,7 +54,7 @@ static bool g_model = false;    // single model viewer mode (g_world is off)
 static bool g_clothes = false;  // the clothes (g_world and g_model are off)
 bool g_modelRequest = false;
 static std::vector<std::wstring> g_dropped;
-std::string g_gpuName, g_apiName = "Direct3D 11";
+std::string g_gpuName, g_apiName;
 
 // on laptops with two GPUs, ask for the fast one
 extern "C" { __declspec(dllexport) DWORD NvOptimusEnablement = 1; __declspec(dllexport) int AmdPowerXpressRequestHighPerformance = 1; }
@@ -73,15 +74,17 @@ static bool CreateDevice(HWND h, bool allow12) {
     if (SUCCEEDED(CreateDXGIFactory2(0, IID_PPV_ARGS(&fac)))) { fac->EnumAdapterByGpuPreference(0, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE, IID_PPV_ARGS(&fast)); fac->Release(); }
     HRESULT r = E_FAIL; static const bool software = getenv("TTPF_WARP") != nullptr;      // testing aid: as on a computer without a graphics card
     if (fast && software) { fast->Release(); fast = nullptr; }
+    std::string why; g_apiName = "Direct3D 11";
+    if (allow12 && (fast || software) && dx12::Create(h, fast, &g_dev, &g_ctx, &g_swap, why)) { g_apiName = "Direct3D 12"; if (fast) fast->Release(); fast = nullptr; r = S_OK; }
     if (fast) { r = D3D11CreateDeviceAndSwapChain(fast, D3D_DRIVER_TYPE_UNKNOWN, nullptr, 0, fls, 2, D3D11_SDK_VERSION, &sd, &g_swap, &g_dev, &fl, &g_ctx); fast->Release(); }
     if (r != S_OK && !software) r = D3D11CreateDeviceAndSwapChain(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0, fls, 2, D3D11_SDK_VERSION, &sd, &g_swap, &g_dev, &fl, &g_ctx);
-    if (r == DXGI_ERROR_UNSUPPORTED || software) r = D3D11CreateDeviceAndSwapChain(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0, fls, 2, D3D11_SDK_VERSION, &sd, &g_swap, &g_dev, &fl, &g_ctx);
+    if (r == DXGI_ERROR_UNSUPPORTED || (software && r != S_OK)) r = D3D11CreateDeviceAndSwapChain(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0, fls, 2, D3D11_SDK_VERSION, &sd, &g_swap, &g_dev, &fl, &g_ctx);
     if (r != S_OK) return false;
     IDXGIDevice* dd = nullptr; IDXGIAdapter* ad = nullptr;
     if (SUCCEEDED(g_dev->QueryInterface(IID_PPV_ARGS(&dd))) && SUCCEEDED(dd->GetAdapter(&ad))) {
         DXGI_ADAPTER_DESC desc; ad->GetDesc(&desc);
         char nm[256]; WideCharToMultiByte(CP_UTF8, 0, desc.Description, -1, nm, sizeof nm, nullptr, nullptr); g_gpuName = nm;
-        if (allow12) rt::Init(g_dev, g_ctx, ad, desc.Description);
+        if (dx12::On()) rt::Init(g_dev, desc.Description);
     }
     if (ad) ad->Release(); if (dd) dd->Release();
     CreateRT(); return true;
@@ -91,6 +94,7 @@ static void CleanupDevice() {
     CleanupRT();
     if (g_swap) g_swap->Release();
     if (g_ctx) g_ctx->Release(); if (g_dev) g_dev->Release();
+    dx12::Shutdown();
 }
 
 
@@ -953,7 +957,7 @@ static void DrawFrame() {
             ImGui::EndMenu();
         }
         if (ImGui::BeginMenu("Help")) {
-            ImGui::TextColored(C_ACC, "LeonidaWalker 0.1.3");
+            ImGui::TextColored(C_ACC, "LeonidaWalker 0.2.0");
             ImGui::TextColored(C_DIM, "Map, model and texture explorer. Unofficial: not connected to Rockstar Games or Take-Two.");
             ImGui::TextColored(C_DIM, "Contains no game files; needs your own copy of the game.");
             ImGui::Separator();
@@ -1085,7 +1089,7 @@ static LRESULT WINAPI WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
 static LONG WINAPI Crashed(EXCEPTION_POINTERS* e) {
     wchar_t path[MAX_PATH]; GetModuleFileNameW(nullptr, path, MAX_PATH); if (wchar_t* s = wcsrchr(path, L'\\')) s[1] = 0; wcscat_s(path, L"LeonidaWalker_crash.txt");
     FILE* f = nullptr; if (_wfopen_s(&f, path, L"w")) return EXCEPTION_CONTINUE_SEARCH;
-    fprintf(f, "LeonidaWalker 0.1.3, %s\ncode %08lx", g_gpuName.c_str(), e->ExceptionRecord->ExceptionCode);
+    fprintf(f, "LeonidaWalker 0.2.0, %s\ncode %08lx", g_gpuName.c_str(), e->ExceptionRecord->ExceptionCode);
     if (e->ExceptionRecord->ExceptionCode == EXCEPTION_ACCESS_VIOLATION) fprintf(f, ", %s %p", e->ExceptionRecord->ExceptionInformation[0] ? "writing" : "reading", (void*)e->ExceptionRecord->ExceptionInformation[1]);
     fprintf(f, "\n"); CONTEXT c = *e->ContextRecord;
     for (int i = 0; i < 40 && c.Rip; i++) {

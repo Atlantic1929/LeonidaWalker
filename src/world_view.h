@@ -22,6 +22,7 @@
 #include "ao.h"
 #include "bloom.h"
 #include "effects.h"
+namespace world_index { struct Windows; struct Groups; }
 
 struct ID3D11Device;
 struct ID3D11DeviceContext;
@@ -37,6 +38,8 @@ struct WorldEntity {
     int16_t lodLevel;                        // 0 HD .. 5, 6 = instance (rock, plant)
     bool hasM = false;                       // instances come with their own matrix
     bool inside = false;                     // belongs to a building's interior
+    uint8_t script = 0;                      // 0: always there; else Groups::Mark: 1 when a script of the game loads its group, 2 from the start
+    uint16_t group = 0;                      // 1 + the place of that group's name (or of its room's set) in world_index::Groups
     float px() const { return m[3]; } float py() const { return m[7]; } float pz() const { return m[11]; }
 };
 // what the matrix of a placed (non-instance) entity is made from: kept to rebuild it when invertRot changes
@@ -75,7 +78,7 @@ struct WorldSubmesh {
     uint64_t mats[4] = {};                                                    // terrain: material map per layer
     int level = 0;                        // which level of detail it belongs to
     bool twoLayer = false;                // paint: two-layer rule (terrainCb holds its constants)
-    uint64_t glowMap = 0; void* glowCb = nullptr;      // a surface that shines (owned by WorldView::vehicleCbs_)
+    uint64_t glowMap = 0, glowScreen = 0, glowOver = 0; void* glowCb = nullptr;      // a surface that shines (owned by WorldView::vehicleCbs_)
     void* terrainCb = nullptr;            // terrain: its material constants (owned by WorldView::terrainCbs_)
     bool fade = false;                                                        // always blended (leaf litter)
     bool valpha = false;                                                      // blended by vertex alpha too (weights r)
@@ -92,6 +95,7 @@ struct WorldSubmesh {
     void* vehicleCb = nullptr;            // vehicle props: their materials (owned by WorldView::vehicleCbs_)
     uint64_t vehicleMaps[4] = {};         // ... ramp position, metalness / roughness / shade, two wear masks
     int flow = 0;                         // flowing water: 2 stream, 3 waterfall (terrainCb holds its constants)
+    void* roomCb = nullptr; uint64_t roomMaps[3] = {};      // glass with a room behind it (owned by WorldView::vehicleCbs_): colours and light of its walls (cubes), furniture
 };
 struct WorldModel {
     std::string path, name;
@@ -101,7 +105,7 @@ struct WorldModel {
     bool imposter = false;       // a far plant's card
     bool foliage = false;        // used by grass batches: alpha-tested, never in the blended pass
     enum { None, Requested, Loaded, Failed } state = None; bool empty = false;      // empty: read, but holds nothing to draw (state Failed too)
-    void* vb = nullptr; void* ib = nullptr;
+    void* vb = nullptr; void* ib = nullptr; void* roomVb = nullptr;      // roomVb: 16 bytes a vertex, where a part has rooms
     std::vector<WorldSubmesh> subs;
     size_t bytes = 0; uint64_t lastUse = 0;
     uint64_t keep = 0;           // last frame a group of details needed it to be there, drawn or not: not unloaded meanwhile
@@ -139,7 +143,8 @@ struct WorldPart {
     bool valpha = false;                 // weights' r = opacity (colour0.a), used when the part is blended
     bool adecal = false;                 // layered decal: blended by its base layer's alpha
     bool plain = false;                  // no texture: its weights' gba are its colour (vehicle props)
-    uint64_t glowMap = 0; float glow[12] = {};      // shines: colour, cd/m2; power, view exponent; uv set, turn, cd/m2 by day (-1: the same)
+    uint64_t glowMap = 0, glowScreen = 0, glowOver = 0; float glow[16] = {};      // (the last four: how the picture over the screen slides, how it is laid on, 1: there is one, + 2: the vertices have a colour)
+         // shines: colour, cd/m2; power, view exponent; uv set (2: the first, and a screen), turn, cd/m2 by day (-1: the same)
     std::vector<float> vehicle;          // vehicle props: 10 x 4 numbers a material (cbuffer V of the shader); weights' gba
     uint64_t vehicleMaps[4] = {};        // = where it wears, tint's a = the material's number
     bool cable = false;                  // a power line
@@ -156,6 +161,7 @@ struct WorldPart {
                                          // three- and four-layer paint: colour, mask of layer 2, of layer 3
     uint64_t matMaps[2] = {};            // ... and their material maps
     float terrain[64] = {};              // terrain: material constants, laid out as cbuffer T of the shader
+    std::vector<uint8_t> room; float roomK[24] = {}; uint64_t roomMaps[3] = {};      // a room behind the glass: tangent, colour2, texcoord3 per vertex; cbuffer R
 };
 
 // something under the cursor when the right button was clicked (kept as it was then: models come and go)
@@ -168,7 +174,7 @@ struct WorldHit {
 };
 
 struct PackedMesh {
-    std::vector<float> vb, rtPos; std::vector<uint32_t> ib, first; void *gvb = nullptr, *gib = nullptr;        // ib: afterwards only what rtPos (of the first level of detail) needs; first: of each part
+    std::vector<float> vb, rtPos; std::vector<uint32_t> ib, first; void *gvb = nullptr, *gib = nullptr, *groom = nullptr;        // ib: afterwards only what rtPos (of the first level of detail) needs; first: of each part
     float radius = 0; int levels = 1; size_t bytes = 0;
     PackedMesh() = default; PackedMesh(const PackedMesh&) = delete; ~PackedMesh();
 };
@@ -206,6 +212,7 @@ public:
     bool textured = true, wire = false, showMissing = false, invertRot = true, fog = true;
     // rooms of the interiors: 3 x 4 matrix world -> interior, box, up to two of timecycle.modifiers (-1: none)
     struct Room { float m[12], box[6], mod[2]; };
+    std::vector<uint8_t> roomScript;                     // rooms of an interior that scripts load
     std::vector<Room> rooms; int room = -1;              // room: the one the camera is in
     int RoomAt(const float p[3]) const;
     Sky timecycle; float hour = 10; int weather = 0;     // the light: the game's settings, time of day, one of timecycle.names()
@@ -218,13 +225,21 @@ public:
     bool decals = true;         // soft-alpha parts blended in a second pass
     bool detail = true;         // close-up detail textures
     size_t bulbFirst = 0; std::vector<uint32_t> bulbs;      // entities bulbFirst.. are lamps' bulbs: colour, a 1 outside, 2 in a room
-    void SetFarLamps(const void* data, size_t n, size_t stride);      // world_index::Far, once
+    void SetFarLamps(const void* data, size_t n, size_t stride, size_t start, size_t late);      // world_index::Far, once; the last ones are scripts': there from the start, later
+    void DropFarLamps();
+    void SetStates(std::shared_ptr<const world_index::Groups> g);      // the same groups, others of them there
+    void SetGroups(std::shared_ptr<const world_index::Groups> g);      // after the map and its grass
+    std::shared_ptr<const world_index::Groups> groups;
+    int scripts = getenv("TTPF_SCRIPTS") ? atoi(getenv("TTPF_SCRIPTS")) : 1; bool roomSets = On("TTPF_ROOM_SETS");      // what the game's scripts load: 0 none, 1 as a new game starts, 2 all; roomSets: read at the map's load
+    bool Gone(int mark) const { return mark && mark + scripts < 3; }
+    void SetWindows(world_index::Windows&& w); bool HasWindows() const { return !winGroups_.empty(); }      // seen from far, once
     bool HasFarLamps() const { return farSrv_ != nullptr; }
     Occlusion ao; bool aoOn = true; Bloom bloom; Lamps lamps; bool lampsOn = true;     // street lamps, room lamps, lit signs
     Clouds clouds; bool cloudsOn = true;
     effects::Particles particles; bool particlesOn = true;      // falling and splashing water
     Rain rain; bool rainOn = true; bool raining() const { return wet_; }
     float exposureNow = 0;      // what the picture is exposed with
+    static bool On(const char* n) { const char* v = getenv(n); return v && *v == '1'; }
     bool interiors = true;      // draw what is inside buildings
     float wear = 0.5f;          // vehicle props: how old they look (the game rolls it for each vehicle)
     bool normalMaps = true;     // per-pixel normals where a part has a normal map and tangents
@@ -253,7 +268,7 @@ public:
     void Frame(const float* mn, const float* mx, float yawDeg, float pitchDeg);   // orbit camera: the box fills the view
 
     // right click (without dragging): everything under the cursor, nearest first; hitSel is the one chosen
-    std::vector<WorldHit> hits; int hitSel = -1;
+    std::vector<WorldHit> hits; int hitSel = -1, picks = 0;      // picks: counts the clicks
     bool pickNew = false;                  // set by a click, for the owner to clear
     float pickAt[2] = {-1, -1};            // testing aid: click here (0..1) once everything in view is loaded
 
@@ -274,6 +289,8 @@ private:
     void MatrixOf(int i, float m[12]) const { if ((size_t)i < ents_.size()) memcpy(m, ents_[i].m, 48); else file_.Read(i - ents_.size(), m, nullptr); }
     int ModelOf(int i) const { return (size_t)i < ents_.size() ? ents_[i].model : insts_[i - ents_.size()].model; }
     std::vector<WorldEntitySrc> src_;
+    std::vector<uint8_t> instScript_, grassScript_;      // Groups::Mark: two bits for each record of the file; a byte for each batch
+    int InstanceGroup(size_t i) const;
     std::vector<WorldModel> models_;
     std::vector<int> want_;                // models wanted this frame, nearest first
     std::vector<float> wantPrio_;          // their load-order distances
@@ -306,13 +323,13 @@ private:
     void *lineVs_ = nullptr, *linePs_ = nullptr, *lineLayout_ = nullptr, *lineVb_ = nullptr;
     void *waterVb_ = nullptr, *waterIb_ = nullptr, *waterInst_ = nullptr;
     void *sampler_ = nullptr, *rsSolid_ = nullptr, *rsWire_ = nullptr, *dsState_ = nullptr, *dsLine_ = nullptr;
-    void *blendAlpha_ = nullptr, *blendGlass_ = nullptr, *rsDecal_ = nullptr, *blendCover_ = nullptr, *blendRelief_ = nullptr, *blendMax_ = nullptr;   // soft-alpha pass (decals)
+    void *blendAlpha_ = nullptr, *blendGlass_ = nullptr, *rsDecal_ = nullptr, *blendCover_ = nullptr, *blendRelief_ = nullptr;   // soft-alpha pass (decals)
     // ray tracing: depth, resolved colour and resolved direct sunlight are Direct3D 12 textures (rt_shadow)
     bool rtTargets_ = false;
     bool evictDue_ = false;
     void* kindPs_[10] = {};      // [2 x kind + solid]: 1 one texture, 2 two layers, 3 terrain, 4 vertex colours; [0] foliage of kind 1
     void *rtDepthPs_ = nullptr, *rtDepthRtv_ = nullptr, *rtDepthSrv_ = nullptr;
-    void *directMsaa_ = nullptr, *directRtv_ = nullptr, *directRes_ = nullptr, *directSrv_ = nullptr;
+    void *directMsaa_ = nullptr, *directRtv_ = nullptr, *directRes_ = nullptr, *directMsaaSrv_ = nullptr, *directResRtv_ = nullptr, *msaaSrv_ = nullptr, *sceneRtv_ = nullptr;
     void *wideTex_[2] = {}, *wideRtv_[2] = {}, *wideSrv_[2] = {};      // ao.cpp
     std::vector<int> rtPending_;
     // LOD cross-fade (dithered, like GTA): per entity its opacity, the frame it was last chosen to draw, and
@@ -332,6 +349,7 @@ private:
     std::map<TerrainKey, void*> terrainCbs_;   // constant buffers of terrain materials, shared by their parts
     void PrepareRt();
     void MakeDetailNoise();
+    void *roomPs_[3] = {}, *roomVs_ = nullptr, *roomLayout_ = nullptr;      // kindPs_ 0 .. 2 with a room behind the glass
     void* foliagePs_ = nullptr;                // trees, grass: the game's dither pattern, per sample
     void* flowPs_ = nullptr;
     void *partPs_ = nullptr, *partVs_ = nullptr, *partCb_ = nullptr, *partBuf_ = nullptr, *partSrv_ = nullptr, *dsOff_ = nullptr; size_t partCap_ = 0;
@@ -340,14 +358,15 @@ private:
     void *cablePs_ = nullptr, *cableVs_ = nullptr;
     void *imposterPs_ = nullptr, *imposterVs_ = nullptr;
     void* meterPs_ = nullptr;
-    void* bulbPs_ = nullptr;                   // a bulb's light through its lamp's glass
     bool cloudy_ = false; Clouds::View cloudView_ = {};
     void *skyVs_ = nullptr, *skyPs_ = nullptr, *skyCb_ = nullptr, *gradeCb_ = nullptr, *outRtv_ = nullptr, *skyTex_ = nullptr, *skySrv_ = nullptr;
     // rain: the heights the drops land on, seen from above (kRoof x kRoof over kRoofSize metres), and the drops' pipeline
     static constexpr int kRoof = 1024; static constexpr float kRoofSize = 64;
     bool wet_ = false; float heavy_ = 0, roofAt_[2] = {}, roofNew_[2] = {}, pastVp_[16] = {}; bool past_ = false, roofAsked_ = false; int roofDue_ = 0; std::vector<float> roofZ_; size_t rainCap_ = 0; float roofLow_ = 0, roofLowNew_ = 0;
     void *roofTex_[2] = {}, *roofDsv_[2] = {}, *roofSrv_[2] = {}, *roofRead_ = nullptr, *roofVs_ = nullptr, *roofCb_ = nullptr, *roofInst_ = nullptr, *rainVs_ = nullptr, *rainPs_ = nullptr, *farVs_ = nullptr, *farPs_ = nullptr, *farJoinPs_ = nullptr, *farBuf_ = nullptr, *farSrv_ = nullptr, *farCb_ = nullptr, *farTex_ = nullptr, *farRtv_ = nullptr, *farTexSrv_ = nullptr, *farAdd_ = nullptr, *rainBuf_ = nullptr, *rainSrv_ = nullptr, *rainCb_ = nullptr; int roofNow_ = 0, roofInstCap_ = 0;
-    void DrawRoofs(const std::vector<int>& above); void ReadRoofs(); void DrawRain(int& draws); void DrawFarLamps(int W, int H, int hour, void* target); size_t farCount_ = 0; int farW_ = 0, farH_ = 0; float sunUp_ = 1;
+    void DrawRoofs(const std::vector<int>& above); void ReadRoofs(); void DrawRain(int& draws); void DrawFarLamps(int W, int H, int hour, void* target, const float planes[6][4], const float eye[3]); bool PrepareWindows(int H); int DrawWindows(int H, const float planes[6][4], const float eye[3]);
+    struct WinGroup { float mid[3], r, at[3], reach; uint32_t first, count; uint8_t script = 0; }; struct WinState { float now, before; int32_t from; uint32_t spread, rgb, rgbBefore; };
+    std::vector<WinGroup> winGroups_; std::vector<uint32_t> winTypes_; std::vector<WinState> winStates_, winNow_; void *winBuf_[5] = {}, *winSrv_[5] = {}, *winVs_ = nullptr, *winPs_ = nullptr, *winCb_ = nullptr; size_t farCount_ = 0, farStart_ = 0, farLate_ = 0; int farW_ = 0, farH_ = 0; float sunUp_ = 1;
     void* noise_[3] = {};                     // SetNoise, made when first needed
     void MakeNoise();
     void *waterPs_ = nullptr, *depthCopy_ = nullptr, *depthSrv_ = nullptr, *sceneTex_ = nullptr, *sceneSrv_ = nullptr;   // water pass

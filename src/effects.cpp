@@ -204,7 +204,7 @@ static void Step(Emitter& e, float dt) {
 }
 
 struct Particles::Impl {
-    std::shared_ptr<NativeMeshes> meshes; std::vector<Placed> placed; std::vector<std::string> paths; std::vector<int> drawables;
+    std::shared_ptr<NativeMeshes> meshes; std::vector<Placed> placed; std::vector<uint8_t> scripted; std::vector<std::string> paths; std::vector<int> drawables;
     std::unordered_map<int64_t, std::vector<uint32_t>> cells; std::unordered_map<uint32_t, std::vector<Emitter>> on;
     std::shared_ptr<const std::unordered_map<uint32_t, Kind>> kinds; std::future<std::shared_ptr<const std::unordered_map<uint32_t, Kind>>> reading;
     std::map<std::pair<int, uint32_t>, std::shared_ptr<Surface>> surfaces; std::unordered_map<uint32_t, std::future<std::shared_ptr<Surface>>> asked; std::string error;
@@ -230,12 +230,14 @@ struct Particles::Impl {
 Particles::Particles() : i_(new Impl) {}
 Particles::~Particles() {}
 void Particles::Start(std::shared_ptr<NativeMeshes> meshes) { *this->i_ = Impl(); i_->meshes = std::move(meshes); }
-void Particles::Set(std::vector<Placed>&& placed, std::vector<std::string>&& paths, std::vector<int>&& drawables) {
-    Impl& s = *i_; s.on.clear(); s.asked.clear(); s.cells.clear(); s.surfaces.clear(); s.placed = std::move(placed); s.paths = std::move(paths); s.drawables = std::move(drawables); sprites.clear(); batches.clear();
+void Particles::Set(std::vector<Placed>&& placed, std::vector<std::string>&& paths, std::vector<int>&& drawables, std::vector<uint8_t>&& scripted) {
+    Impl& s = *i_; s.on.clear(); s.asked.clear(); s.cells.clear(); s.surfaces.clear(); s.placed = std::move(placed); s.scripted = std::move(scripted); s.scripted.resize(s.placed.size()); s.paths = std::move(paths); s.drawables = std::move(drawables); sprites.clear(); batches.clear();
     for (uint32_t i = 0; i < s.placed.size(); i++) if (s.placed[i].model >= 0 && s.placed[i].model < (int)s.paths.size()) s.cells[Impl::Cell((int)floorf(s.placed[i].pos[0] / Impl::kCell), (int)floorf(s.placed[i].pos[1] / Impl::kCell))].push_back(i);
     if (s.placed.empty() || !s.meshes || s.kinds) return;
     s.reading = std::async(std::launch::async, [m = s.meshes] { return std::make_shared<const std::unordered_map<uint32_t, Kind>>(ReadKinds(m->files())); });
 }
+
+void Particles::Mark(std::vector<uint8_t>&& scripted) { i_->scripted = std::move(scripted); i_->scripted.resize(i_->placed.size()); }
 
 void Particles::Move(const float cam[3], const float fwd[3], float dt, bool still) {
     const auto t0 = std::chrono::steady_clock::now(); Impl& s = *i_; sprites.clear(); batches.clear(); emitters = alive = 0; ms = 0; if (s.placed.empty()) return;
@@ -246,12 +248,12 @@ void Particles::Move(const float cam[3], const float fwd[3], float dt, bool stil
     // who is near enough
     const float reach = 160; const int cx = (int)floorf(cam[0] / Impl::kCell), cy = (int)floorf(cam[1] / Impl::kCell), n = (int)(reach / Impl::kCell) + 1; auto away = [&](const Placed& p) { const float d[3] = {p.pos[0] - cam[0], p.pos[1] - cam[1], p.pos[2] - cam[2]}; return Len(d); };
     for (int y = cy - n; y <= cy + n; y++) for (int x = cx - n; x <= cx + n; x++) if (auto it = s.cells.find(Impl::Cell(x, y)); it != s.cells.end()) for (uint32_t i : it->second) {
-        if (away(s.placed[i]) > reach || s.on.count(i) || s.asked.count(i)) continue;
+        if (away(s.placed[i]) > reach || (s.scripted[i] && s.scripted[i] + scripts < 3) || s.on.count(i) || s.asked.count(i)) continue;
         const Placed& p = s.placed[i]; if (auto have = s.surfaces.find({p.model, p.item.mesh}); have != s.surfaces.end()) { s.Make(i, have->second); continue; }
         if (s.asked.size() < 4) s.asked.emplace(i, std::async(std::launch::async, [m = s.meshes, path = s.paths[p.model], d = s.drawables[p.model], mesh = p.item.mesh]() -> std::shared_ptr<Surface> { try { return ReadSurface(m->files(), path, d, mesh); } catch (std::exception&) { return nullptr; } }));
     }
     for (auto it = s.asked.begin(); it != s.asked.end();) { if (!ready(it->second)) { ++it; continue; } const Placed& p = s.placed[it->first]; auto f = it->second.get(); s.surfaces[{p.model, p.item.mesh}] = f; s.Make(it->first, f); it = s.asked.erase(it); }
-    for (auto it = s.on.begin(); it != s.on.end();) if (away(s.placed[it->first]) > reach * 1.2f) it = s.on.erase(it); else ++it;
+    for (auto it = s.on.begin(); it != s.on.end();) if (away(s.placed[it->first]) > reach * 1.2f || (s.scripted[it->first] && s.scripted[it->first] + scripts < 3)) it = s.on.erase(it); else ++it;
 
     struct Seen { float far_, d; int order; const Event* e; Sprite s; }; static std::vector<Seen> seen; seen.clear();
     for (auto& [i, list] : s.on) for (Emitter& e : list) {

@@ -14,13 +14,18 @@ template <class T> void Drop(void*& p) { if (p) ((T*)p)->Release(); p = nullptr;
 float Dot(const float* a, const float* b) { return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]; }
 }
 
+void Lamps::Mark(const std::vector<uint8_t>& marks) {
+    for (size_t i = 0; i < lamps_.size(); i++) if (from_[i] < marks.size()) lamps_[i].hours = (lamps_[i].hours & 0x3FFFFFFF) | (uint32_t)marks[from_[i]] << 30;
+}
 void Lamps::Set(const uint8_t* data, size_t size, size_t n, size_t cuts) {
     if (size < n * sizeof(Lamp) + cuts * 20) return;
     lamps_.resize(n); cuts_.resize(cuts * 5); cells_.clear();
     if (n) memcpy(lamps_.data(), data, n * sizeof(Lamp));
     if (cuts) memcpy(cuts_.data(), data + n * sizeof(Lamp), cuts * 20);
     auto cell = [](const Lamp& l) { return Key((int)floorf(l.pos[0] / kCell), (int)floorf(l.pos[1] / kCell)); };
-    std::sort(lamps_.begin(), lamps_.end(), [&](const Lamp& a, const Lamp& b) { return cell(a) < cell(b); });
+    from_.resize(n); for (uint32_t i = 0; i < n; i++) from_[i] = i;
+    std::stable_sort(from_.begin(), from_.end(), [&](uint32_t a, uint32_t b) { return cell(lamps_[a]) < cell(lamps_[b]); });
+    { std::vector<Lamp> sorted(n); for (size_t i = 0; i < n; i++) sorted[i] = lamps_[from_[i]]; lamps_ = std::move(sorted); }
     for (uint32_t i = 0; i < n;) {
         uint32_t k = i; int64_t c = cell(lamps_[i]);
         while (k < n && cell(lamps_[k]) == c) k++;
@@ -51,7 +56,7 @@ void Lamps::Bind(ID3D11Device* dev, ID3D11DeviceContext* ctx, const View& v, flo
         if (it == cells_.end()) continue;
         for (uint32_t i = it->second.first; i < it->second.second; i++) {
             const Lamp& l = lamps_[i];
-            if (!(l.hours >> v.hour & 1) || !(l.inside >= 0 ? v.inside : v.outside)) continue;
+            if (!(l.hours >> v.hour & 1) || (l.hours >> 30 && (int)(l.hours >> 30) + v.scripts < 3) || !(l.inside >= 0 ? v.inside : v.outside)) continue;
             float d[3] = {l.pos[0] - v.cam[0], l.pos[1] - v.cam[1], l.pos[2] - v.cam[2]}, dist = sqrtf(Dot(d, d));
             float fade = l.fade > 0 ? l.fade : 60, reach = l.inside < 0 && l.falloff >= 8 ? kReach : fade + l.falloff;
             if (dist > reach) continue;

@@ -46,7 +46,7 @@ struct Stream {
     int k = 0; size_t n = 0; std::vector<float> v;
     float at(size_t i, int c) const { return v[i * k + c]; }
 };
-enum Slot { POSITION = 0, NORMAL = 4, TANGENT = 9, COLOUR0 = 24, COLOUR1 = 25, COLOUR2 = 26, UV0 = 28, UV1 = 29, UV2 = 30 };
+enum Slot { POSITION = 0, NORMAL = 4, TANGENT = 9, TANGENT1 = 10, COLOUR0 = 24, COLOUR1 = 25, COLOUR2 = 26, UV0 = 28, UV1 = 29, UV2 = 30, UV3 = 31 };
 
 // bit 31 set: octahedral, 10 bits each; clear: 8 bits each, the rest belongs to the tangent
 static void Octahedral(uint32_t u, float* o) {
@@ -748,6 +748,17 @@ bool NativeMeshes::Impl::MakePart(Geometry& g, const Shader& s, const std::strin
             map = Hex(id(GLOW_MAP)); glow = s.get(GLOW_colour); glow.resize(std::min<size_t>(glow.size(), 3)); glow.push_back(s.one(GLOW_strength, 0));
             Vals p = s.get(GLOW_power, {1, 1, 1}); p.resize(std::min<size_t>(p.size(), 3)); Add(glow, p); Add(glow, {s.one(GLOW_view, 0), nearbyint(s.one(GLOW_uv, 0))});
             Vals t = s.get(GLOW_turn, {1, 0}); t.resize(std::min<size_t>(t.size(), 2)); Add(glow, t); glow.push_back(s.one(GLOW_day, -1));
+            if (const Stream* c = Wide(g.get(COLOUR1), 3); c && tint.empty()) {      // the second vertex colour is the light's: neon tubes, rooms behind windows
+                tint.assign(n * 4, 255); for (size_t i = 0; i < n; i++) for (int k = 0; k < 3; k++) tint[i * 4 + k] = Byte(c->at(i, k));
+                if (std::all_of(tint.begin(), tint.end(), [](uint8_t v) { return v == 255; })) tint.clear(); else part.set("glowtint", Yes(true));
+            }
+            if (glow.size() == 12 && In(shader, GLOW_SCREEN_SHADERS) && has(GLOW_SCREEN) && g.get(UV1)) {
+                glow[8] = 2; part.set("glowscreen", Hex(id(GLOW_SCREEN)));
+                if (has(GLOW_OVER) && g.get(UV2)) {
+                    Vals v = s.get(GLOW_OVER_SPEED, {0, 0}); v.resize(2); v.push_back(nearbyint(s.one(GLOW_OVER_MODE, 0)));
+                    part.set("glowover", Hex(id(GLOW_OVER))); part.set("glowslide", Nums(v));
+                }
+            }
         }
         if (!glow.empty()) {
             if (glow.size() != 12) throw NotHere("glow constants");
@@ -789,12 +800,28 @@ bool NativeMeshes::Impl::MakePart(Geometry& g, const Shader& s, const std::strin
         for (size_t i = 0; i < n; i++) { moved.v[i * 2] = uv1->at(i, 0) * sx + ox; moved.v[i * 2 + 1] = 1 - (1 - uv1->at(i, 1)) * sy + oy; }
         uv1 = &moved;
     }
-    const Stream* uv2 = part.has("terrain") && hasUV ? g.get(UV2) : nullptr;
+    const Stream* uv2 = (part.has("terrain") || part.has("glowover")) && hasUV ? g.get(UV2) : nullptr;
+    // A room behind the glass: where in it a point lies (texcoord2), its measures (colour2, texcoord3), which way is along the wall
+    struct Behind { int8_t t[4]; uint8_t c[4]; float uv[2]; }; std::vector<Behind> behind;
+    if (In(shader, ROOM_SHADERS) && hasUV && !decal && !part.on("fade") && (part.has("diffuse") || part.has("twolayer")) && has(ROOM_TEXTURES[0]) && has(ROOM_TEXTURES[1])) {
+        const Stream *t = g.get(TANGENT1), *c = g.get(COLOUR2), *m = g.get(UV3), *at = g.get(UV2); if (!t) t = g.get(TANGENT);
+        if (t && c && m && at && t->k > 2 && c->k > 3 && m->k > 1 && at->k > 1) {
+            behind.resize(n); uv2 = at;
+            for (size_t i = 0; i < n; i++) {
+                Behind& b = behind[i]; for (int k = 0; k < 3; k++) b.t[k] = (int8_t)std::min(std::max(nearbyintf(t->at(i, k) * 127), -127.0f), 127.0f); b.t[3] = t->k > 3 && t->at(i, 3) < 0 ? -127 : 127;
+                for (int k = 0; k < 4; k++) b.c[k] = Byte(c->at(i, k)); b.uv[0] = m->at(i, 0); b.uv[1] = m->at(i, 1);
+            }
+            Vals k; for (auto& x : ROOM_CONSTANTS) { Vals v = s.get(x.name); v.resize(x.size, x.def); Add(k, v); }
+            for (double& x : k) if (!std::isfinite(x)) x = 0;
+            k.resize(24); part.set("room", Nums(k)); part.set("roomtex", Hexes({id(ROOM_TEXTURES[0]), id(ROOM_TEXTURES[1]), id(ROOM_TEXTURES[2])}));
+        }
+    }
     part.set("uv1", Yes(uv1 != nullptr)); part.set("uv2", Yes(uv2 != nullptr)); part.set("tintoff", Yes(!tintOff.empty()));
     Put(blob, g.pos.data(), n * 3); Put(blob, normals.data(), n * 3);
     if (hasUV) PutUV(blob, *uvs); if (uv1) PutUV(blob, *uv1); if (uv2) PutUV(blob, *uv2);
     Put(blob, weights.data(), weights.size()); Put(blob, tangent.data(), tangent.size()); Put(blob, tint.data(), tint.size());
     if (!tintOff.empty()) { tintOff.resize((n + 3) & ~(size_t)3); Put(blob, tintOff.data(), tintOff.size()); }
+    Put(blob, behind.data(), behind.size());
     Put(blob, g.idx.data(), g.idx.size());
     return true;
 }

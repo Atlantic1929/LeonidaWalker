@@ -218,9 +218,9 @@ static std::vector<Quad> Layout(const json::Value& t, const Font& font, double h
     }
     std::vector<Font::Row> rows; double widest = 0; for (auto& l : lines) { rows.push_back(font.place(l, spacing)); widest = std::max(widest, rows.back().second); }
     if (!wrap && widest * px > box && box > 0) px *= box / (widest * px);
-    const double step = font.line * (lineScale ? lineScale : 1), top = height * (0.5 - dy) - (font.line + step * ((double)rows.size() - 1)) * px / 2; std::vector<Quad> out;
+    const double step = font.line * (lineScale ? lineScale : 1), pad = 8 * px, top = height * (0.5 - dy) - (font.line + step * ((double)rows.size() - 1)) * px / 2 + pad; std::vector<Quad> out;      // pad: letters sit 8 font pixels right and down, measured on a picture of the game (Catalan Blvd)
     for (size_t i = 0; i < rows.size(); i++) {
-        const double x0 = (left ? (1 - box) / 2 : 0.5 - rows[i].second * px / 2) + dx, y0 = top + (double)i * step * px;
+        const double x0 = (left ? (1 - box) / 2 : 0.5 - rows[i].second * px / 2) + dx + pad, y0 = top + (double)i * step * px;
         for (auto& [g, at] : rows[i].first) {
             const double u0 = x0 + (at + g->ox) * px, v0 = y0 + g->oy * px, u1 = u0 + g->w * px, v1 = v0 + g->h * px, a = std::max(u0, 0.0), b = std::max(v0, 0.0), c = std::min(u1, 1.0), d = std::min(v1, height), k = 1 / px;      // cut at the sign's edges
             if (a < c && b < d) out.push_back({{a, b, c, d}, {(g->x + (a - u0) * k) / font.w, (g->y + (b - v0) * k) / font.h, (g->x + (c - u0) * k) / font.w, (g->y + (d - v0) * k) / font.h}});
@@ -268,7 +268,7 @@ bool Special::Write(const json::Value& text, const std::vector<float>& pos, cons
         }
     }
     if (out.pos.empty()) return false;
-    const uint32_t c = (uint32_t)text[8].i64(); out.atlas = font->atlas; for (int i = 0; i < 3; i++) out.rgb[i] = (uint8_t)(c >> 8 * i); return true;
+    const uint32_t c = (uint32_t)text[8].i64(); out.atlas = font->atlas; for (int i = 0; i < 3; i++) { const double x = (c >> 8 * i & 255) / 255.0; out.rgb[i] = (uint8_t)(255 * (x <= 0.0031308 ? 12.92 * x : 1.055 * pow(x, 1 / 2.4) - 0.055) + 0.5); } return true;      // the colour is linear light
 }
 
 const std::vector<json::Value>& Special::Texts(const std::string& path) {
