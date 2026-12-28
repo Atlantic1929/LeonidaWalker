@@ -23,6 +23,7 @@ std::string error();
 void SetSame(const uint64_t* pairs, size_t count);
 
 bool Has(uint64_t hash);                      // in the index (only meaningful when Ready)
+bool Srgb(uint64_t hash);                     // stored as colours to be seen (sRGB), not as plain values
 std::string Where(uint64_t hash);             // "vehicles\ttdb_vehicles.ttpf #402 (2048x2048 BC7)" or ""
 
 // Asks for a texture; returns its view once decoded and uploaded, else nullptr.
@@ -43,6 +44,7 @@ void KeepMips(uint64_t hash);        // from now on this texture keeps the file'
 void AsNormal(uint64_t hash);        // from now on only this texture's red and green are used (a normal map)
 struct Traffic { size_t sent = 0; int uploads = 0, again = 0, dropped = 0; };     // since the last call (testing aid)
 Traffic TakeTraffic();
+ID3D11ShaderResourceView* GetFrom(uint64_t hash, int side, bool* failed = nullptr);     // Get, but nothing before it is this large (or as large as it gets)
 ID3D11ShaderResourceView* GetWhole(uint64_t hash, bool* failed = nullptr);     // Get for lookup images: never the small version
 void Poll();                                  // main thread: uploads decoded textures
 bool Busy();                                  // still decoding requested textures

@@ -179,10 +179,10 @@ Reply Service::Model(const J& a) {
 }
 
 // ============================================================ for the world
-Reply Service::Shared() {      // pairs of texture ids: a copy, the one that is in the atlases; two noise textures with their smaller sizes
+Reply Service::Shared() {      // pairs of texture ids: a copy, the one that is in the atlases; two noise textures and the map of where puddles form, with their smaller sizes
     auto& f = meshes_->files(); Reply r; const auto same = f.Read("textures/#fab49ff13d01e721"); uint32_t n = 0; if (same.size() >= 8) memcpy(&n, &same[4], 4); if (same.size() < 8 || memcmp(same.data(), "EDUP", 4) || same.size() < 8 + 16 * (size_t)n) throw std::runtime_error("unexpected layout of the shared textures' list");
     r.bin.assign(same.begin() + 8, same.begin() + 8 + 16 * (size_t)n); J noise = Arr(); rpf9::Entry e; const auto d = f.Read("textures/textures/graphics/graphics", &e); const auto list = texdict::List(d, e.system);
-    for (uint32_t h : {0x83C6939Eu, 0x17A0D013u}) {
+    for (uint32_t h : {0x83C6939Eu, 0x17A0D013u, 0x375C13DAu}) {
         auto t = std::find_if(list.begin(), list.end(), [&](auto& x) { return x.hash == h; }); if (t == list.end()) throw std::runtime_error("a noise texture is missing"); J levels = Arr();
         for (int l = 0; l < t->levels; l++) { const auto b = texdict::Read(d, *t, 0, l); levels.arr.push_back(Num((double)b.size())); Put(r.bin, b); } noise.arr.push_back(Obj({{"width", Num(t->width)}, {"height", Num(t->height)}, {"dxgi", Num(t->dxgi)}, {"levels", levels}}));
     }

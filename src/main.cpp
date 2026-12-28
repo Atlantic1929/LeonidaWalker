@@ -31,6 +31,7 @@
 #include "world_index.h"
 #include "ttpf.h"
 #include "app_common.h"
+#include "clothes.h"
 #include "rt_shadow.h"
 
 using namespace ttpf;
@@ -49,6 +50,7 @@ HWND g_hwnd = nullptr;
 static bool g_rpf9 = false;     // RPF9 archive browser mode
 static bool g_world = false;    // world (map) viewer mode
 static bool g_model = false;    // single model viewer mode (g_world is off)
+static bool g_clothes = false;  // the clothes (g_world and g_model are off)
 bool g_modelRequest = false;
 static std::vector<std::wstring> g_dropped;
 std::string g_gpuName, g_apiName = "Direct3D 11";
@@ -937,9 +939,10 @@ static void DrawFrame() {
             ImGui::EndMenu();
         }
         if (ImGui::BeginMenu("RPF9")) {
-            if (ImGui::MenuItem("RPF9 archive browser", nullptr, g_rpf9 && !g_world && !g_model)) { g_rpf9 = true; g_world = g_model = false; }
-            if (ImGui::MenuItem("World viewer", nullptr, g_world)) { g_rpf9 = true; g_world = true; g_model = false; }
-            if (ImGui::MenuItem("Model viewer", nullptr, g_model)) { g_rpf9 = g_model = true; g_world = false; }
+            if (ImGui::MenuItem("RPF9 archive browser", nullptr, g_rpf9 && !g_world && !g_model && !g_clothes)) { g_rpf9 = true; g_world = g_model = g_clothes = false; }
+            if (ImGui::MenuItem("World viewer", nullptr, g_world)) { g_rpf9 = true; g_world = true; g_model = g_clothes = false; }
+            if (ImGui::MenuItem("Model viewer", nullptr, g_model)) { g_rpf9 = g_model = true; g_world = g_clothes = false; }
+            if (ImGui::MenuItem("Clothes", nullptr, g_clothes)) { g_rpf9 = g_clothes = true; g_world = g_model = false; }
             ImGui::Separator();
             Rpf9MenuItems();
             ImGui::EndMenu();
@@ -950,7 +953,7 @@ static void DrawFrame() {
             ImGui::EndMenu();
         }
         if (ImGui::BeginMenu("Help")) {
-            ImGui::TextColored(C_ACC, "LeonidaWalker 0.1.2");
+            ImGui::TextColored(C_ACC, "LeonidaWalker 0.1.3");
             ImGui::TextColored(C_DIM, "Map, model and texture explorer. Unofficial: not connected to Rockstar Games or Take-Two.");
             ImGui::TextColored(C_DIM, "Contains no game files; needs your own copy of the game.");
             ImGui::Separator();
@@ -958,11 +961,12 @@ static void DrawFrame() {
             ImGui::EndMenu();
         }
         // mod seçici
-        ImGui::SameLine(ImGui::GetWindowWidth() - 470);
-        if (ImGui::MenuItem("TTPF textures", nullptr, !g_rpf9)) { g_rpf9 = g_world = g_model = false; }
-        if (ImGui::MenuItem("RPF9 archives", nullptr, g_rpf9 && !g_world && !g_model)) { g_rpf9 = true; g_world = g_model = false; }
-        if (ImGui::MenuItem("World", nullptr, g_world)) { g_rpf9 = true; g_world = true; g_model = false; }
-        if (ImGui::MenuItem("Model", nullptr, g_model)) { g_rpf9 = g_model = true; g_world = false; }
+        ImGui::SameLine(ImGui::GetWindowWidth() - 550);
+        if (ImGui::MenuItem("TTPF textures", nullptr, !g_rpf9)) { g_rpf9 = g_world = g_model = g_clothes = false; }
+        if (ImGui::MenuItem("RPF9 archives", nullptr, g_rpf9 && !g_world && !g_model && !g_clothes)) { g_rpf9 = true; g_world = g_model = g_clothes = false; }
+        if (ImGui::MenuItem("World", nullptr, g_world)) { g_rpf9 = true; g_world = true; g_model = g_clothes = false; }
+        if (ImGui::MenuItem("Model", nullptr, g_model)) { g_rpf9 = g_model = true; g_world = g_clothes = false; }
+        if (ImGui::MenuItem("Clothes", nullptr, g_clothes)) { g_rpf9 = g_clothes = true; g_world = g_model = false; }
         ImGui::EndMenuBar();
     }
 
@@ -971,8 +975,8 @@ static void DrawFrame() {
     float h = ImGui::GetContentRegionAvail().y - statusH - 4;
 
     if (g_rpf9) {
-        if (g_modelRequest) { g_modelRequest = false; g_model = true; g_world = false; }
-        if (g_world) Rpf9WorldDraw(h); else if (g_model) Rpf9ModelDraw(h); else Rpf9Draw(h);
+        if (g_modelRequest) { g_modelRequest = false; g_model = true; g_world = g_clothes = false; }
+        if (g_world) Rpf9WorldDraw(h); else if (g_model) Rpf9ModelDraw(h); else if (g_clothes) Rpf9ClothesDraw(h); else Rpf9Draw(h);
         ImGui::Separator();
         Rpf9StatusBar();
         ImGui::End();
@@ -1081,7 +1085,7 @@ static LRESULT WINAPI WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
 static LONG WINAPI Crashed(EXCEPTION_POINTERS* e) {
     wchar_t path[MAX_PATH]; GetModuleFileNameW(nullptr, path, MAX_PATH); if (wchar_t* s = wcsrchr(path, L'\\')) s[1] = 0; wcscat_s(path, L"LeonidaWalker_crash.txt");
     FILE* f = nullptr; if (_wfopen_s(&f, path, L"w")) return EXCEPTION_CONTINUE_SEARCH;
-    fprintf(f, "LeonidaWalker 0.1.2, %s\ncode %08lx", g_gpuName.c_str(), e->ExceptionRecord->ExceptionCode);
+    fprintf(f, "LeonidaWalker 0.1.3, %s\ncode %08lx", g_gpuName.c_str(), e->ExceptionRecord->ExceptionCode);
     if (e->ExceptionRecord->ExceptionCode == EXCEPTION_ACCESS_VIOLATION) fprintf(f, ", %s %p", e->ExceptionRecord->ExceptionInformation[0] ? "writing" : "reading", (void*)e->ExceptionRecord->ExceptionInformation[1]);
     fprintf(f, "\n"); CONTEXT c = *e->ContextRecord;
     for (int i = 0; i < 40 && c.Rip; i++) {
@@ -1106,7 +1110,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
     int argc; wchar_t** argv = CommandLineToArgvW(GetCommandLineW(), &argc);
     std::vector<std::wstring> openPaths; int argSel = -1, argTab = -1, argMip = -1, argScreen = 0, argW = 0, argH = 0; bool argFind = false, argDx11 = false; std::wstring capture; int captureFrames = 90; std::vector<std::pair<std::wstring, std::wstring>> shots; size_t shot = 0;
     std::wstring rpf9Open, rpf9Tab, worldTile, worldCam; int rpf9Lod = 0; bool world = false;
-    std::wstring modelName, modelCam, modelSign; int modelLod = 0; bool modelStandins = false;
+    std::wstring clothesOf, clothesOutfit, clothesWear, clothesCam, clothesSave; std::wstring modelName, modelCam, modelSign; int modelLod = 0; bool modelStandins = false;
     for (int i = 1; i < argc; i++) {
         std::wstring a = argv[i];
         if (a == L"--select" && i + 1 < argc) argSel = _wtoi(argv[++i]);
@@ -1127,6 +1131,11 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
         else if (a == L"--rpf9-tab" && i + 1 < argc) rpf9Tab = argv[++i];
         else if (a == L"--rpf9-lod" && i + 1 < argc) rpf9Lod = _wtoi(argv[++i]);
         else if (a == L"--model") { g_rpf9 = g_model = true; if (i + 1 < argc && argv[i + 1][0] != L'-') modelName = argv[++i]; }
+        else if (a == L"--clothes") { g_rpf9 = g_clothes = true; if (i + 1 < argc && argv[i + 1][0] != L'-') clothesOf = argv[++i]; }      // lucia, jason or a kit file's name
+        else if (a == L"--clothes-outfit" && i + 1 < argc) clothesOutfit = argv[++i];
+        else if (a == L"--clothes-wear" && i + 1 < argc) clothesWear = argv[++i];                    // models, with commas; "#3" after one: its fourth colour
+        else if (a == L"--clothes-cam" && i + 1 < argc) clothesCam = argv[++i];                      // yaw, pitch, distance, x, y, z
+        else if (a == L"--clothes-save" && i + 1 < argc) clothesSave = argv[++i];
         else if (a == L"--model-lod" && i + 1 < argc) modelLod = _wtoi(argv[++i]);
         else if (a == L"--model-cam" && i + 1 < argc) modelCam = argv[++i];
         else if (a == L"--model-standins") modelStandins = true;
@@ -1196,6 +1205,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
     if (argc == 1 && !std::filesystem::exists(std::filesystem::path(exe).parent_path() / L"rpf9_settings.ini")) g_rpf9 = g_world = true;      // the first start: into the map, whose window asks for the folders
     if (!rpf9Open.empty() || !rpf9Tab.empty()) Rpf9CommandLine(rpf9Open, rpf9Tab, rpf9Lod);
     if (world) { g_model = false; Rpf9WorldCommandLine(worldTile, worldCam); }
+    if (g_clothes) clothes::CommandLine(clothesOf, clothesOutfit, clothesWear, clothesCam, clothesSave);
     if (g_model) Rpf9ModelCommandLine(modelName, modelLod, modelCam, modelSign, modelStandins);
 
     WNDCLASSEXW wc = {sizeof wc, CS_CLASSDC, WndProc, 0, 0, hInst, LoadIconW(hInst, L"IDI_APP"), LoadCursor(nullptr, IDC_ARROW), nullptr, nullptr, L"LeonidaWalker", nullptr};

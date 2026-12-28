@@ -1,6 +1,8 @@
 // Reads the game's "parsed resources" (pres.v73 maps, pres.v74 archetypes): a table of structures with their members by hash, and blocks
-// of data the values point into as block | offset << 20. Values are read in place, by the hash of the member.
+// of data the values point into as block | offset << 20. Values are read in place, by the hash of the member. Plain "PSIN" files with
+// the same tables are read too (without their enums' names).
 #pragma once
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -34,11 +36,14 @@ struct Obj {
     Obj sub(uint32_t name) const;
     std::vector<Obj> objs(uint32_t name) const;                 // structures, or what pointers to them point at
     std::vector<uint32_t> hashes(uint32_t name) const;
+    std::vector<Obj> entries(uint32_t name) const;              // of a map: structures of KEY and VALUE (a sorted map or a hash table)
 };
+constexpr uint32_t KEY = 0x6098A50E, VALUE = 0x063FA3F2;
 
 class File {
 public:
     File(const std::vector<uint8_t>& data, uint32_t system) : d(data), system_(system) {
+        if (d.size() >= 0x50 && !memcmp(&d[0], "PSIN", 4)) { Psin(); return; }
         if (d.size() < 0x50 || memcmp(&d[0x10], "0DRP", 4)) return;
         const uint16_t ns = get<uint16_t>(0x48), ne = get<uint16_t>(0x4A), nb = get<uint16_t>(0x4C);
         size_t t = Pos(get<uint64_t>(0x28), ns * 32); structs.resize(ns);
@@ -115,6 +120,22 @@ public:
         return 0;
     }
 private:
+    void Psin() {
+        size_t data = 0, schema = 0, end = 0;
+        for (size_t at = 0; at + 8 <= d.size();) {                 // sections: a name, their size (big endian)
+            const size_t n = (size_t)d[at + 4] << 24 | d[at + 5] << 16 | d[at + 6] << 8 | d[at + 7]; if (n < 8 || n > d.size() - at) break;
+            if (!memcmp(&d[at], "PSIN", 4)) data = at + 8, end = at + n; else if (!memcmp(&d[at], "LSCH", 4)) schema = at + 8;
+            at += n;
+        }
+        if (!data && !end || !schema) return;
+        constexpr uint64_t kFill = 0xAAAAAAAAAAAAAAAAull; size_t t = schema;
+        for (; get<uint64_t>(t + 16) == kFill; t += 32) { Struct s; s.name = get<uint32_t>(t); s.size = get<uint32_t>(t + 24); s.count = get<uint16_t>(t + 30); structs.push_back(s); }
+        for (auto& s : structs) { if (t > d.size() || s.count * 16u > d.size() - t) throw std::runtime_error("structures"); s.members = d.data() + t; t += s.count * 16; }
+        for (t = data; get<uint64_t>(t + 8) == kFill; t += 16) blocks.push_back({get<uint32_t>(t), get<uint32_t>(t + 4), 0});
+        const size_t base = data - 8; size_t p = base + (t - base + 15) / 16 * 16;
+        for (auto& b : blocks) { b.pos = p; if (b.size > end - std::min(end, p)) throw std::runtime_error("block outside the file"); p = base + (p - base + b.size + 15) / 16 * 16; }
+        if (!structs.empty()) for (auto& b : blocks) if (b.type == structs[0].name) { root = {this, &structs[0], b.pos}; break; }
+    }
     size_t Pos(uint64_t a, size_t n) const {
         if (!a && !n) return 0;
         const uint64_t p = a >= 0x60000000 ? system_ + a - 0x60000000 : a - 0x50000000;
@@ -152,5 +173,17 @@ inline std::vector<Obj> Obj::objs(uint32_t name) const {
     return o;
 }
 inline std::vector<uint32_t> Obj::hashes(uint32_t name) const { const List l = list(name); std::vector<uint32_t> o; for (size_t i = 0; i < l.count; i++) o.push_back((uint32_t)f->Whole(l.spec.type, l.spec.ref, l.at + i * l.size)); return o; }
+inline std::vector<Obj> Obj::entries(uint32_t name) const {
+    Member m; std::vector<Obj> o; if (!find(name, m)) return o;
+    const uint16_t t = File::Base(m.type); const size_t at = pos + m.offset; size_t p;
+    if (t != 0x71 && t != 0x75) return o;
+    const File::Block* b = f->Ref(f->get<uint64_t>(at + 8), p); const Struct* x = b ? f->Find(b->type) : nullptr; if (!x) return o;
+    if (t == 0x71) { for (size_t i = 0, n = f->get<uint16_t>(at + 16); i < n; i++) o.push_back({f, x, p + i * x->size}); return o; }
+    Member control, slots; const Obj group{f, x, p}; if (!group.find(0xB8794C89, control) || !group.find(0x93C495AF, slots) || slots.index >= x->count) return o;
+    const Struct* e = f->Find(x->at(slots.index).ref); if (!e) return o;
+    for (uint32_t g = 0, n = f->get<uint32_t>(at); g < n; g++) for (int i = 0; i < 16; i++)
+        if (!(f->get<uint8_t>(p + g * (size_t)x->size + control.offset + i) & 0x80)) o.push_back({f, e, p + g * (size_t)x->size + slots.offset + i * (size_t)e->size});
+    return o;
+}
 
 } // namespace pres

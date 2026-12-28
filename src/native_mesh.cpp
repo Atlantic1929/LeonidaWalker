@@ -79,6 +79,20 @@ struct Geometry {
         Positions();
     }
     size_t size() const { return pos.size() / 3; }
+    // eight joints and weights a vertex, from two pairs of streams
+    void Skin(size_t bones, std::vector<uint16_t>& j, std::vector<uint8_t>& w) const {
+        if (replaced || count != size() || !bones) return; j.assign(count * 8, 0); w.assign(count * 8, 0); bool any = false;
+        for (int set = 0; set < 2; set++) {
+            const int is = 20 + set, ws = 16 + set; if (!r.u8(format + 0xD0 + is) || !r.u8(format + 0xD0 + ws)) continue; const int f = r.u8(format + 0x104 + is), step = Width(f); if (r.u8(format + 0x104 + ws) != 0x1C) continue;
+            const int each = f == 0x1E ? 1 : f == 0x0A || f == 0x0C ? 2 : f == 0x02 || f == 0x03 ? 4 : 0; if (!each) continue; any = true;
+            const uint8_t *p = r.data.data() + vertices + r.u32(format + 4 * is), *q = r.data.data() + vertices + r.u32(format + 4 * ws);
+            for (size_t i = 0; i < count; i++) for (int k = 0; k < 4; k++) {
+                const uint8_t* v = p + i * step + k * each; const uint32_t b = each == 1 ? *v : (v[0] | v[1] << 8) & 0xFFF;       // above the 12 bits: marks, and in heads another number
+                const size_t o = i * 8 + set * 4 + k; w[o] = q[i * 4 + k]; j[o] = (uint16_t)b; if (b >= bones) j[o] = 0, w[o] = 0;
+            }
+        }
+        if (!any) j.clear(), w.clear();
+    }
     size_t triangles() const { return idx.size() / 3; }
 
     // the stream of a slot if it has one value a vertex, else null (as the callers want it)
@@ -829,6 +843,35 @@ int raw::Lods(const Resource& r, int version) {
 }
 std::vector<std::pair<std::vector<float>, std::vector<int>>> raw::VertexSets(const Resource& r) {
     std::vector<std::pair<std::vector<float>, std::vector<int>>> o; for (size_t b : r.array(0x10)) if (b != None) { Geometry g(r); g.Vertices(b); std::vector<int> s; for (int i = 0; i < 52; i++) if (r.u8(g.format + 0xD0 + i)) s.push_back(i); o.push_back({std::move(g.pos), std::move(s)}); } return o;
+}
+std::vector<raw::Bone> raw::Bones(const Resource& r, size_t d) {
+    std::vector<Bone> out; std::vector<size_t> all = {r.deref(d + 0x18)}; if (const size_t more = r.deref(d + 0xA0); more != None) for (int i = 0, n = r.u16(d + 0x9C); i < n; i++) all.push_back(r.deref(more + i * 8));
+    for (size_t s : all) if (s != None) {
+        const int n = r.u16(s + 0x6C), first = (int)out.size(); if (!n) continue; const size_t rec = r.must(s + 0x28), local = r.must(s + 0x38), up = r.must(s + 0x40);
+        for (int i = 0; i < n; i++) {
+            Bone b; const size_t at = rec + i * 80; b.hash = r.u32(at + 0x1C); b.attach = r.u32(at + 0x2C); const uint16_t p = r.u16(up + i * 2); b.parent = p == 0xFFFF ? -1 : first + p;
+            if (size_t t = r.deref(at + 0x30); t != None) for (char c; b.name.size() < 100 && (c = (char)r.u8(t)) != 0; t++) b.name += isalnum((unsigned char)c) || c == '_' ? c : '_'; if (b.name.empty()) b.name = "bone_" + std::to_string(b.hash);
+            for (int k = 0; k < 16; k++) b.local[k] = k % 4 == 3 ? (k == 15 ? 1.0f : 0.0f) : r.f32(local + i * 64 + k * 4); out.push_back(std::move(b));
+        }
+    }
+    return out;
+}
+std::vector<raw::Worn> raw::Wearable(const Resource& r, std::vector<Bone>* bones) {
+    std::vector<raw::Worn> out;
+    for (size_t d : r.array(0x30)) if (d != None) {
+        const auto levels = NativeMeshes::Impl::Levels(r, d); if (levels.empty()) continue;
+        for (auto& ref : levels.begin()->second) {
+            Geometry g(r, ref.geometry); raw::Worn w; const size_t n = g.size();
+            auto take = [&](int slot, int k, std::vector<float>& o) { if (const Stream* s = g.get(slot); s && s->k >= k) { o.reserve(n * k); for (size_t i = 0; i < n; i++) o.insert(o.end(), &s->v[i * s->k], &s->v[i * s->k] + k); } };
+            take(NORMAL, 3, w.nrm); take(UV0, 2, w.uv); take(UV1, 2, w.uv1);
+            if (w.nrm.empty()) w.nrm = SmoothNormals(g.pos, g.idx); if (w.uv.empty()) w.uv.assign(n * 2, 0.0f); if (w.uv1.empty()) w.uv1 = w.uv;
+            const Shader s(r, d, ref.model, ref.index); w.shader = s.hash; w.tex = s.tex; if (bones) if (const size_t list = r.deref(ref.model + 0x28); list != None) { const int k = r.u16(ref.model + 0x14); for (int i = 0; i < k; i++) w.bones.push_back(r.u32(list + i * 4)); g.Skin(k, w.joints, w.weights); }
+            w.pos = std::move(g.pos); w.idx = std::move(g.idx); out.push_back(std::move(w));
+        }
+        if (bones) try { *bones = Bones(r, d); } catch (...) {}      // it can still be looked at
+        break;
+    }
+    return out;
 }
 std::vector<float> raw::Normals(const std::vector<float>& p, const std::vector<uint32_t>& i) { return SmoothNormals(p, i); }
 

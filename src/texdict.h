@@ -10,6 +10,8 @@ struct Picture { int width = 0, height = 0; std::vector<uint8_t> rgba; };
 std::vector<Texture> List(const std::vector<uint8_t>& d, uint32_t system);
 // one size of one slice (3d: all its slices one after the other), rows without gaps
 std::vector<uint8_t> Read(const std::vector<uint8_t>& d, const Texture& t, int slice = 0, int level = 0);
+// the same for pixels without a dictionary (one level): w x h x d values of so many bytes; thick: the tiling of 3d textures
+std::vector<uint8_t> Rows(const uint8_t* p, size_t n, int w, int h, int d, int bytes, bool thick);
 Picture Show(const std::vector<uint8_t>& d, const Texture& t);        // the largest size of the first slice
 Picture ShowFile(const std::vector<uint8_t>& d);                      // a DDS or PNG file
 }

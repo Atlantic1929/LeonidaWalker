@@ -298,7 +298,7 @@ texture t28). The toolbar has a time slider and the weathers.
   weather's own numbers (`High_Level_Vars`), the camera's height / 5000 m, and masks over the map (`skyPollution.g`: the city's air, `nightLighting.g`: its lamps).
   Where a mask lies is said by `data/data/weathermaps`, which is encrypted: `data/weathermaps.bin` (`tools/make_weathermaps.py`) has its numbers. While the camera moves
   the sky is computed again on two threads whenever a setting changed by 2 %.
-- **Not done:** rain, the weathers' colour gradient and colour temperature (`postfx_*`), box modifiers of map areas, the weathers' second region (URBAN: where the game uses it is
+- **Not done:** box modifiers of map areas, the weathers' second region (URBAN: where the game uses it is
   not known). Missions' and cutscenes' are left out on purpose.
 - The Model tab keeps the plain studio light (rooms too while their lamps are not loaded or switched off). Testing: `TTPF_HOUR`, `TTPF_WEATHER`; `--shots` takes hour and weather number as 10th and 11th value;
   `tools/shots/shots.sh` renders the eight test cameras.
@@ -315,7 +315,14 @@ texture t28). The toolbar has a time slider and the weathers.
 - **Picture:** half resolution, joined with the frames before. About 4 ms on an RTX 4070 Laptop at 2560 x 1440. Drift by the weather's wind, stopped with `TTPF_TIME`; `TTPF_CLOUDS=0` leaves them out.
 - **Films:** `TTPF_FILM=12` with `--shots` takes each camera of the list as the next picture of a film of 12 a second, without text; time stands still while something loads.
 - **Stand-ins:** the size of the cache (128 x 128 x 32), step lengths, the wind's speed (the middle of the weather's range) and that the planet curves away under the camera.
-- **Not done:** cirrus, rain shafts, the city's light on the clouds at night, the change from one weather to another.
+- **Cirrus** (`Cirrus`, after `ps_sky_paraboloid_reflection`): one picture (`0x9c2b9948`) seen on a sphere 8 km up: red and green are two kinds of shapes, blue says which of them is
+  where, `local_atmosphere_cloud_cirrus_density_x/y` how much of each. A thin veil lies towards the horizon (`cirrostratus_*`). Tiles: `misc.fog.cirrus_*scale` x 0.00002 per metre. Drawn
+  behind the other clouds, also in mirrors and in the sky's light. `TTPF_CIRRUS=0`: none.
+- **The city's light** (`City`, after `CS_Gather`): picture `0x3884dde1` has the map's lamps from above, its place is in `visualsettings.dat` (`misc.fog.light_pollution.bounds_*`). A cloud
+  takes its light from a circle on the ground as wide as it is high (`cone`), less with height (`height_top`). `MODULE_lightPollution` sets the strength. The light scattered often
+  gets it from below too (`CS_CloudMultiScatteringCache`). `TTPF_CITY=0`: none. Both together: 0.3 ms on a 4070 Laptop.
+- **Stand-ins there:** the cirrus goes with the wind near the ground (the game has the wind at its height); which picture the light from below is read from (taken for the same one, level 5).
+- **Not done:** the city's light in the haze under the clouds, rain seen far off, the change from one weather to another.
 
 ### Lamps
 `tools/python_reference/openvi_lights.py` finds every lamp once (about 6 minutes, 10 to 12 processes; kept in `~/.cache/openvi/world/lights.npz`): 363,981 lights, 101,526
@@ -334,10 +341,75 @@ of them in rooms, and 172,233 bulbs. Without that file the map opens first and t
 
 Cost (4070 Laptop, 22:00): 22 -> 17 fps over a street, 24 -> 20 in a room; no difference in a fast flight.
 
-Stand-ins and gaps: no glow (bloom) around lamps; sign strengths are held to 2,000 cd/m2; light off a room's walls (the game has probes) and daylight in rooms are rough shares; lamps cast no shadows; their thrown pictures, animated and
-flickering lamps, lightmapped far windows (`standard_emissive_lightmap*`) and the game's distant-light sprites are not drawn; big street lamps light the ground up to
+Stand-ins and gaps: sign strengths are held to 2,000 cd/m2; light off a room's walls (the game has probes) and daylight in rooms are rough shares; lamps cast no shadows; their thrown pictures, animated and
+flickering lamps, lightmapped far windows (`standard_emissive_lightmap*`) are not drawn; big street lamps light the ground up to
 600 m instead; water, wires and far plant pictures take no lamp light; `EXP_*` exposure curves only count in the game's key-value mode, which its settings leave off.
 Testing: `TTPF_HOUR=22`, `TTPF_LAMPS=0`.
+
+**Lamps seen from far** (`WorldView::DrawFarLamps`, after `VS_DistantLights3d` / `PS_DistantLights`): the maps hold a table of them (`pres.v73`, member `0xb0199551`: place, colour, strength,
+class, blinking), 294,754 in all, kept in `native_all.far`. The colour's fourth byte numbers one of 255 directions (heights evenly from top to bottom, around by the number's bits turned about; 255: all round).
+- Every lamp is a dot of the same size on screen (`distantlights.lightScreenCoverage`; texture `0xb660425c`, squared). Strength x 20 x its projected size (`lightWorldArea`) x exp(-0.0007 x depth);
+  it twinkles with noise `0xdfe89cd3`. Small, medium and large ones fade in over 30 - 37, 37 - 100 and 70 - 150 m and are seen up to 3, 6.5 and 10 km (`lodlight.distant.*`).
+- **Blinking**: `0x9c2fad0e` (colour) and `0x3a1fbda0` (strength), twelve rows a pattern, 30 columns a second x speed. Patterns 0 to 7 are steady.
+- As in the game, tubes, type 32 and those with the first flag set are left out. They are lit into a picture of their own, then added to the scene before the clouds. 0.9 ms. `TTPF_FAR=0`: none.
+- **Stand-ins:** the table has no hours, they come from the lamp at the same place (202,130 found, the rest burn all night); the last 5 % of the range fade out; the haze is the viewer's own.
+  The groups that switch lamps are taken as on. Water does not mirror the dots.
+
+### The finished picture
+
+`src/grade.h`, from `PS_Composite` and the code that fills its constants. The steps are part of every shader that writes a finished colour, before the
+8-bit picture, so nothing bands.
+
+- **Gradient**: the picture is multiplied by one colour at its top, one in the middle (`postfx_grad_midpoint`) and one at the bottom
+  (`postfx_grad_*_col_*` x `_mult`): lerp(lerp(top, middle, y / m), lerp(middle, bottom, (y - m) / (1 - m)), y). On a sunny noon the sky gets about half
+  and the ground 1.5 times, at dawn it is the other way round, at night the sky is held down. Its left / centre / right colours are 1 in every weather.
+- **Tone curve**: `Tonemapping.*`; its E goes from 0.01 to 0 between 2^-5 and 2^-2.5 of exposure, that is at night.
+- **Night sight**: up to 15 % of a grey-blue picture (`postfx_scotopic_*`) where it is darker than about 0.04 cd/m2.
+- **Does nothing in the game's files**: white balance (6500 K, off), colour grading, ACES, contrast. The colour temperature of a weather
+  (`color_temperature_target`) only feeds the white balance with share 0, and the tables `Weather_LUT_T._H.` are named in the program but not in
+  `lutpostfx_hdr`. The vignette is white in every weather (the default is black); how white is laid over the picture was not followed to the end, it is left out.
+- The sky is a little green about 6:30 to 7:30: the game colours the sun of the sky yellow then (`sky_scattering_sun_col` 1, 0.89, 0.57).
+- **Bloom** (`src/bloom.cpp`; `PS_DownSampleBloomFilter`, `PS_UpSampleBloomFilterBlend`): the picture is halved eight times (13 taps), then blended back up
+  (9 taps), so that the half size picture is the mean of all eight, weighted by `bloom.airy.weight2` .. `weight256` in `visualsettings.dat`. `postfx_intensity_bloom`
+  (0.15) of it is added after the gradient, before the tone curve. The luminance filter is 0 in every weather and left out; so is the noise the game moves its lookup by.
+  For it the shaders write 16 bits: what is above the curve's white (11.2) is kept from 2 up (`Over` in `grade.h`). About 0.4 ms of GPU time at 2184 x 1392.
+- **Sun's disc**: the sun's lux x `sky_scattering_sun_disk_intensity_multiplier` (256, 32 in the evening) x the air. The unit is read from the name; the step that
+  draws the disc was not found. The moon's disc is a stand-in.
+- With ray traced shadows the bloom is that of the picture before the shadows: sunlit ground that turns out to be in shadow still counts.
+- **Not done**: the exposure of each pixel, which moves by up to a fifth towards that of its surroundings (`postfx_exposure_localized_*`). The surroundings are the third
+  bloom picture after the way back up (an eighth of the size); how its share is worked out was not found, and by day the exposure here is a stand-in to begin with.
+
+### Rain
+`src/rain.cpp` (drops), `Soak` / `Rings` / `PastMirror` in `src/world_view.cpp` (wet ground), `DrawRoofs` (what the drops land on).
+- **Which weathers:** those with a `Rain` value in `weather.xml`, and those the game never uses without a rain modifier (the tropical storm: heavy rain). How heavy:
+  `gpu_fx_heaviness`, set by the weather's own `Rain_Heaviness` (shower 0.2, rain 0.4, thunderstorm 0.6, hurricane 1). Drizzle has 0: wet ground, no drops.
+- **Drops:** numbers of `data/data/weatherparticles` (item `e947723d`), written into `rain.cpp` because the file is encrypted. Up to 30 drops a millisecond, 16384 at once, strewn
+  over a box 20 m deep before the camera; 3 to 7.5 m/s; about 2 x 3 mm, drawn out up to 90 times by their speed; carried by the weather's wind x 0.75 x `Wind_Strength`. Textures: atlas
+  ids `ade7e1c978ebcb5a` (drops), `da9849e185cd8c46`, `48e7e507e940239e` (crowns), `91a5fccc90dc6ea2` (spray).
+- **Roofs:** everything solid within 32 m is drawn from above into a 1024 x 1024 picture of heights, again after 30 frames or 6 m. A drop ends there and splashes, so rooms stay dry.
+- **Wet ground** (`PS_TiledWeathering`, WET): water darkens what is porous (rough and not metallic) to between 0.35 and 0.65 of its colour and lies on it as a second, smooth surface.
+  Steep faces stay dry. **Puddles** (`PS_PuddleDetect`): on level ground, where the map `puddle_control` and `perlinnoise` say. Their rings follow `PS_Ripple`.
+- **Stand-ins:** the scale of the noise in puddles, the relief under the water, when and where a ring starts, how see-through a drop is. Puddles mirror the last picture; what is
+  not on it is mirrored as sky. The ground counts as soaked as soon as such a weather is chosen, and as dry when it is left.
+- **Not done:** hail stones, rain seen far off as fog, drops running down things near by (`droplet`), puddles painted on the vertices.
+
+`TTPF_RAIN=0`: none (also "Rain" in the tool bar); another number: rain that heavy in any weather.
+
+### Ambient occlusion
+
+`src/ao.cpp`, after `CS_ScreenSpaceBentCones` and the part of `CS_FinalGather` that uses it. The numbers are `gi.bent_cones.*` in `visualsettings.dat`.
+
+- For every pixel the depth is searched along two lines at right angles, two samples to each side. The reach is a part of the screen's height (`falloff` 0.03), at most
+  64 pixels near by. What is much nearer or farther than the pixel counts less (`thin_occluder_compensation`). What stays open is a cone: its middle direction times its width.
+- The width, averaged with the four pixels around, is raised to the power of 3 outdoors, 3 to 2 in rooms (`length_curve_*`), and counts for 0.97 (`contribution`). The light of the
+  sky and the ground is gathered in that cone only, around a normal bent towards the open side. Lamps, the sun and mirrors are not touched.
+- Drawn after decals and before water. The shaders write the sky's part of the light and the normal to two more targets for it; the picture is multiplied by what is left.
+- **Different from the game**: it takes two lines a frame and lets the frames average out; here sixteen lines are taken at once. 3 to 4 ms of GPU time at 2184 x 1392
+  (RTX 4070 laptop), about 100 MB. Its blue noise is replaced by interleaved gradient noise.
+- **Not done**: the radius for hair, the length curves for vegetation, occlusion of reflections (`specular_occlusion_*`; where it is applied was not found). The game's rays
+  also darken by what is off the screen; that part (its irradiance cache) does not exist here. Rooms seen from outside use the outdoor curve.
+
+`TTPF_AO=0`: no occlusion (also "Occlusion" in the tool bar). `TTPF_BLOOM=0`: no bloom. `TTPF_GRADE=0` leaves the gradient and the night sight out.
 
 ### Grass
 
@@ -561,6 +633,64 @@ stand-ins, and for signs the texts the map puts on the model or your own text. T
 - `--model <name|path> [--model-lod N] [--model-cam yaw,pitch,dist[,x,y,z]] [--sign "A|B"] [--model-standins]`,
   with `--capture` as usual. Testing aid: `TTPF_TO_MODEL=1` with `--rpf9-open ... --rpf9-tab 3d` presses the button.
 
+### Clothes
+
+`src/clothes_data.cpp` reads, `src/clothes.cpp` dresses, draws and saves. Command line: `--clothes [lucia|jason|<kit file>]`,
+`--clothes-outfit <n>`, `--clothes-wear <model>[#colour],...` (for hair the colour's name, e.g. `#Blonde_Golden_000`), `--clothes-cam yaw,pitch,distance,x,y,z`, `--clothes-save <file.glb>`.
+
+- **Kits** (`character_kits_streamed`, version 113, 2,715 files): a garment, head or hair with its category, cloth, palette and
+  "states" (hood up, tucked in, open ...). A state names a model, a colour map and a normal map; each that is missing comes from the
+  parent kit on its own. Outfits are lists of kits (or of other outfits) with a state. The list of all kits is kept in `clothes.bin`
+  beside the world's index and made again when the game's files change.
+- **Models** (`metapeds_*`, version 4) share one body space and line up without a skeleton. Watches do not: they are kept about
+  the bone `Watch_Root` at (0, 0, -1), and their own bone `Watch_L_Wrist` says where on the wrist that bone goes. The generic head stands for the person's own.
+- **Tints:** a colour map can be coded: green is the place in a row of 256 colours, red and blue blend between three such rows (the kit's bytes, 255:
+  none): `lerp(lerp(P(g, t0), P(g, t1), r), P(g, t2), b)`, from `PS_DeferredPedTextured_*_Tint`. The tables (64 x 256, sRGB) are in the
+  dictionary `textures/textures/graphics/graphics` under the kit's palette hash; a kit without one has its parent's.
+- **Bones** (`src/rig.cpp`): the skeleton of grown people is in `metaped_fragments/ambient_malebody` and `ambient_femalebody` (560 and 596 bones). A garment has
+  more of its own: one skeleton at drawable +0x18, others in the list at +0xA0 (count: u16 at +0x9C). A bone's record (80 bytes) has its
+  hash at +0x1C, the bone of the main skeleton it hangs on at +0x2C, its name at +0x30. The vertices point into the model's list of
+  bone hashes (model +0x28, count +0x14): slots 20 and 21 (lowest 12 bits), weights in 16 and 17.
+- **Cloth** (`pedgarmentpresets_v2`, a plain PSIN file): an id map (`trunc(r * 63)`, at most 7) picks one of eight slots. Each has a
+  weave (height in green), yarn colours and four patterns or one print, on UV1. Values are applied in the order defaults, weave, fabric,
+  garment. The defaults are the game's, written into the code (their file is encrypted). A yarn colour becomes three tones:
+  (H, S, 0.1 V), itself, (H, 0.55 S, 0.55 V + 0.45), chosen by the weave's height. The mask map's red times the *first* value of
+  `8dffd2cd` blends in the second yarn, green darkens, blue wears. Dirt, sweat and water are left out.
+- **Saving:** the same shader draws into the UV0 square (2048 x 2048, all repeats of the map), the edges are spread by 12 texels, and
+  positions turn to Y up. All that is saved shares one skeleton (what is used, its parents and every `SKEL_` bone), at rest, with up to eight
+  weights a vertex. Strands take the weights of the nearest vertex of the head. About 2 % of the garments name a few bones no file here
+  has: their weight goes to the vertex' other bones, or to the nearest `SKEL_` bone.
+
+- **Hair** (`src/hair.cpp`; hair, beards, brows, lashes) is strands. `characters_secondary_motion_asset_map` (version 110) lists the strand
+  files of a model (`characters_secondary_motion/#<hash>`, version 88). A file has a small mesh of the scalp, a guide line per vertex
+  (up to 64 points) and what the shaders need to grow the rest; its layout was read from the game's compute shaders. Strands stand
+  alone (evenly in a triangle, their guide mixed from its three) or in locks (a disc around the lock's line, narrowing to the tip). Then
+  come random lengths, frizz, curl, and a curl path turned about the strand. All of it is done once, at rest, on the loading threads.
+  They are drawn as ribbons that face the camera, at least a pixel wide and thinned by the samples they cover.
+- **Hair colours**: sixteen steps from root to tip for each of four kinds of strand, named by the outfit (tag `b28c2b3f`: category, colour) or
+  the hair (`f7b14eb8`). These tables are encrypted: `data/hair.bin` (`tools/make_hair.py`) has their numbers. Make it again after a game update.
+- **Shaved patterns and highlights:** a kit can name a map of lengths (tag `81e331b5`) and one of kinds of strand (`2cd31b46`), and the colours that go with it
+  (`3938f375`). A strand is cut at `lo + (hi - lo) x green` at its root's place on the map (`CS_InterpolateStrands`; places at block +0x08, lo and hi at
+  header +0xEC and +0xEE of the strand file); the four channels of the other map are the chances of the four kinds. The lists of preset to texture are encrypted too and are in `data/hair.bin`.
+- **Pictures in the list** are drawn by the program from the pieces themselves, in their first colour (576 x 576, averaged down to 192), those
+  in sight first, then the rows next to them, then the rest of the list a few at a time (hair only when looked at). They are kept in the
+  cache folder as `clothes_pictures.bin` (a stamp of 256 bytes, then mark, size, key and a JPEG of each) and made again when the game's
+  files change; raise the number in the stamp when the drawing changes. The chosen piece's colours, at the right, are pictures too; for hair each cut
+  and each dye (the strands are grown once for all dyes), on the head of the person. About 1,200 take 11 MB and 45 seconds, once.
+- **Light on hair** is the game's (`TL_PS_PBR_MATERIAL_HAIR`): Chiang's model with four ways of the light (off the strand, through it, with one
+  turn inside, with more), a second and a third, wider round for light that met other strands before, and a factor from the root's normal.
+  Its tables are read from the player's `data/ttdb/graphics/ttdb_graphics.ttpf` (not encrypted): `a08990fd0ae2b38e` (32 x 32 x 32: light's and
+  eye's angle to the strand, roughness; four ways), `325a463e5738bef9` (32 x 64 x 32: around the strand; lower half for the first round,
+  upper half for the later ones), `e928838e4c2cb253` (what is reflected and how long the way inside is), `fd954c597b21d41c` (colour,
+  scattering, roughness: how much of it is seen). Check: a nearly white strand sends back 1.02 of the light it gets, whatever its roughness.
+- **Hair in a GLB** is thin ribbons, at most 25,000 a piece and wider to make up for it, coloured by a small picture.
+
+Not as in the game: hair shades hair by how much of it lies around (the game has shadow maps), the light from all around is the studio's, and its
+mirrored part uses a common approximation instead of the game's table. The hair's material goes by its length where no file names one. The second
+map of kinds some strands blend to towards the tip is not used. Hair under a hat is
+pressed to the hat's inside; how the game does that was not read. The body and what is worn lower down is drawn a little further back instead of hidden by the game's masks. The light is a plain
+studio light. The body always has plain underwear on; animals, children's sizes and lingerie are not listed.
+
 ### Picking in the World view
 
 A right click without dragging selects the object under the cursor: yellow box, and its name, path, placement, LOD
@@ -642,7 +772,7 @@ Building, prop, kerb and road-decal materials, read from the compiled shaders (`
 
 - Water (`water_micro_geom`, 7f3a6aa9): scattering `2c64469d`, extinction `701c8911` (1/1000 per metre); where they are 0, the world
   atlas `textures/textures/waterfogatlas` (512 m tiles). Transmittance exp(-extinction x depth), Fresnel 0.02 + 0.98 (1-c)^5.
-  The waves are an approximation (two noise layers; the game simulates them). Rain wetness is not drawn.
+  The waves are an approximation (two noise layers; the game simulates them).
 - Water in basins (`water_bucket`, 27a48605: rock pools, fountain bowls): no textures; the game sends it through the same water resolve,
   so it is drawn as water with its own scattering, extinction, `ripplebumpiness` (b9470b30) and `ripplescale` (d3cd3e65). In the rock
   waterfall downtown (`ds_07b_vfx_water_01`) the sheet lies only 2 to 7 cm above much of the rock, so it is nearly clear there. Stand-in:
@@ -690,7 +820,7 @@ Building, prop, kerb and road-decal materials, read from the compiled shaders (`
     psize ...) is an evolution 0..1: value = base + sum of (evolved - base) x weight. `LOD` follows the distance (effect + 0xAC, 0xB0); drawn to + 0xA8, fading from + 0xA4.
   - How: birth, movement, size (random between min and max, x the emitter's percent, + stretch x speed), orientation (mode 2 flat, 4 along its way, 10 the emitter's up, 11 facing with its way up) and the 2 x 2
     frames are read from `GpuParticleEmit`, `GpuParticleUpdate`, `PreRenderSprite`, `DrawBatch`. On the processor here (4300 particles: 0.6 ms). Flat ones are projected on what is under them.
-  - Not the game's, or not settled: roughness 0.3 and 2 % reflection for drops (which constant of the rule is which is not known); light is ambient + sun without shadows, lamps do not light them;
+  - Not the game's, or not settled: roughness 0.3 and 2 % reflection for drops (which constant of the rule is which is not known); light is ambient + sun without shadows; lamps as in `ptfx_CS_lightAtlas_Sprite`, but how much goes through a drop is a stand-in;
     wind and the pull of the emitter's matrix (MatrixWeight) are left out; the blurred refraction through drops is left out; the bending of images (UvDistortion) is approximate;
     drops do not collide (Collision), they end at ZCull or with their life; whether the turn of an effect is stored inverted could not be told from the five cases measured (under 2 cm apart).
   - Testing aids: `TTPF_TIME` holds them at one moment, `TTPF_NO_PARTICLES=1`.

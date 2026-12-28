@@ -234,7 +234,7 @@ bool Sky::Update(float hour, int weather, int mod0, int mod1, const float* place
     if (!same) { if (job_.valid()) job_.get(); r_ = Make(now_, hour, 11); made_ = now_; fresh = true; }
     else if (job_.valid()) { if (job_.wait_for(std::chrono::seconds(0)) == std::future_status::ready) { r_ = job_.get(); fresh = true; } }
     else {
-        bool moved = false; for (auto& [k, x] : now_) if (k.compare(0, 22, "local_atmosphere_cloud")) { const float was = made_[k]; moved |= fabsf(x - was) > 0.02f * std::max(fabsf(was), 1e-6f); }
+        bool moved = false; for (auto& [k, x] : now_) if (k.compare(0, 22, "local_atmosphere_cloud") && k.compare(0, 32, "local_atmosphere_light_pollution") && k.find("cirrus") == std::string::npos) { const float was = made_[k]; moved |= fabsf(x - was) > 0.02f * std::max(fabsf(was), 1e-6f); }
         if (moved) { made_ = now_; job_ = std::async(std::launch::async, [v = now_, hour] { return Make(v, hour, 2); }); }
     }
     exposure = r_.exposure; ms = r_.ms; return fresh;
@@ -305,6 +305,7 @@ Sky::Result Sky::Make(const Values& all, float hour, int threads) {
     c_ = {}; c_.cloud[3] = 1; put(skyUp_, sz, exposure);
     {   // 1 km up, where the clouds are
         V3 hi = air.Trans(air.R + 1, dir.z) * ((night ? moonE : sunE) * Sat((dir.z + 0.02f) / 0.04f)); put(high_, hi, exposure);
+        hi = air.Trans(air.R + 8, dir.z) * ((night ? moonE : sunE) * Sat((dir.z + 0.02f) / 0.04f)); put(out.ice, hi, exposure);      // ... and where the ice is
     }
     put(c_.sun, direct, exposure / kPi);
     put(c_.amb[0], a0, exposure); put(c_.amb[1], ax, exposure); put(c_.amb[2], ay, exposure); put(c_.amb[3], az, exposure);
@@ -314,7 +315,8 @@ Sky::Result Sky::Make(const Values& all, float hour, int threads) {
     put(c_.sunDir, sun, 1); c_.sunDir[3] = cosf(at("sky_sun_disc_size", 2) * 0.5f * kPi / 180);
     put(c_.moonDir, moon, 1); c_.moonDir[3] = cosf(at("sky_moon_disc_size", 2) * 0.5f * kPi / 180);
     V3 sd = air.Trans(air.R + eye, std::max(sun.z, -0.02f));
-    put(c_.sunDisc, sd * (1 / std::max({sd.x, sd.y, sd.z, 1e-3f})), 40 * Sat(Lum(sd) * 20)); c_.sunDisc[3] = Sat((-sun.z - 0.06f) / 0.14f);
+    put(c_.sunDisc, sd * sunSky, exposure * at("sky_scattering_sun_disk_intensity_multiplier", 256));      // read as times the sun's lux: the step that draws the disc was not found
+    c_.sunDisc[3] = Sat((-sun.z - 0.06f) / 0.14f);
     put(c_.moonDisc, col("sky_moon_col", {1, 1, 1}) * air.Trans(air.R + eye, std::max(moon.z, -0.02f)), 1.6f * Sat((0.1f - sun.z) / 0.2f));
     light_[0] = dir.x; light_[1] = dir.y; light_[2] = dir.z;
     QueryPerformanceCounter(&q1);

@@ -12,7 +12,7 @@ using json::Value;
 static const char* const kFolder = "common/data/timecycle/";
 // the settings the world view reads (sky.cpp names the same ones; scripts/openvi_timecycle.py has the same list)
 static const char* const kWanted =
-    "light_dir_col_r light_dir_col_g light_dir_col_b light_dir_mult "
+    "light_dir_col_r light_dir_col_g light_dir_col_b light_dir_mult gpu_fx_density gpu_fx_heaviness minimum_wetness maximum_wetness "
     "sky_new_planet_radius sky_new_karman_line sky_new_intensity_multiscattering sky_new_multiscattering_angle_offset "
     "sky_new_multiscattering_extra_boost sky_new_ray_density_scale sky_new_ray_scattering_intensity sky_new_ray_scattering_col_r "
     "sky_new_ray_scattering_col_g sky_new_ray_scattering_col_b sky_new_mie_density_scale sky_new_mie_phase_eccentricity "
@@ -27,7 +27,12 @@ static const char* const kWanted =
     "sky_sun_disc_size sky_moon_disc_size sky_moon_col_r sky_moon_col_g sky_moon_col_b "
     "local_atmosphere_fog_density local_atmosphere_fog_height local_atmosphere_fog_falloff local_atmosphere_haze_phase_anisotropy "
     "local_atmosphere_cloud_height local_atmosphere_cloud_height_top local_atmosphere_cloud_sphere_radius_scale local_atmosphere_cloud_shadow_alpha "
-    "local_atmosphere_cloud_multi_scatter_radiance_scale";
+    "local_atmosphere_cloud_multi_scatter_radiance_scale "
+    "local_atmosphere_cloud_cirrus_density_x local_atmosphere_cloud_cirrus_density_y local_atmosphere_cloud_cirrostratus_density local_atmosphere_cloud_cirrostratus_falloff local_atmosphere_cloud_cirrus_height local_atmosphere_anisotropy_cirrus local_atmosphere_phase_min_cirrus "
+    "local_atmosphere_light_pollution_intensity local_atmosphere_light_pollution_color_r local_atmosphere_light_pollution_color_g local_atmosphere_light_pollution_color_b local_atmosphere_light_pollution_height_bottom local_atmosphere_light_pollution_height_top local_atmosphere_light_pollution_falloff local_atmosphere_light_pollution_cone "
+    "postfx_grad_top_col_r postfx_grad_top_col_g postfx_grad_top_col_b postfx_grad_top_col_mult postfx_grad_middle_col_r postfx_grad_middle_col_g postfx_grad_middle_col_b postfx_grad_middle_col_mult "
+    "postfx_grad_bottom_col_r postfx_grad_bottom_col_g postfx_grad_bottom_col_b postfx_grad_bottom_col_mult postfx_grad_midpoint postfx_intensity_bloom sky_scattering_sun_disk_intensity_multiplier "
+    "postfx_scotopic_col_r postfx_scotopic_col_g postfx_scotopic_col_b postfx_scotopic_blue_shift_intensity postfx_scotopic_weight_scale postfx_scotopic_weight_bias";
 
 static Value Num(double n) { Value v; v.type = Value::Number; v.n = n; return v; }
 static Value Str(std::string s) { Value v; v.type = Value::String; v.s = std::move(s); return v; }
@@ -103,6 +108,20 @@ static Value Masks(rpf9::Archives& files, const std::wstring& names, const Value
     return out;
 }
 
+// Whether it rains in a weather (how much: gpu_fx_heaviness, which its own Rain_Heaviness sets) and how it blows. A few have no rain of their own but are never used without it (the tropical storm): the game adds it
+// with a modifier (tc_mods_weather_modifcations.xml, gpu_fx_heaviness: heavy rain 1, rain 0.5, drizzle 0)
+static std::vector<std::pair<std::string, double>> Rain(const std::string& list, const std::string& name) {
+    std::vector<std::pair<std::string, double>> out; const size_t from = list.find("<weathertypedatas>"); if (from == std::string::npos) return out;
+    size_t a = list.find("<name>" + name + "</name>", from); if (a == std::string::npos) return out; const std::string item = list.substr(a, list.find("</item>", a) - a);
+    auto value = [&](const char* k) { const size_t p = item.find(std::string("<") + k + " value=\""); return p == std::string::npos ? 0.0 : atof(item.c_str() + p + strlen(k) + 9); };
+    const bool own = value("rain") > 0; double least = 1; bool any = false;
+    for (size_t p = from; (p = list.find("<dataname>" + name + "</dataname>", p)) != std::string::npos; p++) {
+        const std::string use = list.substr(p, list.find("</item>", p) - p); const size_t m = use.find("<modprecipitation>w_mod_precip_"); if (m == std::string::npos) continue;
+        const std::string mod = use.substr(m + 18, use.find('<', m + 18) - m - 18); any = true; least = std::min(least, mod.find("heavyrain") != std::string::npos ? 1.0 : mod.find("rain") != std::string::npos ? 0.5 : 0.0);
+    }
+    const bool added = !own && any && least > 0; out = {{"rain.on", own || added ? 1.0 : 0.0}, {"rain.added", added ? least : -1.0}, {"rain.wind", (value("windmin") + value("windmax")) / 2}, {"rain.angle", value("windangle")}}; return out;
+}
+
 Value Weathers(rpf9::Archives& files, const std::wstring& namesFile) {
     std::vector<std::string> wanted; for (std::string w = kWanted; !w.empty();) { const size_t s = w.find(' '); wanted.push_back(w.substr(0, s)); w = s == std::string::npos ? "" : w.substr(s + 1); }
     Value out = Obj(), hours = List(), ease = List(), fields = List(), weathers = List();
@@ -130,6 +149,7 @@ Value Weathers(rpf9::Archives& files, const std::wstring& namesFile) {
         std::string title = n.substr(2); std::replace(title.begin(), title.end(), '_', ' '); if (!title.empty()) title[0] = (char)toupper((unsigned char)title[0]);
         Value vars = Obj(); if (const size_t q = body.find("<High_Level_Vars>"), z = body.find("</High_Level_Vars>"); q != std::string::npos && z != std::string::npos && z > q)
             Elements(body.substr(q, z - q), [&](const std::string& k, const std::string& x) { vars.obj.push_back({Lower(k), Num(atof(x.c_str()))}); });
+        for (auto& [k, x] : Rain(list, n.substr(2))) vars.obj.push_back({k, Num(x)});
         Value w = Obj(); w.obj = {{"name", Str(title)}, {"vars", std::move(vars)}, {"v", std::move(v)}}; weathers.arr.push_back(std::move(w));
     }
     if (weathers.arr.empty()) throw std::runtime_error("no weathers");

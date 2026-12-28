@@ -1,5 +1,6 @@
 // The game's archives: tree, previews, textures and models; the world and the model viewer. The files are read by service.h and native_mesh.h.
 #include "app_common.h"
+#include "clothes.h"
 #include <shellapi.h>
 #include "rt_shadow.h"
 extern std::string g_gpuName, g_apiName;
@@ -126,7 +127,7 @@ struct State {
     // model viewer: one model with the world's materials
     struct ModelRow { std::string name, path; int drawable; };
     struct ModelPart { std::string shader, what, textures; int verts, tris, mask; };
-    WorldView mv; bool mvInit = false, inModel = false;
+    WorldView mv; bool mvInit = false, inModel = false, inClothes = false;
     char mvFind[256] = "", mvText[256] = ""; bool mvAll = false, mvOpenFirst = false, mvFinding = false, mvMore = false; std::string mvFound;
     std::vector<ModelRow> mvRows; ModelRow mvModel{"", "", -1};
     std::vector<ModelPart> mvParts; std::vector<int> mvLods; std::vector<std::string> mvDrawables, mvTexts;
@@ -1043,6 +1044,7 @@ void LoadWorld(bool rebuild) {
         if (r.ok) S.world.SetWaterMap(r.bin.data(), r.bin.size(), (int)r.head["width"].i64(), (int)r.head["height"].i64());
     });
     if (world_index::Lights l; S.world.lamps.empty() && world_index::ReadLights(IndexPaths(), l)) S.world.lamps.Set(l.data.data(), l.data.size(), l.lights, l.cuts);
+    if (std::vector<world_index::Far> f; !S.world.HasFarLamps() && world_index::ReadFar(IndexPaths(), f)) S.world.SetFarLamps(f.data(), f.size(), sizeof f[0]);
     if (world_index::Rooms q; S.world.rooms.empty() && world_index::ReadRooms(IndexPaths(), q) && !q.names.empty()) {
         std::set<uint32_t> want; for (size_t i = 0; i < q.names.size(); i++) if (i % 3 < 2 && q.names[i]) want.insert(q.names[i]);
         std::string list; for (uint32_t h : want) list += (list.empty() ? "" : ",") + std::to_string(h);
@@ -1063,7 +1065,7 @@ void LoadWorld(bool rebuild) {
         });
     }
     };
-    if (S.world.timecycle.names().empty()) FromFiles("timecycle", "regions 3", [](rpf9::Archives& a, const world_index::Paths& p) { return timecycle_files::Weathers(a, p.names); }, [](Reply& r) {
+    if (S.world.timecycle.names().empty()) FromFiles("timecycle", "regions 9", [](rpf9::Archives& a, const world_index::Paths& p) { return timecycle_files::Weathers(a, p.names); }, [](Reply& r) {
         if (!r.ok) return;
         auto& w = S.world; w.timecycle.Load(r.head);
         char want[64] = "Sunny", t[16] = "";
@@ -1507,7 +1509,7 @@ void DrawWorld() {
             ImGui::EndCombo();
         }
         ImGui::EndDisabled();
-        if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) ImGui::SetTooltip("Light, sky colour and haze of one of the game's weathers (no rain is drawn)");
+        if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) ImGui::SetTooltip("Light, sky, clouds, rain and wet ground of one of the game's weathers");
     }
     ImGui::Checkbox("Textured", &w.textured);
     ImGui::SameLine(); ImGui::Checkbox("Wireframe", &w.wire);
@@ -1522,6 +1524,10 @@ void DrawWorld() {
     ImGui::SameLine(); ImGui::Checkbox("Fog", &w.fog);
     ImGui::SameLine(); ImGui::Checkbox("Clouds", &w.cloudsOn);
     if (ImGui::IsItemHovered()) ImGui::SetTooltip("The game's clouds for this weather, with their shadows");
+    ImGui::SameLine(); ImGui::Checkbox("Rain", &w.rainOn);
+    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Falling drops, wet ground and puddles in the weathers that have rain");
+    ImGui::SameLine(); ImGui::Checkbox("Occlusion", &w.aoOn);
+    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Corners and what lies under things get less of the sky's light");
     ImGui::SameLine(); ImGui::Checkbox("Water", &w.water);
     ImGui::SameLine(); ImGui::Checkbox("Decals", &w.decals);
     ImGui::SameLine(); ImGui::Checkbox("Grass", &w.grass);
@@ -2111,6 +2117,7 @@ void DrawSettings() {
     ImGui::EndPopup();
 }
 } // namespace
+std::wstring SaveFileDialog(const std::wstring& def, const wchar_t* filter, const wchar_t* ext) { return SaveDialog(def, filter, ext); }
 
 // ------------------------------------------------------------------ dışa açık
 int Rpf9Screen() { return S.cfg.screen; }
@@ -2178,7 +2185,7 @@ void Rpf9ModelCommandLine(const std::wstring& name, int lod, const std::wstring&
 }
 
 void Rpf9ModelDraw(float h) {
-    S.inWorld = false; S.inModel = true;
+    S.inWorld = S.inClothes = false; S.inModel = true;
     if (!S.mvInit) {                     // before the answers are taken: its answer may bring a mesh
         S.mv.Init(g_dev, g_ctx); S.mvInit = true;
         S.mv.orbit = true; S.mv.allowRt = S.mv.rtShadows = false; S.mv.fog = S.mv.water = S.mv.grass = false;
@@ -2196,8 +2203,15 @@ void Rpf9ModelDraw(float h) {
     DrawSettings();
 }
 
+void Rpf9ClothesDraw(float h) {
+    S.inWorld = S.inModel = false; S.inClothes = true;
+    Rpf9Frame();
+    clothes::Draw(h, S.meshes, IndexPaths());
+    DrawSettings();
+}
+
 void Rpf9WorldDraw(float h) {
-    S.inModel = false;
+    S.inModel = S.inClothes = false;
     S.inWorld = true;
     Rpf9Frame();
     float rightW = 340, sp = ImGui::GetStyle().ItemSpacing.x;
@@ -2216,7 +2230,7 @@ void Rpf9WorldDraw(float h) {
 }
 
 void Rpf9Draw(float h) {
-    S.inWorld = S.inModel = false;
+    S.inWorld = S.inModel = S.inClothes = false;
     Rpf9Frame();
     float leftW = 400, rightW = 300, sp = ImGui::GetStyle().ItemSpacing.x;
     ImGui::BeginChild("r9left", ImVec2(leftW, h), ImGuiChildFlags_Borders);
@@ -2317,13 +2331,14 @@ std::wstring Rpf9Lapse() {
 }
 
 bool Rpf9Busy() {
-    return !S.started || (S.files && S.files->busy()) || S.pv.loading || S.meshLoading || S.texLoading || !S.cmdOpen.empty() ||
+    return (S.inClothes && clothes::Busy()) || !S.started || (S.files && S.files->busy()) || S.pv.loading || S.meshLoading || S.texLoading || !S.cmdOpen.empty() ||
            (S.tab == T_3D && S.mesh.shade == SHADE_TEXTURED && !S.mesh.empty() && atlas::Busy()) || S.worldAuto || !S.fromFiles.empty() ||
            (S.inModel && (S.mvAuto || S.mvFinding || S.mvLoading || (S.mv.textured && atlas::Busy()))) ||
            (S.inWorld && (S.world.pickAt[0] >= 0 || S.worldLoading || S.worldInflight > 0 || (S.world.textured && atlas::Busy())));
 }
 
 void Rpf9Shutdown() {
+    clothes::Shutdown();
     S.worldSteps.stop = true; for (auto& x : S.fromFiles) x.f.wait();
     if (S.worldIndex.valid()) S.worldIndex.wait();
     if (S.worldBuild.valid()) S.worldBuild.wait();

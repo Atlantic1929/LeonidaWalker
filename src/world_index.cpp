@@ -25,7 +25,7 @@
 namespace fs = std::filesystem;
 namespace world_index {
 using pres::Obj; using pres::File;
-constexpr int kVersion = 4;                  // of the files this makes: raise it when they change
+constexpr int kVersion = 6;                  // of the files this makes: raise it when they change
 
 // ---- member names (joaat; the ones in hexadecimal are not known as text)
 enum : uint32_t {
@@ -37,6 +37,7 @@ enum : uint32_t {
     TEXTS = 0xF41297BE, TEXT_LIST = 0xE1C9C164,
     INTERIOR = 0x10506455, SETS = 0x45BCB930, SETS_ON = 0x53DF8649, ROOMS = 0xCD20D7A8, LIMBO = 0xE69E4C84,
     LIGHTS = 0x27922C43, VARIANTS = 0x7AF058F7, LIGHT_LIST = 0x10579DF2, VARIANT = 0x11867B6F,
+    FAR_LAMPS = 0xB0199551, FLAGS = 0x67D26872, CATEGORY = 0x7A5C560D,
     EFFECTS = 0x89AE90E2, EFFECT_LIST = 0x69DFC05E,
 };
 constexpr const char* kTerrain = "/levels/americas/map/terrain/";         // in levels.rpf and, five tiles, in the packs story000 and shared_minigame000
@@ -64,7 +65,9 @@ struct Ent { float pos[3], rot[4], sxy, sz, lod, child; int kids, level, parent,
 struct Inst { uint32_t model; uint64_t arch; float lod; std::vector<float> m; };
 struct Batch { uint32_t model; float lo[3], hi[3], scale[2], lod, start, end, orient; std::vector<uint8_t> raw; };
 struct Text { uint32_t model; float pos[3]; int ent; std::string json; };
+using world_index::Far;
 struct Out {
+    std::vector<Far> far_;
     int version = 0; std::string error; bool other = false;
     std::vector<Arch> arch; std::vector<Interior> inside; std::vector<Lamp> lamps; std::vector<std::pair<uint32_t, int>> dict;
     uint32_t name = 0; std::vector<uint32_t> parents; std::vector<Ent> ents; std::vector<Inst> inst; std::vector<Batch> grass; std::vector<Text> texts;
@@ -162,6 +165,21 @@ static void ReadFile74(const std::string& path, const Obj& root, bool map, Out& 
     }
 }
 
+// The lamps seen from far (LODLightCompiler's table, one of three classes a file): not those whose first flag is set, not tubes (4) and
+// not type 32, as the game leaves them out
+static void ReadFar(const Obj& t, std::vector<Far>& o) {
+    if (!t) return;
+    const pres::List at = t.list(POSITION), rgb = t.list(0x94720DEC), power = t.list(0xEFCD993D), type = t.list(0x1CBBBE30), flags = t.list(FLAGS), speed = t.list(0x699DD4D9), row = t.list(0xFDAFB23B), late = t.list(0xA13C79EF), way = t.list(0x5B92FA4B);
+    if (!at.count || at.size < 12 || rgb.count != at.count || power.count != at.count || rgb.size != 4 || power.size != 4) return;
+    const uint32_t kind = (uint32_t)t.u(CATEGORY); auto whole = [](const pres::List& l, size_t k) { return k < l.count ? (uint32_t)l.f->Whole(l.spec.type, l.spec.ref, l.at + k * l.size) : 0u; };
+    for (size_t k = 0; k < at.count; k++) {
+        const uint32_t w = whole(type, k); if (w == 4 || w == 32 || whole(flags, k) & 1) continue;
+        Far f; memcpy(f.pos, &at.f->d[at.at + k * at.size], 12); f.rgb = rgb.f->get<uint32_t>(rgb.at + k * 4); f.power = power.f->get<float>(power.at + k * 4); f.bits = 0xFFFFFF | std::min(kind, 2u) << 24;
+        f.pace = (whole(speed, k) & 0xFFFF) | whole(late, k) << 16; f.way = (whole(row, k) & 0xFFFF) | whole(way, k) << 16;
+        if (f.power > 0 && std::isfinite(f.pos[0] + f.pos[1] + f.pos[2] + f.power)) o.push_back(f);
+    }
+}
+
 static void ReadFile73(const Obj& root, bool map, const Wants& w, Out& o) {         // map: part of the index; else only interiors and lamps count
     o.name = (uint32_t)root.u(NAME); o.parents = root.hashes(PARENTS);
     for (auto& e : root.objs(ENTITIES)) {
@@ -180,6 +198,7 @@ static void ReadFile73(const Obj& root, bool map, const Wants& w, Out& o) {     
         o.ents.push_back(x);
     }
     if (!map) return;
+    ReadFar(root.sub(FAR_LAMPS), o.far_);
     const Obj inst = root.sub(INSTANCED);
     for (auto& i : inst.objs(BATCHES)) {
         const pres::List l = i.list(RECORDS); if (!l.count || File::Base(l.spec.type) != 5) continue;
@@ -297,6 +316,7 @@ bool ReadLights(const Paths& p, Lights& o) {
     std::ifstream f(fs::path(p.cache) / L"native_all.lights", std::ios::binary); uint64_t n[2]; if (!f.read((char*)n, 16)) return false;
     o.lights = (size_t)n[0]; o.cuts = (size_t)n[1]; return ReadAll(f, o.data, o.lights * kLightRecord + o.cuts * 20);
 }
+bool ReadFar(const Paths& p, std::vector<Far>& o) { std::ifstream f(fs::path(p.cache) / L"native_all.far", std::ios::binary); uint64_t n; return f.read((char*)&n, 8) && ReadAll(f, o, (size_t)n); }
 bool ReadRooms(const Paths& p, Rooms& o) { std::ifstream f(fs::path(p.cache) / L"native_all.rooms", std::ios::binary); uint64_t n; return f.read((char*)&n, 8) && ReadAll(f, o.rows, (size_t)n * 18) && ReadAll(f, o.names, (size_t)n * 3); }
 
 // ============================================================ the build
@@ -392,7 +412,7 @@ Reply Build(const Paths& paths, Progress* progress, int threads) {
     const Wants wants{&interiorIds, &roomIds, &lampIds};
     struct Map { uint32_t name; std::vector<uint32_t> parents; size_t first, count; }; std::vector<Map> list;
     std::vector<Record> recs; recs.reserve(1800000); std::vector<std::pair<int, int>> parent; parent.reserve(1800000);       // parentIndex, which of the parents
-    std::vector<Text> texts; std::vector<Place> places; LightList lights; size_t instances = 0, grassRecords = 0;
+    std::vector<Text> texts; std::vector<Place> places; LightList lights; std::vector<Far> farLamps; size_t instances = 0, grassRecords = 0;
     auto carried = [](const Record& r, const effects::Item& f) { effects::Placed p; memcpy(p.pos, r.pos, 12); memcpy(p.rot, r.rot, 16); p.sxy = r.sxy; p.sz = r.sz; p.model = r.model; p.item = f; return p; };
     struct GrassRow { float lo[3], hi[3], scale[2], start, end, lod, orient; int model; uint32_t count; uint64_t first; }; static_assert(sizeof(GrassRow) == 64); std::vector<GrassRow> grassRows;
     const fs::path base = fs::path(paths.cache) / L"all.bin"; Writer inst(base.wstring() + L".inst"), grass(fs::path(paths.cache) / L"all.grass"); { const uint8_t zero[64] = {}; grass.Put(zero, 64); }
@@ -400,6 +420,7 @@ Reply Build(const Paths& paths, Progress* progress, int threads) {
         step(); if (failed(maps[i], o)) return;
         for (auto& p : o.places) places.push_back(std::move(p));
         if (Starts(maps[i].row->path, "levels/")) Spread(o.lit, lamps, lights);
+        if (Starts(maps[i].row->path, "levels/")) farLamps.insert(farLamps.end(), o.far_.begin(), o.far_.end());
         if (!maps[i].map || o.other) return;
         const size_t first = recs.size(); list.push_back({o.name, std::move(o.parents), first, o.ents.size()});
         for (auto& t : o.texts) { t.ent += (int)first; texts.push_back(std::move(t)); }
@@ -548,6 +569,19 @@ Reply Build(const Paths& paths, Progress* progress, int threads) {
         Writer w(fs::path(paths.cache) / L"native_all.lights"); for (auto& l : lights) for (uint32_t k = 0; k < l.planes; k++) cuts.push_back(l.cut[k]);
         const uint64_t n[2] = {lights.size(), cuts.size()}; w.Put(n, 16); uint32_t first = 0;
         for (auto& l : lights) { Light r = l; r.planes = first << 4 | l.planes; first += l.planes; w.Put(&r, kLightRecord); } w.Put(cuts.data(), cuts.size() * sizeof(Cut)); w.Done();
+    }
+    {   // the lamps seen from far: the table has no hours, they come from the lamp at the same place
+        std::unordered_map<uint64_t, std::vector<uint32_t>> at; auto key = [](int x, int y, int z) { return (uint64_t)(x + (1 << 20)) << 42 | (uint64_t)(y + (1 << 20)) << 21 | (uint64_t)(z + (1 << 20)); };
+        auto cell = [](float v) { return (int)floorf(v * 2); }; for (uint32_t i = 0; i < lights.size(); i++) if (lights[i].inside < 0) at[key(cell(lights[i].pos[0]), cell(lights[i].pos[1]), cell(lights[i].pos[2]))].push_back(i);
+        size_t same = 0; for (auto& f : farLamps) {
+            float best = 0.02f; const Light* l = nullptr; int lo[3], hi[3]; for (int a = 0; a < 3; a++) { lo[a] = cell(f.pos[a] - best); hi[a] = cell(f.pos[a] + best); }
+            for (int x = lo[0]; x <= hi[0]; x++) for (int y = lo[1]; y <= hi[1]; y++) for (int z = lo[2]; z <= hi[2]; z++) if (auto it = at.find(key(x, y, z)); it != at.end()) for (uint32_t i : it->second) {
+                const Light& q = lights[i]; const float d = std::max({fabsf(q.pos[0] - f.pos[0]), fabsf(q.pos[1] - f.pos[1]), fabsf(q.pos[2] - f.pos[2])}); if (d < best) { best = d; l = &q; }
+            }
+            if (l) { same++; f.bits = (f.bits & 0xFF000000) | (l->hours & 0xFFFFFF); }
+        }
+        Writer w(fs::path(paths.cache) / L"native_all.far"); const uint64_t n = farLamps.size(); w.Put(&n, 8); w.Put(farLamps.data(), farLamps.size() * sizeof(Far)); w.Done();
+        say(std::to_string(farLamps.size()) + " lamps seen from far, " + std::to_string(same) + " of them known");
     }
     auto unit = [](V3 v) { const float l = std::max(sqrtf(v.x * v.x + v.y * v.y + v.z * v.z), 1e-6f); return V3{v.x / l, v.y / l, v.z / l}; };
     for (auto& l : lights) if (l.bulb) {

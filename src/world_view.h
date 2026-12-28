@@ -16,8 +16,11 @@
 #include <vector>
 
 #include "clouds.h"
+#include "rain.h"
 #include "sky.h"
 #include "lamps.h"
+#include "ao.h"
+#include "bloom.h"
 #include "effects.h"
 
 struct ID3D11Device;
@@ -215,9 +218,12 @@ public:
     bool decals = true;         // soft-alpha parts blended in a second pass
     bool detail = true;         // close-up detail textures
     size_t bulbFirst = 0; std::vector<uint32_t> bulbs;      // entities bulbFirst.. are lamps' bulbs: colour, a 1 outside, 2 in a room
-    Lamps lamps; bool lampsOn = true;     // street lamps, room lamps, lit signs
+    void SetFarLamps(const void* data, size_t n, size_t stride);      // world_index::Far, once
+    bool HasFarLamps() const { return farSrv_ != nullptr; }
+    Occlusion ao; bool aoOn = true; Bloom bloom; Lamps lamps; bool lampsOn = true;     // street lamps, room lamps, lit signs
     Clouds clouds; bool cloudsOn = true;
     effects::Particles particles; bool particlesOn = true;      // falling and splashing water
+    Rain rain; bool rainOn = true; bool raining() const { return wet_; }
     float exposureNow = 0;      // what the picture is exposed with
     bool interiors = true;      // draw what is inside buildings
     float wear = 0.5f;          // vehicle props: how old they look (the game rolls it for each vehicle)
@@ -300,13 +306,14 @@ private:
     void *lineVs_ = nullptr, *linePs_ = nullptr, *lineLayout_ = nullptr, *lineVb_ = nullptr;
     void *waterVb_ = nullptr, *waterIb_ = nullptr, *waterInst_ = nullptr;
     void *sampler_ = nullptr, *rsSolid_ = nullptr, *rsWire_ = nullptr, *dsState_ = nullptr, *dsLine_ = nullptr;
-    void *blendAlpha_ = nullptr, *rsDecal_ = nullptr, *blendCover_ = nullptr, *blendRelief_ = nullptr, *blendMax_ = nullptr;   // soft-alpha pass (decals)
+    void *blendAlpha_ = nullptr, *blendGlass_ = nullptr, *rsDecal_ = nullptr, *blendCover_ = nullptr, *blendRelief_ = nullptr, *blendMax_ = nullptr;   // soft-alpha pass (decals)
     // ray tracing: depth, resolved colour and resolved direct sunlight are Direct3D 12 textures (rt_shadow)
     bool rtTargets_ = false;
     bool evictDue_ = false;
     void* kindPs_[10] = {};      // [2 x kind + solid]: 1 one texture, 2 two layers, 3 terrain, 4 vertex colours; [0] foliage of kind 1
     void *rtDepthPs_ = nullptr, *rtDepthRtv_ = nullptr, *rtDepthSrv_ = nullptr;
-    void *directMsaa_ = nullptr, *directRtv_ = nullptr, *directRes_ = nullptr;
+    void *directMsaa_ = nullptr, *directRtv_ = nullptr, *directRes_ = nullptr, *directSrv_ = nullptr;
+    void *wideTex_[2] = {}, *wideRtv_[2] = {}, *wideSrv_[2] = {};      // ao.cpp
     std::vector<int> rtPending_;
     // LOD cross-fade (dithered, like GTA): per entity its opacity, the frame it was last chosen to draw, and
     // whether it is in fadeList_ (the entities drawn or still fading out)
@@ -335,8 +342,13 @@ private:
     void* meterPs_ = nullptr;
     void* bulbPs_ = nullptr;                   // a bulb's light through its lamp's glass
     bool cloudy_ = false; Clouds::View cloudView_ = {};
-    void *skyVs_ = nullptr, *skyPs_ = nullptr, *skyCb_ = nullptr, *skyTex_ = nullptr, *skySrv_ = nullptr;
-    void* noise_[2] = {};                     // SetNoise, made when first needed
+    void *skyVs_ = nullptr, *skyPs_ = nullptr, *skyCb_ = nullptr, *gradeCb_ = nullptr, *outRtv_ = nullptr, *skyTex_ = nullptr, *skySrv_ = nullptr;
+    // rain: the heights the drops land on, seen from above (kRoof x kRoof over kRoofSize metres), and the drops' pipeline
+    static constexpr int kRoof = 1024; static constexpr float kRoofSize = 64;
+    bool wet_ = false; float heavy_ = 0, roofAt_[2] = {}, roofNew_[2] = {}, pastVp_[16] = {}; bool past_ = false, roofAsked_ = false; int roofDue_ = 0; std::vector<float> roofZ_; size_t rainCap_ = 0; float roofLow_ = 0, roofLowNew_ = 0;
+    void *roofTex_[2] = {}, *roofDsv_[2] = {}, *roofSrv_[2] = {}, *roofRead_ = nullptr, *roofVs_ = nullptr, *roofCb_ = nullptr, *roofInst_ = nullptr, *rainVs_ = nullptr, *rainPs_ = nullptr, *farVs_ = nullptr, *farPs_ = nullptr, *farJoinPs_ = nullptr, *farBuf_ = nullptr, *farSrv_ = nullptr, *farCb_ = nullptr, *farTex_ = nullptr, *farRtv_ = nullptr, *farTexSrv_ = nullptr, *farAdd_ = nullptr, *rainBuf_ = nullptr, *rainSrv_ = nullptr, *rainCb_ = nullptr; int roofNow_ = 0, roofInstCap_ = 0;
+    void DrawRoofs(const std::vector<int>& above); void ReadRoofs(); void DrawRain(int& draws); void DrawFarLamps(int W, int H, int hour, void* target); size_t farCount_ = 0; int farW_ = 0, farH_ = 0; float sunUp_ = 1;
+    void* noise_[3] = {};                     // SetNoise, made when first needed
     void MakeNoise();
     void *waterPs_ = nullptr, *depthCopy_ = nullptr, *depthSrv_ = nullptr, *sceneTex_ = nullptr, *sceneSrv_ = nullptr;   // water pass
     void* waterMap_[4] = {};                   // SetWaterMap

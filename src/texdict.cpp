@@ -73,6 +73,11 @@ std::vector<uint8_t> Read(const std::vector<uint8_t>& d, const Texture& t, int s
     for (int k = 0; k < l.d; k += s.bd) get(k / s.bd, &o[one * k], std::min(s.bd, l.d - k)); return o;
 }
 
+std::vector<uint8_t> Rows(const uint8_t* p, size_t n, int w, int h, int d, int bytes, bool thick) {
+    const Swizzle s(bytes, thick); size_t slab; const Level l = s.Layout(w, h, thick ? d : 1, 1, slab).at(0); const size_t one = (size_t)w * h * bytes; std::vector<uint8_t> o(one * d);
+    for (int k = 0; k < d; k += s.bd) { const size_t at = k / s.bd * slab + l.offset; if (at > n) throw std::runtime_error("the texture's data ends early"); s.Get(p + at, n - at, l, &o[one * k], std::min(s.bd, d - k)); } return o;
+}
+
 static float Half(uint16_t h) { const int e = h >> 10 & 31, m = h & 1023; const float v = e == 31 ? (m ? NAN : INFINITY) : e ? ldexpf(1024.f + m, e - 25) : ldexpf((float)m, -24); return h >> 15 ? -v : v; }
 static Picture Pixels(const std::vector<uint8_t>& raw, int w, int h, int dxgi) {
     Picture p{w, h, std::vector<uint8_t>((size_t)w * h * 4, 255)}; const size_t n = (size_t)w * h; auto& o = p.rgba; const Format f = Of(dxgi); if (!f.bytes || raw.size() < (size_t)((w + f.block - 1) / f.block) * ((h + f.block - 1) / f.block) * f.bytes) throw std::runtime_error("the texture's data ends early");

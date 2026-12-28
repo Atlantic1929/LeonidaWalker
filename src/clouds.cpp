@@ -1,5 +1,6 @@
 #define NOMINMAX
 #include "clouds.h"
+#include "grade.h"
 
 #include <algorithm>
 #include <cmath>
@@ -24,6 +25,8 @@ cbuffer K : register(b0) {
     float4 kAt01, kAt2b;                 // how far the wind has carried them
     float4 kDrift;                       // ... the map; z, w: extinction, scattering / extinction
     float4 kSize;                        // picture of the clouds, frame, slice
+    float4 kCir, kCirL, kCirAt, kCirMore;    // View::cirrus; its light, w scattered forward; carried by the wind (metres), 1 / metres of what is where and of the shapes; height, least share, there is any
+    float4 kCity, kCityShape, kCityBox;  // the city's light, w there is any; 1 / (top - bottom), -bottom / (top - bottom), falloff, 1 / cone; where on the map its picture lies
 };
 SamplerState wrap : register(s0);
 SamplerState edge : register(s1);
@@ -35,6 +38,8 @@ Texture3D field : register(t4);
 Texture3D multi : register(t5);
 Texture2D skyPic : register(t6);
 Texture2DMS<float> depth : register(t7);
+Texture2D cirrusPic : register(t13);     // two kinds of shapes, and which of them is where
+Texture2D cityPic : register(t14);       // the lamps of the map from above
 RWTexture3D<unorm float4> outField : register(u0);
 RWTexture3D<float4> outMulti : register(u0);
 RWTexture2D<float4> outPic : register(u0);
@@ -101,6 +106,25 @@ float3 SkyOf(float3 d) {
     float v = 1 - sqrt(asin(saturate(d.z)) / 1.5707963);
     return skyPic.SampleLevel(wrap, float2(atan2(d.y, d.x) / 6.2831853, clamp(v, 0.5 / 108, 1 - 0.5 / 108)), 0).rgb * kSunL.w;
 }
+// Light of the city's lamps at a place above it (CS_Gather, local_atmosphere_light_pollution_*): from a circle on the ground as wide as it is high
+float3 CityAt(float2 at, float mip) { return cityPic.SampleLevel(edge, float2(at.x * kCityBox.x + kCityBox.z, at.y * kCityBox.y + kCityBox.w), mip).rgb; }
+float3 City(float3 p, float h) { return CityAt(p.xy, max(log2(max(h, 1) * kCityShape.w) + 1, 0)) * kCity.rgb * pow(saturate(1 - h * kCityShape.x - kCityShape.y), kCityShape.z); }
+// Cirrus and the thin veil of ice on the sky behind everything (ps_sky_paraboloid_reflection)
+float HG(float g, float u) { return (1 - g * g) / pow(max(1 + g * g - 2 * g * u, 1e-5), 1.5); }
+void HazeTo(float3 d, float l, out float3 keep, out float3 add);
+float3 Cirrus(float3 d, float3 sky) {
+    if (d.z <= 0.0005 || kCirMore.z < 0.5) return sky;
+    float up = kCirMore.x - kCam.z; if (up <= 0) return sky;
+    float b = (kShell.x + kCam.z) * d.z, t = up * (2 * kShell.x + kCam.z + kCirMore.x) / (b + sqrt(b * b + up * (2 * kShell.x + kCam.z + kCirMore.x)));
+    float2 p = kCam.xy + d.xy * t + kCirAt.xy; float mip = 4 * saturate((0.2 - d.z) * 5);
+    float which = cirrusPic.SampleLevel(wrap, p * kCirAt.z, mip).b; float2 s = cirrusPic.SampleLevel(wrap, p * kCirAt.w * 2, mip).rg;
+    float c = saturate(s.x * which * kCir.x + s.y * (1 - which) * kCir.y), veil = kCir.z * pow(1 - d.z, kCir.w); c *= c;
+    float u = dot(d, kLight.xyz), g = kCirL.w, one = HG(g, u);
+    float Tv = exp(-veil), Tc = exp(-2.1 * c);                                                   // CloudsHaze, CloudsCirrus in sts_config.xml
+    float3 on = kCirL.rgb * (max(0.0795775 * one, 0.1) * (1 - Tv) + Tv * max(0.0795775 * (one + HG(g * 0.6666667, u) * c), kCirMore.y) * (2 / 2.1) * (1 - Tc)), keep, add;
+    HazeTo(d, min(t, 60000), keep, add);
+    return sky * (1 - keep * (1 - Tv * Tc)) + on * keep;
+}
 float3 SunShare(float s, float phase) { return saturate((s + 0.25) / 0.3) * phase + saturate((s + 0.02) / 0.12) * 0.3183099; }
 
 [numthreads(8, 8, 1)] void MultiCs(uint3 id : SV_DispatchThreadID) {
@@ -121,6 +145,7 @@ float3 SunShare(float s, float phase) { return saturate((s + 0.25) / 0.3) * phas
             L += T * (1 - st) * kDrift.w * kE.rgb * lerp(0.75, 1, Through(q, 4, 2)) * SunShare(s, 0.0795775); T *= st;
         }
         if (d.z > 0) L += SkyOf(d) * max((T - 0.01) / 0.99 - kLight.w, 0) / (1 - kLight.w) * kShell.w;
+        else if (kCity.w > 0.5) L += CityAt(p.xy + d.xy * (lerp(kShell.y, kShell.z, h) / -d.z), 5) * kCity.w * kDrift.w * max((T - 0.01) / 0.99 - kLight.w, 0) / (1 - kLight.w) * kBend.w;
         sum += L / 8;
     }
     outMulti[uint3(id.xy, z)] = float4(sum * kE.w / max(kSunL.w, 1e-20), 1);      // (as the sky picture is exposed)
@@ -142,6 +167,7 @@ float3 SunShare(float s, float phase) { return saturate((s + 0.25) / 0.3) * phas
     outPic[px] = float4(first, n > 0 ? sum / n : 0, od, 1);
 }
 
+)" R"(
 float HazeSum(float z) { return z < kFog.y ? z - kFog.y : kFog.z * (1 - exp((kFog.y - z) / kFog.z)); }
 void HazeTo(float3 d, float l, out float3 keep, out float3 add) {
     float dz = d.z * l, mist = abs(dz) > 0.5 ? (HazeSum(kCam.z + dz) - HazeSum(kCam.z)) / dz : kCam.z < kFog.y ? 1 : exp((kFog.y - kCam.z) / kFog.z);
@@ -171,6 +197,7 @@ float4 March(float3 d, float end, float jitter, int most, out float dist) {
             float lit = Through(p, n, 1);
             float3 m = multi.SampleLevel(wrap, float3((p.xy + kDrift.xy) / 32000 + 0.5, clamp(h, 1 / 64.0, 1 - 1 / 64.0)), 0).rgb * kSunL.w;
             L += v * kDrift.w * (kE.rgb * lit * SunShare(s, ph) + saturate((s + 0.2) / 0.3) * m * lerp(0.75, 1, lit));
+            if (kCity.w > 0.5) L += v * kDrift.w * City(p, HeightOf(p));
             w += v; wd += v * t; T *= st; fine = 12; if (T < 0.01) { T = 0; break; }
         } else fine--;
         t += ds;
@@ -209,36 +236,27 @@ Texture2D<float4> now : register(t8); Texture2D<float4> old : register(t9); Text
 [numthreads(8, 8, 1)] void PanoCs(uint3 id : SV_DispatchThreadID) {
     float k = 1 - (id.y + 0.5) / 108, el = k * k * 1.5707963, az = (id.x + 0.5) / 256 * 6.2831853, dist;
     float3 d = float3(cos(el) * cos(az), cos(el) * sin(az), sin(el)); float4 c = March(d, 1e6, Noise(id.xy), 110, dist);
-    outPic[id.xy] = float4((SkyOf(d) * c.a + c.rgb) / max(kSunL.w, 1e-20), c.a);
+    outPic[id.xy] = float4((Cirrus(d, SkyOf(d)) * c.a + c.rgb) / max(kSunL.w, 1e-20), c.a);
 }
 struct SO { float4 p : SV_POSITION; float2 q : TEXCOORD0; };
 SO Vs(uint id : SV_VertexID) { SO o; o.q = float2(id == 1 ? 3 : -1, id == 2 ? 3 : -1); o.p = float4(o.q, 0, 1); return o; }
 Texture2D scene : register(t12);
-float3 Tone(float3 x) {
-    const float A = 0.22, B = 0.3, C = 0.1, D = 0.2, E = 0.01, F = 0.3, W = 11.2;
-    x = max(x, 0); const float w = (W * (A * W + C * B) + D * E) / (W * (A * W + B) + D * F) - E / F;
-    return pow(saturate(((x * (A * x + C * B) + D * E) / (x * (A * x + B) + D * F) - E / F) / w), 1 / 2.2);
-}
-float3 UnTone(float3 y) {
-    y = pow(saturate(y), 2.2); const float A = 0.22, B = 0.3, C = 0.1, D = 0.2, E = 0.01, F = 0.3, W = 11.2;
-    const float w = (W * (A * W + C * B) + D * E) / (W * (A * W + B) + D * F) - E / F;
-    float3 k = y * w + E / F, a = A * (1 - k), b = B * (C - k), c = D * (E - k * F);
-    return (-b + sqrt(max(b * b - 4 * a * c, 0))) / (2 * a);
-}
+)" GRADE_HLSL R"(
 struct PO { float4 c : SV_Target0; float4 d : SV_Target1; };
 PO Ps(SO i) {
+    GradeAt(i.p.y * grEye.w);
     float2 q = i.p.xy * 0.5 - 0.5, f = frac(q); int2 px = floor(q); float z = depth.Load(int2(i.p.xy), 0), end = z <= 0 ? 60000 : min(ViewW(z) * length(Dir(i.q)), 60000);
     float4 s = 0; float sum = 0;
     for (int k = 0; k < 4; k++) {
         int2 o = int2(k & 1, k >> 1), at = clamp(px + o, 0, int2(kSize.xy) - 1); float w = (o.x ? f.x : 1 - f.x) * (o.y ? f.y : 1 - f.y) + 1e-3;
         w /= 1e-3 + abs(farNow[at].y - end) / max(end, 1); s += now[at] * w; sum += w;
     }
-    s /= sum; if (s.a > 0.9995) discard;
-    float n = Noise(i.p.xy) - 0.5; PO o; o.c = float4(Tone(UnTone(scene.Load(int3(i.p.xy, 0)).rgb) * s.a + s.rgb) + n / 255, 1); o.d = float4(0, 0, 0, s.a); return o;
+    s /= sum; bool high = z <= 0 && kCirMore.z > 0.5; if (s.a > 0.9995 && !high) discard;
+    float n = Noise(i.p.xy) - 0.5; PO o; float3 x = UnFinish(scene.Load(int3(i.p.xy, 0)).rgb); if (high) x = Cirrus(normalize(Dir(i.q)), x); x = x * s.a + s.rgb; o.c = float4(Over(x, Finish(x)) + n / 255, 1); o.d = float4(0, 0, 0, s.a); return o;
 }
 )";
 struct Consts {
-    float layers[4][28]; float shell[4], cam[4], fwd[4], right[4], up[4], pcam[4], pfwd[4], pright[4], pup[4], light[4], e[4], fog[4], ray[4], sun[4], amb[4], noise[4], bend[4], at01[4], at2b[4], drift[4], size[4];
+    float layers[4][28]; float shell[4], cam[4], fwd[4], right[4], up[4], pcam[4], pfwd[4], pright[4], pup[4], light[4], e[4], fog[4], ray[4], sun[4], amb[4], noise[4], bend[4], at01[4], at2b[4], drift[4], size[4], cir[4], cirL[4], cirAt[4], cirMore[4], city[4], cityShape[4], cityBox[4];
 };
 static_assert(sizeof(Clouds::Layer) == 112 && sizeof(Consts) % 16 == 0);
 template <class T> void Drop(T*& p) { if (p) p->Release(); p = nullptr; }
@@ -275,15 +293,19 @@ std::shared_ptr<Clouds::Data> Clouds::Read(rpf9::Archives& files) {
 
     rpf9::Entry en; const auto d = files.Read("textures/textures/graphics/graphics", &en); const auto list = texdict::List(d, en.system);
     std::vector<std::pair<uint32_t, int>> have;
-    auto picture = [&](uint32_t hash) {
+    auto picture = [&](uint32_t hash, bool deep = false) {
         for (auto& h : have) if (h.first == hash) return h.second;
         int at = -1; for (auto& x : list) if (x.hash == hash) {
-            Picture p{x.width, x.height, x.kind == "3d" ? x.depth : 1, x.dxgi, {}}; const int n = x.kind == "3d" ? std::max(1, x.levels - 2) : 1;      // (blocks of 4 x 4 have to fit)
+            Picture p{x.width, x.height, x.kind == "3d" ? x.depth : 1, x.dxgi, {}}; const int n = x.kind == "3d" || deep ? std::max(1, x.levels - 2) : 1;      // (blocks of 4 x 4 have to fit)
             for (int l = 0; l < n; l++) p.levels.push_back(texdict::Read(d, x, 0, l)); at = (int)out->pictures.size(); out->pictures.push_back(std::move(p)); break;
         }
         have.push_back({hash, at}); return at;
     };
     out->profile = picture(0x0e5628eb); out->noise = picture(0x8c026145); if (out->profile < 0 || out->noise < 0) throw std::runtime_error("clouds: textures");
+    out->cirrus = picture(0x9c2b9948, true); out->city = picture(0x3884dde1, true); out->dot = picture(0xb660425c); out->twinkle = picture(0xdfe89cd3, true); out->blink[0] = picture(0x9c2fad0e); out->blink[1] = picture(0x3a1fbda0);
+    const std::string vs = Text(files, "common/data/visualsettings.dat"); auto set = [&](const char* k, float& to) { const size_t p = vs.find(k); if (p != std::string::npos && strchr(" \t", vs[p + strlen(k)])) to = strtof(vs.c_str() + p + strlen(k), nullptr); };
+    set("misc.fog.cirrus_control_scale", out->cirrusTile[0]); set("misc.fog.cirrus_scale", out->cirrusTile[1]); const char* const box[4] = {"min_x", "min_y", "max_x", "max_y"};
+    for (int k = 0; k < 4; k++) set((std::string("misc.fog.light_pollution.bounds_") + box[k]).c_str(), out->cityBox[k]);
     const std::string w = Text(files, "common/data/levels/americas/weather.xml");
     for (size_t p = 0; (p = w.find("<Name>", p)) != std::string::npos;) {
         size_t next = w.find("<Name>", p + 6); if (next == std::string::npos) next = w.size();
@@ -315,7 +337,7 @@ bool Clouds::Make(ID3D11Device* dev) {
         const int unit = p.dxgi >= 70 ? 4 : 1; std::vector<D3D11_SUBRESOURCE_DATA> init; ID3D11ShaderResourceView* v = nullptr;
         for (size_t l = 0; l < p.levels.size(); l++) { const int w = std::max(1, (std::max(1, p.width >> l) + unit - 1) / unit), h = std::max(1, (std::max(1, p.height >> l) + unit - 1) / unit), dd = std::max(1, p.depth >> l); const UINT slice = (UINT)(p.levels[l].size() / dd); init.push_back({p.levels[l].data(), slice / h, slice}); (void)w; }
         if (p.depth > 1) { D3D11_TEXTURE3D_DESC t = {(UINT)p.width, (UINT)p.height, (UINT)p.depth, (UINT)init.size(), (DXGI_FORMAT)p.dxgi, D3D11_USAGE_IMMUTABLE, D3D11_BIND_SHADER_RESOURCE, 0, 0}; ID3D11Texture3D* x = nullptr; if (SUCCEEDED(dev->CreateTexture3D(&t, init.data(), &x))) { dev->CreateShaderResourceView(x, nullptr, &v); x->Release(); } }
-        else { D3D11_TEXTURE2D_DESC t = {}; t.Width = p.width; t.Height = p.height; t.MipLevels = t.ArraySize = 1; t.Format = (DXGI_FORMAT)p.dxgi; t.SampleDesc.Count = 1; t.Usage = D3D11_USAGE_IMMUTABLE; t.BindFlags = D3D11_BIND_SHADER_RESOURCE; ID3D11Texture2D* x = nullptr; if (SUCCEEDED(dev->CreateTexture2D(&t, init.data(), &x))) { dev->CreateShaderResourceView(x, nullptr, &v); x->Release(); } }
+        else { D3D11_TEXTURE2D_DESC t = {}; t.Width = p.width; t.Height = p.height; t.MipLevels = (UINT)init.size(); t.ArraySize = 1; t.Format = (DXGI_FORMAT)p.dxgi; t.SampleDesc.Count = 1; t.Usage = D3D11_USAGE_IMMUTABLE; t.BindFlags = D3D11_BIND_SHADER_RESOURCE; ID3D11Texture2D* x = nullptr; if (SUCCEEDED(dev->CreateTexture2D(&t, init.data(), &x))) { dev->CreateShaderResourceView(x, nullptr, &v); x->Release(); } }
         pic_.push_back(v); ok &= v != nullptr; p.levels.clear(); p.levels.shrink_to_fit();
     }
     auto volume = [&](int w, int d, DXGI_FORMAT f, ID3D11ShaderResourceView** s, ID3D11UnorderedAccessView** u) {
@@ -340,6 +362,12 @@ void Clouds::Constants(ID3D11DeviceContext* ctx, const View& v, int slice) {
     memcpy(c.at01, noiseAt_[0], 16); memcpy(c.at2b, noiseAt_[2], 8); memcpy(c.at2b + 2, bendAt_, 8); memcpy(c.drift, drift_, 8);
     const float s = (d.scatter[0] + d.scatter[1] + d.scatter[2]) / 3, a = (d.absorb[0] + d.absorb[1] + d.absorb[2]) / 3; c.drift[2] = s + a; c.drift[3] = s / std::max(s + a, 1e-6f);
     c.size[0] = (float)w_; c.size[1] = (float)h_; c.size[2] = (float)(frame_ % 1024); c.size[3] = (float)slice;
+    static const bool noCirrus = [] { const char* e = getenv("TTPF_CIRRUS"); return e && *e == '0'; }(), noCity = [] { const char* e = getenv("TTPF_CITY"); return e && *e == '0'; }();      // testing aids
+    memcpy(c.cir, v.cirrus, 16); memcpy(c.cirL, v.cirrusLight, 16); c.cirAt[0] = cirrusAt_[0]; c.cirAt[1] = cirrusAt_[1]; c.cirAt[2] = d.cirrusTile[0] * 2e-5f; c.cirAt[3] = d.cirrusTile[1] * 2e-5f;
+    c.cirMore[0] = v.cirrusHeight; c.cirMore[1] = v.cirrusLeast; c.cirMore[2] = !noCirrus && d.cirrus >= 0 && v.cirrus[0] + v.cirrus[1] + v.cirrus[2] > 0 ? 1.0f : 0.0f;
+    const bool city = !noCity && d.city >= 0 && v.cityLight[0] + v.cityLight[1] + v.cityLight[2] > 0; put(c.city, v.cityLight, city ? 1.0f : 0.0f); const float tall = 1 / std::max(v.cityShape[1] - v.cityShape[0], 0.001f), *b = d.cityBox;
+    c.cityShape[0] = tall; c.cityShape[1] = -v.cityShape[0] * tall; c.cityShape[2] = v.cityShape[2]; c.cityShape[3] = 1 / std::max(v.cityShape[3], 1.0f);
+    c.cityBox[0] = 1 / (b[2] - b[0]); c.cityBox[1] = -1 / (b[3] - b[1]); c.cityBox[2] = -b[0] * c.cityBox[0]; c.cityBox[3] = b[3] / (b[3] - b[1]); c.bend[3] = v.cityGain;
     D3D11_MAPPED_SUBRESOURCE m; if (SUCCEEDED(ctx->Map(cb_, 0, D3D11_MAP_WRITE_DISCARD, 0, &m))) { memcpy(m.pData, &c, sizeof c); ctx->Unmap(cb_, 0); }
 }
 
@@ -360,7 +388,8 @@ void Clouds::Prepare(ID3D11Device* dev, ID3D11DeviceContext* ctx, const std::str
     for (int a = 0; a < 2; a++) {
         drift_[a] = fmodf(drift_[a] - map.wind[a] * dt, 32000); for (int k = 0; k < 3; k++) noiseAt_[k][a] = fmodf(noiseAt_[k][a] - map.wind[a] * data_->speed[k] * dt, data_->scale[k]); bendAt_[a] = fmodf(bendAt_[a] - map.wind[a] * data_->bend[3] * dt, data_->bend[0]);
     }
-    ID3D11SamplerState* smp[2] = {wrap_, clamp_}; ctx->CSSetSamplers(0, 2, smp); ctx->CSSetConstantBuffers(0, 1, &cb_);
+    for (int a = 0; a < 2; a++) cirrusAt_[a] = fmodf(cirrusAt_[a] - map.wind[a] * dt, 1 / (data_->cirrusTile[0] * 2e-5f));
+    ID3D11SamplerState* smp[2] = {wrap_, clamp_}; ctx->CSSetSamplers(0, 2, smp); ctx->CSSetConstantBuffers(0, 1, &cb_); ID3D11ShaderResourceView *none2[2] = {}, *high[2] = {data_->cirrus < 0 ? nullptr : pic_[data_->cirrus], data_->city < 0 ? nullptr : pic_[data_->city]}; ctx->CSSetShaderResources(13, 2, high);
     ID3D11ShaderResourceView* in[7] = {pic_[map.a], pic_[map.b], pic_[data_->profile], pic_[data_->noise], nullptr, nullptr, v.sky}, *none[13] = {}; ID3D11UnorderedAccessView* no[2] = {};
     auto run = [&](ID3D11ComputeShader* cs, ID3D11UnorderedAccessView* out, int slice, int x, int y, int z) {
         Constants(ctx, v, slice); ctx->CSSetShader(cs, nullptr, 0); ctx->CSSetUnorderedAccessViews(0, 1, &out, nullptr); ctx->Dispatch(x, y, z); ctx->CSSetUnorderedAccessViews(0, 1, no, nullptr);
@@ -388,7 +417,7 @@ void Clouds::Prepare(ID3D11Device* dev, ID3D11DeviceContext* ctx, const std::str
         }
     }
     if (all || (frame_ & 3) == 0) { run(panoCs_, panoUav_, 0, 32, 14, 1); if (!asked_) { ctx->CopyResource(panoRead_, panoTex_); asked_ = true; } }
-    ctx->CSSetShaderResources(0, 13, none); frame_++;
+    ctx->CSSetShaderResources(0, 13, none); ctx->CSSetShaderResources(13, 2, none2); frame_++;
 }
 
 bool Clouds::Ambient(float amb[4][4], float& through) const { if (!haveAmb_) return false; memcpy(amb, amb_, sizeof amb_); through = through_; return true; }
@@ -396,15 +425,17 @@ bool Clouds::Ambient(float amb[4][4], float& through) const { if (!haveAmb_) ret
 void Clouds::Draw(ID3D11DeviceContext* ctx, const View& v) {
     if (!data_ || failed_ || map_ < 0 || !nowUav_[0]) return; const Map& map = data_->maps[map_]; const int cur = frame_ & 1, prev = cur ^ 1; ID3D11UnorderedAccessView* no[2] = {}; ID3D11ShaderResourceView* none[13] = {};
     ID3D11SamplerState* smp[2] = {wrap_, clamp_}; ctx->OMSetRenderTargets(0, nullptr, nullptr); ctx->CSSetSamplers(0, 2, smp); ctx->CSSetConstantBuffers(0, 1, &cb_); Constants(ctx, v, 0);
-    ID3D11ShaderResourceView* in[8] = {pic_[map.a], pic_[map.b], pic_[data_->profile], pic_[data_->noise], fieldSrv_, multiSrv_, v.sky, v.depth}; ctx->CSSetShaderResources(0, 8, in);
+    ID3D11ShaderResourceView* in[8] = {pic_[map.a], pic_[map.b], pic_[data_->profile], pic_[data_->noise], fieldSrv_, multiSrv_, v.sky, v.depth}; ctx->CSSetShaderResources(0, 8, in); ID3D11ShaderResourceView *none2[2] = {}, *high[2] = {data_->cirrus < 0 ? nullptr : pic_[data_->cirrus], data_->city < 0 ? nullptr : pic_[data_->city]}; ctx->CSSetShaderResources(13, 2, high);
     ID3D11UnorderedAccessView* out[2] = {nowUav_[0], farUav_[cur]}; ctx->CSSetShader(marchCs_, nullptr, 0); ctx->CSSetUnorderedAccessViews(0, 2, out, nullptr); ctx->Dispatch((w_ + 7) / 8, (h_ + 7) / 8, 1); ctx->CSSetUnorderedAccessViews(0, 2, no, nullptr);
     ID3D11ShaderResourceView* j[4] = {nowSrv_[0], oldSrv_[prev], farSrv_[cur], farSrv_[prev]}; ctx->CSSetShaderResources(8, 4, j); out[0] = oldUav_[cur]; out[1] = nullptr; ctx->CSSetShader(joinCs_, nullptr, 0); ctx->CSSetUnorderedAccessViews(0, 2, out, nullptr);
-    ctx->Dispatch((w_ + 7) / 8, (h_ + 7) / 8, 1); ctx->CSSetUnorderedAccessViews(0, 2, no, nullptr); ctx->CSSetShaderResources(0, 13, none); ctx->CSSetShader(nullptr, nullptr, 0);
+    ctx->Dispatch((w_ + 7) / 8, (h_ + 7) / 8, 1); ctx->CSSetUnorderedAccessViews(0, 2, no, nullptr); ctx->CSSetShaderResources(0, 13, none); ctx->CSSetShaderResources(13, 2, none2); ctx->CSSetShader(nullptr, nullptr, 0);
     history_ = true; memcpy(pcam_, v.cam, 12); memcpy(pf_, v.fwd, 12); memcpy(pr_, v.right, 12); memcpy(pu_, v.up, 12);
     ID3D11RenderTargetView* rt[2] = {v.target, v.direct}; ctx->OMSetRenderTargets(v.direct ? 2 : 1, rt, nullptr); const float bf[4] = {}; ctx->OMSetBlendState(blend_, bf, 0xffffffff); ctx->OMSetDepthStencilState(off_, 0); ctx->RSSetState(raster_);
     ctx->IASetInputLayout(nullptr); ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST); ctx->VSSetShader(vs_, nullptr, 0); ctx->PSSetShader(ps_, nullptr, 0);
     ID3D11Buffer* was = nullptr; ctx->PSGetConstantBuffers(0, 1, &was); ctx->PSSetConstantBuffers(0, 1, &cb_);
-    ID3D11ShaderResourceView *p7[2] = {v.depth, oldSrv_[cur]}, *p10 = farSrv_[cur], *p12 = v.scene; ctx->PSSetShaderResources(7, 2, p7); ctx->PSSetShaderResources(10, 1, &p10); ctx->PSSetShaderResources(12, 1, &p12); ctx->Draw(3, 0);
+    ID3D11ShaderResourceView *p7[2] = {v.depth, oldSrv_[cur]}, *p10 = farSrv_[cur], *p12 = v.scene; ctx->PSSetShaderResources(7, 2, p7); ctx->PSSetShaderResources(10, 1, &p10); ctx->PSSetShaderResources(12, 1, &p12);
+    ID3D11SamplerState* had[2] = {}; ctx->PSGetSamplers(0, 2, had); ctx->PSSetSamplers(0, 2, smp); ID3D11ShaderResourceView* was13 = nullptr; ctx->PSGetShaderResources(13, 1, &was13); ctx->PSSetShaderResources(13, 1, high); ctx->Draw(3, 0);
+    ctx->PSSetSamplers(0, 2, had); for (auto* x : had) if (x) x->Release(); ctx->PSSetShaderResources(13, 1, &was13); if (was13) was13->Release();
     ctx->PSSetShaderResources(7, 6, none); ctx->PSSetConstantBuffers(0, 1, &was); if (was) was->Release(); ctx->OMSetBlendState(nullptr, bf, 0xffffffff);
 }
 

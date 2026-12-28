@@ -23,7 +23,10 @@ public:
         float lampGrid[4];                  // Lamps::Bind; w 1: lamps on
         float more[4];                      // x: exposure now / the one in the sky picture; y: part of the sky's light that gets into rooms
         float cloud[4];                     // z: how much of a cloud's shadow counts (0: no clouds), w: the share of the direct light in the haze
+        float wet[4], roof[4], wet2[4];     // rain: wetness, how soaked the ground is, seconds, height of the rings; roofs: from x, y, 1 / size, 1: known; rings' sharpness, 1: past is, wind x, y
+        float past[16];                     // the last picture's camera
     };
+    float Var(int weather, const char* name, float def) const { if (weather < 0 || weather >= (int)vars_.size()) return def; auto it = vars_[weather].find(name); return it == vars_[weather].end() ? def : it->second; }      // one of the weather's own numbers
     static const int kW = 256, kH = 108;    // the sky picture: azimuth x elevation (finer towards the horizon)
 
     void Load(const json::Value& v);        // timecycle_files::Weathers
@@ -38,6 +41,7 @@ public:
     bool Update(float hour, int weather, int mod0 = -1, int mod1 = -1, const float* place = nullptr);
     float Setting(const char* field, float def) const;      // a setting only the modifiers in force have
     float Get(const char* field, float def) const { auto it = now_.find(field); return it == now_.end() ? def : it->second; }
+    const float* iceLight() const { return r_.ice; }          // ... at 8 km
     const float* highLight() const { return r_.high; }        // direct light among the clouds, exposed
     const float* skyUp() const { return r_.up; }            // light of the sky on level ground, exposed
     static void Studio(Consts& c);
@@ -56,7 +60,7 @@ private:
     int mod_[2] = {-1, -1};
     float hour_ = -1; int weather_ = -1; size_t loaded_ = 0, used_ = 0;
     using Values = std::map<std::string, float>;
-    struct Result { Consts c = {}; std::vector<float> pic; float light[3] = {0.45f, 0.3f, 0.84f}, high[3] = {}, up[3] = {}, exposure = 1, ms = 0; } r_;
+    struct Result { Consts c = {}; std::vector<float> pic; float light[3] = {0.45f, 0.3f, 0.84f}, high[3] = {}, ice[3] = {}, up[3] = {}, exposure = 1, ms = 0; } r_;
     static Result Make(const Values& v, float hour, int threads);
     // a timecycle module: rows of values along its first axis; the other axes choose between the rows
     struct Module { struct Axis { std::string by; float lo = 0, hi = 1; }; std::vector<Axis> axes; std::vector<float> t; std::vector<std::vector<float>> alpha; std::map<std::string, std::vector<std::vector<float>>> v; };

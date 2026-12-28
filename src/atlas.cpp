@@ -491,6 +491,11 @@ void SetSame(const uint64_t* pairs, size_t count) {
 
 bool Has(uint64_t hash) { std::lock_guard<std::mutex> l(mu); return index.count(Kept(hash)) != 0; }
 
+bool Srgb(uint64_t hash) {
+    std::lock_guard<std::mutex> l(mu); auto it = index.find(Kept(hash)); if (it == index.end()) return false;
+    switch (it->second.dxgi) { case 29: case 72: case 75: case 78: case 91: case 99: return true; default: return false; }
+}
+
 std::string Where(uint64_t hash) {
     std::lock_guard<std::mutex> l(mu);
     auto it = index.find(Kept(hash));
@@ -532,6 +537,11 @@ static ID3D11ShaderResourceView* Find(uint64_t hash, bool* failed, int* alpha, b
 }
 
 ID3D11ShaderResourceView* Get(uint64_t hash, bool* failed, int* alpha) { return Find(hash, failed, alpha, false); }
+ID3D11ShaderResourceView* GetFrom(uint64_t hash, int side, bool* failed) {
+    ID3D11ShaderResourceView* v = Find(hash, failed, nullptr, false); if (!v) return nullptr;
+    std::lock_guard<std::mutex> l(mu); auto it = slots.find(Kept(hash));
+    return it != slots.end() && it->second.side < std::min(side, it->second.native) ? nullptr : v;
+}
 ID3D11ShaderResourceView* GetWhole(uint64_t hash, bool* failed) {
     ID3D11ShaderResourceView* v = Find(hash, failed, nullptr, true);
     if (!v) return nullptr;
