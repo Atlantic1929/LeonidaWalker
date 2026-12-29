@@ -1989,7 +1989,7 @@ void WorldView::Shutdown() {
 }
 
 void WorldView::Clear() {
-    hits.clear(); hitSel = -1; pickNew = false; editSelected=-1;
+    ClearSelection(); pickNew = false; groundPending=groundReady=false;
     for (auto& m : models_) { REL(ID3D11Buffer, m.vb); REL(ID3D11Buffer, m.ib); REL(ID3D11Buffer, m.roomVb); if (m.rt) rt::RemoveModel(m.rt); }
     rtPending_.clear();
     models_.clear(); want_.clear();
@@ -2107,8 +2107,13 @@ WorldEntity WorldView::Entity(int i) const {
         if(q.source>=0 && (size_t)q.source<entityCount()) e=Entity(q.source);
         else { e.lodDist=1500; e.parent=-1; e.lodLevel=0; e.radius=q.model>=0 ? models_[q.model].radius : 1; }
         memcpy(e.m,q.matrix.data(),48); e.model=q.model; e.parent=-1; e.children=0;
-        e.center[0]=e.m[3]; e.center[1]=e.m[7]; e.center[2]=e.m[11];
-        e.radius=std::max(e.radius, q.model>=0 ? models_[q.model].radius*MatrixReach(e.m) : 1.0f);
+        auto b=BoundsFor(i);
+        for(int r=0;r<3;r++) e.center[r]=e.m[r*4+3];
+        float mid[3],half[3]; for(int a=0;a<3;a++) { mid[a]=(b.bmin[a]+b.bmax[a])*.5f; half[a]=(b.bmax[a]-b.bmin[a])*.5f; }
+        for(int r=0;r<3;r++) e.center[r]+=e.m[r*4]*mid[0]+e.m[r*4+1]*mid[1]+e.m[r*4+2]*mid[2];
+        float rr=0;
+        for(int c=0;c<8;c++) { float d[3]={}; for(int r=0;r<3;r++) for(int a=0;a<3;a++) d[r]+=e.m[r*4+a]*((c>>a)&1 ? half[a] : -half[a]); rr=std::max(rr,d[0]*d[0]+d[1]*d[1]+d[2]*d[2]); }
+        e.radius=sqrtf(rr);
         return e;
     }
     if ((size_t)i < ents_.size()) return ents_[i];
@@ -2366,7 +2371,11 @@ std::unique_ptr<PackedMesh> PackMesh(ID3D11Device* dev, std::vector<WorldPart>& 
         }
         for (size_t v = 0; v < n; v++) {
             float x = p.pos[v * 3], y = p.pos[v * 3 + 1], z = p.pos[v * 3 + 2];
-            if (std::isfinite(x) && std::isfinite(y) && std::isfinite(z)) q.radius = std::max(q.radius, sqrtf(x * x + y * y + z * z));
+            if (std::isfinite(x) && std::isfinite(y) && std::isfinite(z)) {
+                q.radius=std::max(q.radius,sqrtf(x*x+y*y+z*z)); float v[3]={x,y,z};
+                for(int a=0;a<3;a++) { q.boundsMin[a]=q.boundsValid ? std::min(q.boundsMin[a],v[a]) : v[a]; q.boundsMax[a]=q.boundsValid ? std::max(q.boundsMax[a],v[a]) : v[a]; }
+                q.boundsValid=true;
+            }
         }
         q.first.push_back((uint32_t)q.ib.size());
         for (uint32_t i : p.idx) q.ib.push_back(i + base);
@@ -2467,6 +2476,7 @@ m.levels = made->levels; if (until) memcpy(m.until, until, 16);
         m.subs.push_back(s);
     }
     m.radius = std::max(m.radius, made->radius);
+    if(made->boundsValid) { memcpy(m.boundsMin,made->boundsMin,12); memcpy(m.boundsMax,made->boundsMax,12); m.boundsValid=true; }
     if (m.subs.empty()) { m.state = WorldModel::Failed; m.empty = true; return; }
     if (!made->gvb || !made->gib) { m.subs.clear(); m.state = WorldModel::Failed; return; }
     m.vb = std::exchange(made->gvb, nullptr); m.ib = std::exchange(made->gib, nullptr); m.roomVb = std::exchange(made->groom, nullptr);
@@ -2562,7 +2572,8 @@ void WorldView::PrepareRt() {
 
 // Everything drawn this frame that the ray cam + t * dir meets, triangle by triangle. The meshes live on the GPU only,
 // so those whose bounds the ray crosses are read back, nearest first, until nothing nearer can follow.
-void WorldView::Pick(const float* dir, const std::vector<std::pair<int, int>>& inst, const float* grassM, size_t grassStride) {
+void WorldView::Pick(const float* dir, const std::vector<std::pair<int, int>>& inst, const float* grassM, size_t grassStride, const float* origin) {
+    const float* rayOrigin=origin ? origin : cam;
     hits.clear(); hitSel = -1; pickNew = true; picks++;
     struct Cand { float t; int model, entity; float m[12]; };
     std::vector<Cand> cand;
@@ -2571,7 +2582,7 @@ void WorldView::Pick(const float* dir, const std::vector<std::pair<int, int>>& i
         Cand c{0, mi, i}; float* m = c.m; if (i >= 0) MatrixOf(i, m); else memcpy(m, (const char*)grassM + (size_t)(-1 - i) * grassStride, 48);
         float sc = 0;
         for (int c = 0; c < 3; c++) sc += m[c] * m[c] + m[4 + c] * m[4 + c] + m[8 + c] * m[8 + c];
-        float r = models_[mi].radius * sqrtf(sc), d[3] = {m[3] - cam[0], m[7] - cam[1], m[11] - cam[2]};
+        float r = models_[mi].radius * sqrtf(sc), d[3] = {m[3] - rayOrigin[0], m[7] - rayOrigin[1], m[11] - rayOrigin[2]};
         float b = d[0] * dir[0] + d[1] * dir[1] + d[2] * dir[2], c2 = d[0] * d[0] + d[1] * d[1] + d[2] * d[2] - b * b;
         if (c2 > r * r || b + r < 0) continue;
         c.t = std::max(0.0f, b - sqrtf(r * r - c2)); cand.push_back(c);
@@ -2634,7 +2645,7 @@ void WorldView::Pick(const float* dir, const std::vector<std::pair<int, int>>& i
                         a02 * a10 - a00 * a12, a10 * a21 - a11 * a20, a01 * a20 - a00 * a21, a00 * a11 - a01 * a10};
         float det = a00 * inv[0] + a01 * inv[3] + a02 * inv[6];
         if (fabsf(det) < 1e-20f) continue;
-        float o[3], d[3], w[3] = {cam[0] - m[3], cam[1] - m[7], cam[2] - m[11]};
+        float o[3], d[3], w[3] = {rayOrigin[0] - m[3], rayOrigin[1] - m[7], rayOrigin[2] - m[11]};
         for (int a = 0; a < 3; a++) {
             o[a] = (inv[a * 3] * w[0] + inv[a * 3 + 1] * w[1] + inv[a * 3 + 2] * w[2]) / det;
             d[a] = (inv[a * 3] * dir[0] + inv[a * 3 + 1] * dir[1] + inv[a * 3 + 2] * dir[2]) / det;
@@ -2667,7 +2678,7 @@ void WorldView::Pick(const float* dir, const std::vector<std::pair<int, int>>& i
         hit.model = c.model; hit.entity = c.entity < 0 ? -1 : c.entity;
         memcpy(hit.m, m, 48); memcpy(hit.mn, q.mn, 12); memcpy(hit.mx, q.mx, 12);
         hit.dist = t[z]; hit.soft = z == 1;
-        for (int a = 0; a < 3; a++) hit.pos[a] = cam[a] + dir[a] * t[z];
+        for (int a = 0; a < 3; a++) hit.pos[a] = rayOrigin[a] + dir[a] * t[z];
         const WorldSubmesh& s = mo.subs[part[z]];
         hit.sub = part[z]; hit.subs = (int)mo.subs.size(); hit.tris = (int)(q.idx.size() / 3); hit.verts = (int)(q.pos.size() / 3);
         hit.lod = mo.lod; hit.blend = s.blend; hit.bytes = mo.bytes; hit.tex = s.blend ? s.layers[0] : s.diffuse;
@@ -3153,24 +3164,67 @@ void WorldView::Draw(float w, float h) {
     if (pickAt[0] >= 0 && (pickCalm_ = waiting == 0 && drawn + visible > 0 ? pickCalm_ + 1 : 0) > 40) {
         pick = true; pickX = pickAt[0]; pickY = pickAt[1]; pickAt[0] = -1;
     }
-    // Project replacements are independently culled and streamed.
+    // Project replacements retain their source LOD relationships when explicitly linked.
     if(!project.items.empty()) {
         std::unordered_set<int> suppressed;
         for(const auto& q:project.items) if(q.model>=0 && q.source>=0) suppressed.insert(q.source);
         inst.erase(std::remove_if(inst.begin(),inst.end(),[&](const auto& v){ return suppressed.count(v.second)!=0; }),inst.end());
+        casters.erase(std::remove_if(casters.begin(),casters.end(),[&](int i){ return suppressed.count(i)!=0; }),casters.end());
+        struct Preview { WorldEntity e{}; float d=0; bool visible=false, ready=false, eligible=false, split=false; };
+        std::vector<Preview> preview(project.items.size());
+        for(size_t p=0;p<preview.size();p++) {
+            auto& q=project.items[p]; if(q.model<0 || q.hidden || q.removed) continue;
+            auto& v=preview[p]; v.e=Entity((int)(entityCount()+p));
+            float dx=v.e.px()-cam[0],dy=v.e.py()-cam[1],dz=v.e.pz()-cam[2];
+            v.d=sqrtf(dx*dx+dy*dy+dz*dz);
+            v.visible=v.d<=std::max(1500.0f,v.e.lodDist)*lodScale;
+            for(auto& plane:planes) if(plane[0]*v.e.center[0]+plane[1]*v.e.center[1]+plane[2]*v.e.center[2]+plane[3]<-v.e.radius) v.visible=false;
+        }
+        for(size_t p=0;p<preview.size();p++) {
+            auto& q=project.items[p]; auto& v=preview[p];
+            if(q.model<0 || q.hidden || q.removed) continue;
+            v.eligible=true;
+            for(int parent=q.lodChild ? q.parent : -1;parent>=0;) {
+                auto& pv=preview[parent]; auto& pq=project.items[parent];
+                if(pq.model<0 || pq.hidden || pq.removed || pv.d>=pv.e.childLod*lodScale) { v.eligible=false; break; }
+                parent=pq.lodChild ? pq.parent : -1;
+            }
+            if(!v.eligible || !v.visible) continue;
+            auto& m=models_[q.model]; Seen se{(int)(entityCount()+p),nullptr,nullptr,v.e.px(),v.e.py(),v.e.pz(),v.e.radius,v.e.lodDist,0,q.model,0};
+            ask(se,v.d,prio(v.d,v.e.radius)); m.lastUse=frame_;
+            v.ready=m.state==WorldModel::Loaded && texOk(m);
+            if(m.state==WorldModel::None) want.push_back({prio(v.d,v.e.radius),q.model});
+        }
+        // A coarse model stays visible until its visible linked children are ready.
+        std::vector<bool> any(preview.size(),false),all(preview.size(),true);
+        for(size_t p=0;p<preview.size();p++) {
+            const auto& q=project.items[p]; const auto& v=preview[p];
+            if(q.lodChild && q.parent>=0 && v.eligible && v.visible) { any[q.parent]=true; all[q.parent]=all[q.parent] && v.ready; }
+        }
+        for(size_t p=0;p<preview.size();p++) {
+            auto& v=preview[p]; auto& q=project.items[p];
+            if(!v.eligible || !v.visible || !v.ready || (any[p] && all[p])) continue;
+            bool blocked=false;
+            if(q.lodChild && q.parent>=0 && !all[q.parent]) blocked=true;
+            if(blocked) continue;
+            int i=(int)(entityCount()+p); inst.push_back({q.model,i});
+            if(wantCasters && v.d<rtDistance+v.e.radius) casters.push_back(i);
+        }
     }
-    casters.erase(std::remove_if(casters.begin(),casters.end(),[&](int i){ return project.Suppressed(i); }),casters.end());
-    for (size_t p=0;p<project.items.size();p++) {
-        auto& q=project.items[p]; if(q.model<0 || q.hidden || q.removed) continue;
-        int i=(int)(entityCount()+p); WorldEntity e=Entity(i);
-        float dx=e.px()-cam[0],dy=e.py()-cam[1],dz=e.pz()-cam[2],d=sqrtf(dx*dx+dy*dy+dz*dz);
-        if(d>std::max(1500.0f,e.lodDist)*lodScale) continue;
-        bool seen=true; for(auto& plane:planes) if(plane[0]*e.center[0]+plane[1]*e.center[1]+plane[2]*e.center[2]+plane[3]<-e.radius) seen=false;
-        if(!seen) continue;
-        WorldModel& m=models_[q.model]; Seen s{i,nullptr,nullptr,e.px(),e.py(),e.pz(),e.radius,e.lodDist,0,q.model,0};
-        ask(s,d,prio(d,e.radius)); m.lastUse=frame_;
-        if(m.state==WorldModel::Loaded && texOk(m)) { inst.push_back({q.model,i}); if(wantCasters && d<rtDistance+e.radius) casters.push_back(i); }
-        else if(m.state==WorldModel::None) want.push_back({prio(d,e.radius),q.model});
+    if(groundPending) {
+        groundPending=false; groundReady=false;
+        if(editSelected>=0) {
+            auto e=Entity(editSelected); float origin[3]={e.px(),e.py(),e.pz()+1000}, down[3]={0,0,-1};
+            std::unordered_set<int> excluded;
+            for(int id:editSelection) { excluded.insert(id); if(int p=ProjectIndex(id);p>=0) excluded.insert(project.items[p].source); }
+            std::vector<std::pair<int,int>> candidates;
+            for(auto v:inst) if(!excluded.count(v.second)) candidates.push_back(v);
+            auto oldHits=std::move(hits); int oldSel=hitSel,oldPicks=picks; bool oldNew=pickNew;
+            Pick(down,candidates,gInst.empty()?nullptr:gInst[0].r,sizeof(Inst),origin);
+            if(hitSel>=0 && !hits[hitSel].soft) { groundZ=hits[hitSel].pos[2]; groundReady=true; }
+            hits=std::move(oldHits); hitSel=oldSel; picks=oldPicks; pickNew=oldNew;
+            if(!groundReady) projectError="No loaded solid surface beneath the selection.";
+        }
     }
     if (pick) {
         float ty = tanf(kFov / 2), x = (pickX * 2 - 1) * ty * W / H, y = (1 - pickY * 2) * ty;
@@ -3178,14 +3232,14 @@ void WorldView::Draw(float w, float h) {
         for (int a = 0; a < 3; a++) dir[a] = f[a] + rgt[a] * x + u[a] * y;
         Norm(dir);
         Pick(dir, inst, gInst.empty() ? nullptr : gInst[0].r, sizeof(Inst));
-        editSelected=hitSel>=0 ? hits[hitSel].entity : -1;
+        SelectEntity(hitSel>=0 ? hits[hitSel].entity : -1, ImGui::GetIO().KeyCtrl);
     }
-    if (editSelected>=0 && ProjectIndex(editSelected)>=0) {
-        auto e=Entity(editSelected); WorldEntitySrc b{}; float r=1.0f;
-        if(e.model>=0) r=std::max(0.1f,models_[e.model].radius);
-        for(int a=0;a<3;a++) { b.bmin[a]=-r; b.bmax[a]=r; }
-        if(lines.size()+24<kLineCap) AddBox(lines,e,&b,0xFF00E0FFu);
-    } else if (hitSel >= 0 && hitSel < (int)hits.size()) {      // selected bounds
+    if(!editSelection.empty()) {
+        for(int id:editSelection) {
+            if(lines.size()+24>=kLineCap) break;
+            auto e=Entity(id); auto b=BoundsFor(id); AddBox(lines,e,&b,id==editSelected ? 0xFF00E0FFu : 0xFF60A0FFu);
+        }
+    } else if (hitSel >= 0 && hitSel < (int)hits.size()) {
         const WorldHit& q = hits[hitSel];
         WorldEntity e; memcpy(e.m, q.m, 48); e.radius = 0;
         WorldEntitySrc b; memcpy(b.bmin, q.mn, 12); memcpy(b.bmax, q.mx, 12);

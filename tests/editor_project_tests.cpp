@@ -1,4 +1,5 @@
 #include "editor_project.h"
+#include "editor_transform.h"
 #include <iostream>
 #include <filesystem>
 #include <stdexcept>
@@ -25,6 +26,33 @@ int main() {
         bool rejected=false;
         try { editor::Project::Parse("{\"version\":1,\"entities\":[{\"source\":-1}]}"); } catch(...) { rejected=true; }
         check(rejected,"invalid input rejected");
+        editor::Matrix identity=editor::Identity(), inv;
+        check(editor::Inverse(identity,inv) && inv==identity,"identity inverse");
+        auto move=editor::Delta({0,0,0},{1,0,0},3,0);
+        auto rotate=editor::Delta({3,0,0},{0,0,1},1.5707963268f,1);
+        auto point=identity; point[3]=4;
+        auto result=editor::Multiply(rotate,point);
+        check(std::abs(result[3]-3)<1e-4f && std::abs(result[7]-1)<1e-4f,"rotation around pivot");
+        auto scaled=editor::Multiply(editor::Delta({3,0,0},{1,0,0},2,2),point);
+        check(std::abs(scaled[3]-5)<1e-4f,"scale around pivot");
+        auto combined=editor::Multiply(move,rotate);
+        check(editor::Inverse(combined,inv),"affine inverse");
+        auto product=editor::Multiply(combined,inv);
+        for(int i=0;i<12;i++) check(std::abs(product[i]-identity[i])<1e-4f,"inverse product");
+        check(editor::Snap(2.7f,1)==3,"grid snap");
+        editor::Item child=item; child.source=-1; child.parent=0; child.lodChild=true;
+        child.interior="room"; child.collision="collision-reference"; p.items.push_back(child);
+        check(p.Save(file,error),"hierarchy save");
+        std::ifstream hf(file,std::ios::binary); std::string hierarchy((std::istreambuf_iterator<char>(hf)),{}); hf.close();
+        auto hp=editor::Project::Parse(hierarchy);
+        check(hp.items.size()==2 && hp.items[1].parent==0 && hp.items[1].lodChild &&
+              hp.items[1].interior=="room" && hp.items[1].collision=="collision-reference","hierarchy round trip");
+        hp.items[0].parent=1; check(hp.Save(file,error),"cycle fixture");
+        std::ifstream cf(file,std::ios::binary); std::string cycle((std::istreambuf_iterator<char>(cf)),{}); cf.close();
+        bool cycleRejected=false; try { editor::Project::Parse(cycle); } catch(...) { cycleRejected=true; }
+        check(cycleRejected,"cycle rejected");
+        p.items[0].model=3; p.items[0].source=42;
+        check(p.FindSource(42)==0,"source lookup");
         std::filesystem::remove(file); std::filesystem::remove(dir);
         std::cout << "Project tests passed\n"; return 0;
     } catch(const std::exception& e) { std::cerr << e.what() << "\n"; return 1; }

@@ -16,6 +16,7 @@
 #include <vector>
 
 #include "editor_project.h"
+#include "editor_transform.h"
 #include "clouds.h"
 #include "rain.h"
 #include "sky.h"
@@ -117,6 +118,7 @@ struct WorldModel {
     uint64_t texFrame = 0;     // when that was looked up
     float nearAt = 0, pixels = 0; uint64_t nearFrame = 0;   // nearest entity drawn with it this frame and its size on the screen
     double loadTime = 0;       // when its mesh arrived (seconds, ImGui clock)
+    float boundsMin[3] = {}, boundsMax[3] = {}; bool boundsValid=false;
     float radius = 0;      // half diagonal of the model's own bounds (entities without an archetype box use it)
     // ray tracing: positions and indices kept until the textures say which parts are opaque, then its structure
     // (it outlives the mesh while the model is near enough to cast a shadow into view: castUse)
@@ -176,7 +178,8 @@ struct WorldHit {
 
 struct PackedMesh {
     std::vector<float> vb, rtPos; std::vector<uint32_t> ib, first; void *gvb = nullptr, *gib = nullptr, *groom = nullptr;        // ib: afterwards only what rtPos (of the first level of detail) needs; first: of each part
-    float radius = 0; int levels = 1; size_t bytes = 0;
+    float radius = 0; float boundsMin[3] = {}, boundsMax[3] = {}; bool boundsValid=false;
+    int levels = 1; size_t bytes = 0;
     PackedMesh() = default; PackedMesh(const PackedMesh&) = delete; ~PackedMesh();
 };
 std::unique_ptr<PackedMesh> PackMesh(ID3D11Device* dev, std::vector<WorldPart>& parts, const float* until, bool rays);
@@ -276,6 +279,16 @@ public:
     editor::Project project;
     bool editorDragging = false;
     int editSelected = -1;
+    std::vector<int> editSelection;
+    struct TransformEntry { int slot; editor::Matrix start; };
+    void SelectEntity(int entity,bool toggle=false);
+    void ClearSelection();
+    std::vector<TransformEntry> BeginTransform(bool linkLod);
+    void ApplyTransform(const std::vector<TransformEntry>& entries,const editor::Matrix& delta);
+    bool ParentSelection();
+    WorldEntitySrc BoundsFor(int entity) const;
+    bool groundPending=false, groundReady=false; float groundZ=0;
+    void RequestGround();
     std::string projectError;
     int ProjectIndex(int i) const { int64_t n=(int64_t)i-(int64_t)entityCount(); return n>=0 && (size_t)n<project.items.size() ? (int)n : -1; }
     void BindProject();
@@ -381,7 +394,7 @@ private:
     void MakeNoise();
     void *waterPs_ = nullptr, *depthCopy_ = nullptr, *depthSrv_ = nullptr, *sceneTex_ = nullptr, *sceneSrv_ = nullptr;   // water pass
     void* waterMap_[4] = {};                   // SetWaterMap
-    void Pick(const float* dir, const std::vector<std::pair<int, int>>& inst, const float* grassM, size_t grassStride);
+    void Pick(const float* dir, const std::vector<std::pair<int, int>>& inst, const float* grassM, size_t grassStride, const float* origin=nullptr);
     int pickCalm_ = 0;
     int instCap_ = 0;
 };

@@ -1827,7 +1827,7 @@ static void DrawPicked() {
         for (int i = 0; i < (int)w.hits.size(); i++) {
             const WorldHit& o = w.hits[i];
             char t[200]; snprintf(t, sizeof t, "%.1f m  %s%s##hit%d", o.dist, ModelLabel(w.models()[o.model]).c_str(), o.soft ? "  (see-through)" : "", i);
-            if (ImGui::Selectable(t, i == w.hitSel)) { w.hitSel = i; w.pickNew = true; w.editSelected=o.entity; }
+            if (ImGui::Selectable(t, i == w.hitSel)) { w.hitSel = i; w.pickNew = true; w.SelectEntity(o.entity); }
         }
     }
     if (clear) { w.hits.clear(); w.hitSel = -1; w.pickNew = false; }

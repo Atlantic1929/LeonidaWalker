@@ -25,6 +25,7 @@ add_custom_command(
     COMMENT "dxc rt_shadow.hlsl")
 add_executable(LeonidaWalker WIN32
     src/editor_world.cpp
+    src/editor_selection.cpp
     src/main.cpp
     src/ttpf.cpp
     src/mesh_view.cpp

@@ -1,31 +1,35 @@
-# Phase 1 world editor
+# World editor
 
 Developed by suvyy on the `phase1-world-editor` branch.
 
 ## Run
 
-Start `LeonidaWalker.exe` and configure the folder containing the archives of your authorized local game copy. Open **World**, choose tiles and load the map. Expand **World project editor** above the viewport.
+Start `LeonidaWalker.exe` and configure the folder containing the archives of your authorized local game copy. Open **World**, enter `all` in Tile and press **Load**. Expand **World project editor** above the viewport.
 
-- Click an object to select it. Right click without dragging also selects it.
-- Hold the right mouse button and move to look around. Use WASD and Q/E to fly.
-- Edit position, rotation in degrees and scale in the inspector. Choose Translate, Rotate or Scale and drag a colored axis handle in the viewport.
-- Duplicate, hide or remove the selection with the project controls. Expand **Project entities** to restore hidden or removed items.
-- Expand **Add from model catalog**, filter the loaded catalog and select a model to place it ten metres ahead of the camera.
-- Use Undo and Redo for project changes.
-- Enter a path ending in `.lwproj` and use Save project. Load the matching world before opening a saved project.
+- Click an object to select it. Ctrl-click toggles selection. Hold the right mouse button and move to look around. Use WASD and Q/E to fly.
+- Choose Translate, Rotate or Scale and drag the colored handles. Rotate uses rings. With multiple objects selected, rotation and scaling use the average selection position as the pivot.
+- **Local** uses the active object's axes. With it off, handles use world axes. **Grid snap** snaps translation to the grid step, rotation to 15 degrees and scale to 0.1 increments.
+- **Snap to ground** moves the selection vertically using a downward probe at the active object's position. It uses currently loaded, drawn solid geometry and can fail when the surface is unavailable.
+- Edit numeric position, rotation and scale in the inspector. Duplicate, hide or remove selected objects with the project controls. Project entities can be restored from the list.
+- In Project entities, enable **Toggle list selection** to select multiple rows. Large lists scroll independently of the viewport.
+- To parent objects, select the children first and the intended parent last, then choose **Parent to active**. Transforming a parent also transforms its project children. **Unparent** detaches selected entities.
+- **Link LOD family** includes the source LOD ancestors and descendants, including siblings. This can affect many objects. Enable it only when you intend to move the whole family.
+- Under **Associations**, create project metadata if needed, then edit interior and collision reference strings. These are project annotations. They do not edit native room or collision resources.
+- Expand **Add from model catalog**, filter the loaded catalog and select a model to place it ahead of the camera.
+- Use Undo and Redo for project changes. Enter a path ending in `.lwproj` and choose Save project. Load the matching world before opening a saved project.
 
 ## Storage and limitations
 
-Projects contain transforms, model paths and visibility changes. The editor keeps the game archives and streaming index read-only. Existing objects are represented by overrides; new objects reference models in the loaded catalog. The project does not contain game assets.
+Projects contain transforms, model paths, visibility, parent links and association references. Version 2 projects retain version 1 read compatibility. The editor keeps game archives and the original streaming index read-only. Projects do not contain game assets.
 
-Source references use the world entity index and a signature of the original transform and model path. Reopening requires a matching world and catalog. A mismatch is rejected on open. Reloading a world leaves unmatched overrides unresolved and visible in the project list.
+Source references use the world entity index and a signature of the original transform and model path. Reopening requires a matching world and catalog. A mismatch is rejected on open. Overrides persist as models stream out and back in.
 
-LOD parents and children are separate entities. Editing one does not automatically modify its LOD relatives. A parent can still appear at a distance after a child is hidden or moved. Review related LODs when testing edits. Native map export and custom model import are future work.
+Native map export, custom model import, archetype editing, collision editing and interior editing remain future work. LOD linking is optional. Without it, editing a single source entity can leave its other LODs at their original locations.
 
 ## Build and checks
 
-Use the repository's `build.bat` with Visual Studio C++ tools, the Windows SDK including dxc, CMake on PATH and Cargo for BCPack support. The script copies the executable beside the source.
+Use `build.bat` with Visual Studio C++ tools, the Windows SDK including dxc, CMake on PATH and Cargo for BCPack support. The script copies the executable beside the source.
 
-Run CTest in the build directory, normally `%TEMP%\\LeonidaWalker_build`. The project tests cover undo, redo, visibility, serialization and invalid input. The application startup smoke test can run without a game installation. Interactive editing and streaming require a local world.
+Run CTest in the build directory, normally `%TEMP%\\LeonidaWalker_build`. Tests cover project serialization, undo and redo, affine transforms, snapping and cycle rejection. Interactive editing requires a local world.
 
-For an interactive check, select a nearby object, move it, fly away and return, then save and reopen the project with the same tiles loaded. Check undo, redo, hide, restore, duplicate and catalog placement. Compare frame pacing and memory against the unmodified viewer on the target hardware.
+For a streaming check, select a nearby object, move it, fly away and return, then save and reopen the project with the same world loaded. Check undo, redo, hide, restore, duplicate and catalog placement. Measure frame times and memory over a longer flight on the target hardware.
