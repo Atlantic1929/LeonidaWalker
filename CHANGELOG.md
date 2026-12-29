@@ -234,3 +234,4 @@ Development by suvyy.
 9. Added synthetic regression tests and documented Windows viewport stress measurements at street and aerial camera positions.
 10. The 5,001-entity stress test remains below 60 FPS in the recorded samples. Dense authored interior profiling and native resource serialization remain pending.
 11. Optimized interior isolation to skip native world geometry and grass. A synthetic 5,001-entity isolated room measured 127.6 FPS and 6.95 ms world CPU time. This excludes the native world.
+12. Clarified the README development status and documented current verification and limitations in the PR overview.
