@@ -15,6 +15,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include "editor_project.h"
 #include "clouds.h"
 #include "rain.h"
 #include "sky.h"
@@ -272,6 +273,15 @@ public:
     bool pickNew = false;                  // set by a click, for the owner to clear
     float pickAt[2] = {-1, -1};            // testing aid: click here (0..1) once everything in view is loaded
 
+    editor::Project project;
+    bool editorDragging = false;
+    int editSelected = -1;
+    std::string projectError;
+    int ProjectIndex(int i) const { int64_t n=(int64_t)i-(int64_t)entityCount(); return n>=0 && (size_t)n<project.items.size() ? (int)n : -1; }
+    void BindProject();
+    bool OpenProject(const std::filesystem::path& path);
+    int EditItem(int entity);
+    int DuplicateItem(int entity);
     void Derive();                         // recomputes entity matrices (after invertRot changes)
     void BoundParents();
 
@@ -286,8 +296,8 @@ private:
 
     ID3D11Device* dev_ = nullptr; ID3D11DeviceContext* ctx_ = nullptr;
     std::vector<WorldEntity> ents_; std::vector<WorldInstance> insts_; InstanceFile file_;
-    void MatrixOf(int i, float m[12]) const { if ((size_t)i < ents_.size()) memcpy(m, ents_[i].m, 48); else file_.Read(i - ents_.size(), m, nullptr); }
-    int ModelOf(int i) const { return (size_t)i < ents_.size() ? ents_[i].model : insts_[i - ents_.size()].model; }
+    void MatrixOf(int i, float m[12]) const { if (int p=ProjectIndex(i); p>=0) memcpy(m,project.items[p].matrix.data(),48); else if ((size_t)i < ents_.size()) memcpy(m, ents_[i].m, 48); else file_.Read(i - ents_.size(), m, nullptr); }
+    int ModelOf(int i) const { if (int p=ProjectIndex(i); p>=0) return project.items[p].model; return (size_t)i < ents_.size() ? ents_[i].model : insts_[i - ents_.size()].model; }
     std::vector<WorldEntitySrc> src_;
     std::vector<uint8_t> instScript_, grassScript_;      // Groups::Mark: two bits for each record of the file; a byte for each batch
     int InstanceGroup(size_t i) const;

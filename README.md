@@ -2,6 +2,8 @@
 
 # LeonidaWalker
 
+**Phase 1 editor by suvyy** — [Editor guide](docs/WORLD_EDITOR.md) · [Changelog](CHANGELOG.md)
+
 **Fly through the whole map of Grand Theft Auto VI, look at every model, browse every archive.**
 
 ![Windows](https://img.shields.io/badge/Windows-10%20%7C%2011-0078D6)

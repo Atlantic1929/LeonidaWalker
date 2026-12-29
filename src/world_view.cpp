@@ -1,4 +1,4 @@
-﻿#define WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <windows.h>
 #include <d3d11.h>
@@ -13,6 +13,7 @@
 #include "imgui.h"
 #include "atlas.h"
 #include "world_view.h"
+#include <unordered_set>
 #include "grade.h"
 #include "perf.h"
 #include "parallel.h"
@@ -1988,7 +1989,7 @@ void WorldView::Shutdown() {
 }
 
 void WorldView::Clear() {
-    hits.clear(); hitSel = -1; pickNew = false;
+    hits.clear(); hitSel = -1; pickNew = false; editSelected=-1;
     for (auto& m : models_) { REL(ID3D11Buffer, m.vb); REL(ID3D11Buffer, m.ib); REL(ID3D11Buffer, m.roomVb); if (m.rt) rt::RemoveModel(m.rt); }
     rtPending_.clear();
     models_.clear(); want_.clear();
@@ -2089,6 +2090,7 @@ void WorldView::SetWorld(std::vector<WorldEntity>&& ents, std::vector<WorldEntit
     BoundParents();
     BuildGrid();
     std::vector<int>().swap(roots_);
+    BindProject();
     Home();
 }
 
@@ -2100,6 +2102,15 @@ void InstanceFile::Read(size_t i, float m[12], float box[6]) const {
 }
 
 WorldEntity WorldView::Entity(int i) const {
+    if (int p=ProjectIndex(i); p>=0) {
+        const auto& q=project.items[p]; WorldEntity e{};
+        if(q.source>=0 && (size_t)q.source<entityCount()) e=Entity(q.source);
+        else { e.lodDist=1500; e.parent=-1; e.lodLevel=0; e.radius=q.model>=0 ? models_[q.model].radius : 1; }
+        memcpy(e.m,q.matrix.data(),48); e.model=q.model; e.parent=-1; e.children=0;
+        e.center[0]=e.m[3]; e.center[1]=e.m[7]; e.center[2]=e.m[11];
+        e.radius=std::max(e.radius, q.model>=0 ? models_[q.model].radius*MatrixReach(e.m) : 1.0f);
+        return e;
+    }
     if ((size_t)i < ents_.size()) return ents_[i];
     const WorldInstance& q = insts_[i - ents_.size()]; WorldEntity e; float box[6];
     file_.Read(i - ents_.size(), e.m, box); WorldInstanceBounds(e, box, box + 3);
@@ -2118,6 +2129,7 @@ void WorldView::Adopt(WorldView& b) {
     memcpy(min_, b.min_, 12); memcpy(max_, b.max_, 12);
     bulbFirst = b.bulbFirst; bulbs = std::move(b.bulbs);
     if (groups) SetGroups(groups);
+    BindProject();
     Home();
 }
 
@@ -2555,7 +2567,7 @@ void WorldView::Pick(const float* dir, const std::vector<std::pair<int, int>>& i
     struct Cand { float t; int model, entity; float m[12]; };
     std::vector<Cand> cand;
     for (auto [mi, i] : inst) {
-        if (i >= 0 && FadeOf(i).seen != ((uint32_t)frame_ & 0x7FFFFFFF)) continue;          // fading out: its replacement counts
+        if (i >= 0 && ProjectIndex(i)<0 && FadeOf(i).seen != ((uint32_t)frame_ & 0x7FFFFFFF)) continue;          // fading out: its replacement counts
         Cand c{0, mi, i}; float* m = c.m; if (i >= 0) MatrixOf(i, m); else memcpy(m, (const char*)grassM + (size_t)(-1 - i) * grassStride, 48);
         float sc = 0;
         for (int c = 0; c < 3; c++) sc += m[c] * m[c] + m[4 + c] * m[4 + c] + m[8 + c] * m[8 + c];
@@ -2692,7 +2704,7 @@ void WorldView::Draw(float w, float h) {
     bool hovered = ImGui::IsItemHovered(), active = ImGui::IsItemActive();
     ImGuiIO& io = ImGui::GetIO();
     // a right click that did not turn the camera
-    bool pick = !orbit && hovered && ImGui::IsMouseReleased(ImGuiMouseButton_Right) && io.MouseDragMaxDistanceSqr[1] < 16;
+    bool pick = !orbit && !editorDragging && hovered && ((ImGui::IsMouseReleased(ImGuiMouseButton_Right) && io.MouseDragMaxDistanceSqr[1] < 16) || (ImGui::IsMouseReleased(ImGuiMouseButton_Left) && io.MouseDragMaxDistanceSqr[0] < 16));
     float pickX = (io.MousePos.x - p0.x) / W, pickY = (io.MousePos.y - p0.y) / H;
     if (orbit) {
         if (active && (ImGui::IsMouseDown(ImGuiMouseButton_Right) || io.KeyShift)) {
@@ -2706,7 +2718,7 @@ void WorldView::Draw(float w, float h) {
         if (hovered && io.MouseWheel != 0) orbitDist = std::clamp(orbitDist * powf(0.85f, io.MouseWheel), 0.02f, 5000.0f);
         float d[3] = {cosf(pitch) * cosf(yaw), cosf(pitch) * sinf(yaw), sinf(pitch)};
         for (int a = 0; a < 3; a++) cam[a] = target[a] - d[a] * orbitDist;
-    } else if (active) {
+    } else if (active && ImGui::IsMouseDown(ImGuiMouseButton_Right)) {
         yaw -= io.MouseDelta.x * 0.004f;
         pitch = std::clamp(pitch - io.MouseDelta.y * 0.004f, -1.55f, 1.55f);
     }
@@ -3141,14 +3153,39 @@ void WorldView::Draw(float w, float h) {
     if (pickAt[0] >= 0 && (pickCalm_ = waiting == 0 && drawn + visible > 0 ? pickCalm_ + 1 : 0) > 40) {
         pick = true; pickX = pickAt[0]; pickY = pickAt[1]; pickAt[0] = -1;
     }
+    // Project replacements are independently culled and streamed.
+    if(!project.items.empty()) {
+        std::unordered_set<int> suppressed;
+        for(const auto& q:project.items) if(q.model>=0 && q.source>=0) suppressed.insert(q.source);
+        inst.erase(std::remove_if(inst.begin(),inst.end(),[&](const auto& v){ return suppressed.count(v.second)!=0; }),inst.end());
+    }
+    casters.erase(std::remove_if(casters.begin(),casters.end(),[&](int i){ return project.Suppressed(i); }),casters.end());
+    for (size_t p=0;p<project.items.size();p++) {
+        auto& q=project.items[p]; if(q.model<0 || q.hidden || q.removed) continue;
+        int i=(int)(entityCount()+p); WorldEntity e=Entity(i);
+        float dx=e.px()-cam[0],dy=e.py()-cam[1],dz=e.pz()-cam[2],d=sqrtf(dx*dx+dy*dy+dz*dz);
+        if(d>std::max(1500.0f,e.lodDist)*lodScale) continue;
+        bool seen=true; for(auto& plane:planes) if(plane[0]*e.center[0]+plane[1]*e.center[1]+plane[2]*e.center[2]+plane[3]<-e.radius) seen=false;
+        if(!seen) continue;
+        WorldModel& m=models_[q.model]; Seen s{i,nullptr,nullptr,e.px(),e.py(),e.pz(),e.radius,e.lodDist,0,q.model,0};
+        ask(s,d,prio(d,e.radius)); m.lastUse=frame_;
+        if(m.state==WorldModel::Loaded && texOk(m)) { inst.push_back({q.model,i}); if(wantCasters && d<rtDistance+e.radius) casters.push_back(i); }
+        else if(m.state==WorldModel::None) want.push_back({prio(d,e.radius),q.model});
+    }
     if (pick) {
         float ty = tanf(kFov / 2), x = (pickX * 2 - 1) * ty * W / H, y = (1 - pickY * 2) * ty;
         float u[3] = {-sinf(pitch) * cosf(yaw), -sinf(pitch) * sinf(yaw), cosf(pitch)}, dir[3];
         for (int a = 0; a < 3; a++) dir[a] = f[a] + rgt[a] * x + u[a] * y;
         Norm(dir);
         Pick(dir, inst, gInst.empty() ? nullptr : gInst[0].r, sizeof(Inst));
+        editSelected=hitSel>=0 ? hits[hitSel].entity : -1;
     }
-    if (hitSel >= 0 && hitSel < (int)hits.size()) {      // the chosen one's box
+    if (editSelected>=0 && ProjectIndex(editSelected)>=0) {
+        auto e=Entity(editSelected); WorldEntitySrc b{}; float r=1.0f;
+        if(e.model>=0) r=std::max(0.1f,models_[e.model].radius);
+        for(int a=0;a<3;a++) { b.bmin[a]=-r; b.bmax[a]=r; }
+        if(lines.size()+24<kLineCap) AddBox(lines,e,&b,0xFF00E0FFu);
+    } else if (hitSel >= 0 && hitSel < (int)hits.size()) {      // selected bounds
         const WorldHit& q = hits[hitSel];
         WorldEntity e; memcpy(e.m, q.m, 48); e.radius = 0;
         WorldEntitySrc b; memcpy(b.bmin, q.mn, 12); memcpy(b.bmax, q.mx, 12);
@@ -3183,7 +3220,7 @@ void WorldView::Draw(float w, float h) {
             int l = 0; while (l + 1 < m.levels && d >= m.until[l]) l++;
             // The last tenth of a level's reach: the next one comes in over it, then it goes. (Something fading by itself changes at once)
             const float end = l + 1 < m.levels ? m.until[l] : 0, band = end * 0.1f, t = end > 0 && d > end - band ? (d - (end - band)) / band : 0;
-            if (t <= 0 || (i < 0 ? gInst[-1 - i].fade != 0 : FadeOf(i).a < 1)) { a.push_back(key | (uint64_t)l << 42); continue; }
+            if (t <= 0 || (i < 0 ? gInst[-1 - i].fade != 0 : ProjectIndex(i)<0 && FadeOf(i).a < 1)) { a.push_back(key | (uint64_t)l << 42); continue; }
             const int come = std::clamp((int)(t * 2 * 511), 1, 511), go = std::clamp((int)((t * 2 - 1) * 511), 0, 511);
             a.push_back(key | (uint64_t)l << 42 | (go ? 512 + go : 0)); a.push_back(key | (uint64_t)(l + 1) << 42 | (come < 511 ? come : 0));
         }
@@ -3410,6 +3447,7 @@ void WorldView::Draw(float w, float h) {
                 if (size_t b = (size_t)i - bulbFirst; (size_t)i >= bulbFirst && b < bulbs.size()) d[k].tint = bulbs[b];
                 else d[k].tint = (size_t)i < ents_.size() && ents_[i].inside ? 1 : 0;                 // no colour, only the mark for the shader
                 float mat[12]; MatrixOf(i, mat); memcpy(d[k].r, mat, sizeof d[k].r);
+                if(ProjectIndex(i)>=0) { d[k].fade=turn; fading[k+1]=ch!=0; continue; }
                 const Fade& x = FadeOf(i); float a = x.a;
                 fading[k + 1] = a < 1 || ch;
                 d[k].fade = a >= 1 ? turn : x.seen == fr ? 1 - a : -(1 - a);

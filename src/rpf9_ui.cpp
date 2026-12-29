@@ -1534,6 +1534,8 @@ void OpenTilePicker() {
     });
 }
 
+#include "editor_ui.h"
+
 void DrawWorld() {
     WorldView& w = S.world;
     if (!S.worldTile[0]) snprintf(S.worldTile, sizeof S.worldTile, "%s", kDefaultTile);
@@ -1568,6 +1570,7 @@ void DrawWorld() {
     ImGui::SameLine(); if (ImGui::Button("Home (H)")) w.Home();
     if (ImGui::IsItemHovered()) ImGui::SetTooltip("Above the middle of what is loaded, looking down at it");
 
+    if(!w.empty()) world_editor_ui::Controls(w);
     ImVec2 p0 = ImGui::GetCursorScreenPos(), sz = ImGui::GetContentRegionAvail();
     if (sz.x < 20 || sz.y < 20) return;
     ImDrawList* dl = ImGui::GetWindowDrawList();
@@ -1584,7 +1587,7 @@ void DrawWorld() {
         CenterMessage(dl, p0, sz, msg, S.worldErr.empty() ? IM_COL32(200, 205, 215, 255) : IM_COL32(230, 100, 107, 255));
         return;
     }
-    w.Draw(sz.x, sz.y); static const bool film = getenv("TTPF_FILM") != nullptr; if (film) return;      // (no text in the picture)
+    w.Draw(sz.x, sz.y); world_editor_ui::Gizmo(w,p0,sz); static const bool film = getenv("TTPF_FILM") != nullptr; if (film) return;      // (no text in the picture)
     char st[256];
     snprintf(st, sizeof st, "%d visible   %d drawn   %d loading   %d draw calls   models %d / %zu loaded (%d failed)   %.0f MB",
              w.visible, w.drawn, w.waiting, w.draws, w.loaded, w.models().size(), w.failed, w.gpuBytes / 1048576.0);
@@ -1824,7 +1827,7 @@ static void DrawPicked() {
         for (int i = 0; i < (int)w.hits.size(); i++) {
             const WorldHit& o = w.hits[i];
             char t[200]; snprintf(t, sizeof t, "%.1f m  %s%s##hit%d", o.dist, ModelLabel(w.models()[o.model]).c_str(), o.soft ? "  (see-through)" : "", i);
-            if (ImGui::Selectable(t, i == w.hitSel)) { w.hitSel = i; w.pickNew = true; }
+            if (ImGui::Selectable(t, i == w.hitSel)) { w.hitSel = i; w.pickNew = true; w.editSelected=o.entity; }
         }
     }
     if (clear) { w.hits.clear(); w.hitSel = -1; w.pickNew = false; }
