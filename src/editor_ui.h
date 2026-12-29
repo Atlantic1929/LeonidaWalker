@@ -157,12 +157,22 @@ inline void Controls(WorldView& w) {
     }
 }
 inline editor::Vec Cross(editor::Vec a,editor::Vec b) { return {a[1]*b[2]-a[2]*b[1],a[2]*b[0]-a[0]*b[2],a[0]*b[1]-a[1]*b[0]}; }
-inline void Gizmo(WorldView& w,ImVec2 origin,ImVec2 size) {
+inline void Gizmo(WorldView& w,ImVec2 origin,ImVec2 size,int collision=-1,const editor::Vec* anchor=nullptr) {
     struct Drag { int axis=-1,mode=0; editor::Vec pivot{},dir{},radial{}; ImVec2 mouse{},screenDir{};
-        float units=1; std::vector<WorldView::TransformEntry> entries; };
+        float units=1; int collision=-1; editor::Matrix start=editor::Identity(), inverseOwner=editor::Identity(); std::vector<WorldView::TransformEntry> entries; };
     static Drag drag;
-    if(w.editSelected<0 || w.editSelection.empty()) { drag.axis=-1; w.editorDragging=false; return; }
-    auto e=w.Entity(w.editSelected); auto mat=MatrixOf(e); auto pivot=Pivot(w);
+    bool collisionValid=collision>=0 && (size_t)collision<w.project.collisions.size();
+    if(!collisionValid && (collision>=0 || w.editSelected<0 || w.editSelection.empty())) { drag.axis=-1; w.editorDragging=false; return; }
+    editor::Matrix mat; editor::Vec pivot;
+    if(collisionValid) {
+        const auto& c=w.project.collisions[collision];
+        mat=c.transform;
+        if(c.owner>=0 && (size_t)c.owner<w.project.items.size()) mat=editor::Multiply(w.project.items[c.owner].matrix,mat);
+        pivot=editor::Position(mat);
+        if(anchor) pivot=editor::TransformPoint(mat,*anchor);
+        else if(c.geometry) { editor::Vec mid{}; for(int a=0;a<3;a++) mid[a]=(c.geometry->lo[a]+c.geometry->hi[a])*.5f; pivot=editor::TransformPoint(mat,mid); }
+    } else { auto e=w.Entity(w.editSelected); mat=MatrixOf(e); pivot=Pivot(w); }
+    if(drag.axis>=0 && drag.collision!=collision) { drag.axis=-1; w.editorDragging=false; }
     if(drag.axis>=0) pivot=drag.pivot;
     editor::Matrix basis=Local() ? editor::Basis(mat) : editor::Identity();
     float f[3]={cosf(w.pitch)*cosf(w.yaw),cosf(w.pitch)*sinf(w.yaw),sinf(w.pitch)};
@@ -225,7 +235,13 @@ inline void Gizmo(WorldView& w,ImVec2 origin,ImVec2 size) {
             if(n<1) { drag.axis=-1; return; }
             drag.screenDir=ImVec2(x/n,y/n); drag.units=length/n;
         }
-        drag.entries=w.BeginTransform(LinkLod()); w.editorDragging=!drag.entries.empty();
+        drag.collision=collision;
+        if(collisionValid) {
+            const auto& c=w.project.collisions[collision];
+            drag.start=mat; drag.inverseOwner=editor::Identity();
+            if(c.owner>=0 && (size_t)c.owner<w.project.items.size() && !editor::Inverse(w.project.items[c.owner].matrix,drag.inverseOwner)) { drag.axis=-1; return; }
+            w.project.Checkpoint(); w.editorDragging=true;
+        } else { drag.entries=w.BeginTransform(LinkLod()); w.editorDragging=!drag.entries.empty(); }
         if(!w.editorDragging) drag.axis=-1;
     }
     if(drag.axis>=0) {
@@ -241,7 +257,9 @@ inline void Gizmo(WorldView& w,ImVec2 origin,ImVec2 size) {
             if(drag.mode==0) { amount=px*drag.units; if(Grid()) amount=editor::Snap(amount,GridStep()); }
             else { amount=expf(std::clamp(px*.01f,-6.f,6.f)); if(Grid()) amount=std::max(.001f,editor::Snap(amount,.1f)); }
         }
-        w.ApplyTransform(drag.entries,editor::Delta(drag.pivot,drag.dir,amount,drag.mode));
+        auto delta=editor::Delta(drag.pivot,drag.dir,amount,drag.mode);
+        if(collisionValid) w.project.collisions[collision].transform=editor::Multiply(drag.inverseOwner,editor::Multiply(delta,drag.start));
+        else w.ApplyTransform(drag.entries,delta);
         if(released) { drag.axis=-1; w.editorDragging=false; }
     }
 }

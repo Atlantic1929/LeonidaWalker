@@ -59,7 +59,8 @@ int main() {
         editor::Vec low={-2,-3,-4}, high={5,6,7}, gotLow{},gotHigh{};
         memcpy(header.data()+0x20,high.data(),12); memcpy(header.data()+0x30,low.data(),12);
         check(native_collision::Bounds(header,gotLow,gotHigh) && gotLow==low && gotHigh==high,"native bounds header");
-        header[0x10]=0; check(!native_collision::Bounds(header,gotLow,gotHigh),"invalid bounds type");
+        header[0x10]=4; check(native_collision::Bounds(header,gotLow,gotHigh),"plain geometry bounds");
+        header[0x10]=2; check(!native_collision::Bounds(header,gotLow,gotHigh),"invalid bounds type");
         auto box=editor::CollisionBox(2,4,6);
         check(box->vertices.size()==8 && box->indices.size()==36,"box geometry");
         check(box->lo[0]==-1 && box->hi[2]==3,"cached bounds");

@@ -1,53 +1,105 @@
 # Changelog
 
-## Unreleased — Native world collision display
-
 Development by suvyy.
 
-- Added automatic indexing and nearby loading of static native bounds from read-only archives.
-- Added filled, shaded collision overlays, native bound picking and copying into projects.
-- Added a configurable viewing range, indexing progress and a reusable bounds index cache.
-- Corrected the composite bound child count offset and added bounds header regression tests.
-- Verified the Windows build, CTest, native overlay, face selection and copying a local bound into the project. Cached projected faces when the camera is stationary.
+## 01. Unreleased — Phase 1 world editor
 
-## Unreleased — Phase 2 collision inspector and editor
+1. Added a separate world project layer with transform overrides, duplicates, catalog placement, hiding and removal.
+2. Added viewport selection, selection bounds, XYZ transform handles and an editable transform inspector.
+3. Added project undo and redo and versioned .lwproj files.
+4. Project overrides remain in memory while models stream out and back in. Rebinding checks source model and transform signatures when the world reloads.
+5. Game archives and the original world index are never written by the editor.
+6. Native map export, custom model import, archetypes, collision editing and interior editing remain future work.
 
-Development by suvyy.
+## 02. Unreleased — Entity editing improvements
 
-- Added project collision wireframes with overlay and collision-only display, viewport picking, bounds and material ID inspection.
-- Added original boxes, OBJ import, vertex and triangle editing, duplication, hiding and removal.
-- Added read-only import of supported native collision mesh and box geometry from explicit archive paths.
-- Added entity attachment and detachment. Attached collision transforms follow project entity edits across streaming.
-- Added collision undo and redo and version 3 project persistence. Versions 1 and 2 remain readable.
-- Added regression coverage for collision geometry, transforms, picking, persistence and OBJ validation.
-- Verified the Windows build and CTest suite. Manually exercised full-world loading, box creation, OBJ import, display modes, project reopening and attachment.
-- Native material assignments and unsupported primitives are not retained by the existing decoder. Native export remains future work.
+1. Added rotation rings, Ctrl-click multi-selection and group translation, rotation and scaling.
+2. Added local and world transform modes, grid snapping and ground snapping against loaded geometry.
+3. Added project parent/child relationships and optional linked LOD-family transformations.
+4. Added interior and collision reference fields to project entities.
+5. Updated selection bounds from model bounds and edited transforms.
+6. Extended project persistence to version 2 with hierarchy and association data. Version 1 projects remain readable.
+7. Preserved project overrides across streaming and added tests for transform math, hierarchy serialization and cycle rejection.
+8. Fixed reopening overrides when multiple catalog entries share a model path.
+9. Fixed restoring hidden entities and added a list selection toggle.
+10. Added scrolling and clipped rendering for large project lists and cached catalog filtering.
+11. Fixed gizmo transforms to apply the final pointer position on release.
+12. Tested full-world loading, project reopening, catalog placement, viewport transform handles, group edits, undo and redo, ground snapping and linked LOD edits on the local Windows build.
 
-## Unreleased — Entity editing improvements
+## 03. Unreleased — Phase 2 collision inspector and editor
 
-Development by suvyy.
+1. Added project collision wireframes with overlay and collision-only display, viewport picking, bounds and material ID inspection.
+2. Added original boxes, OBJ import, vertex and triangle editing, duplication, hiding and removal.
+3. Added read-only import of supported native collision mesh and box geometry from explicit archive paths.
+4. Added entity attachment and detachment. Attached collision transforms follow project entity edits across streaming.
+5. Added collision undo and redo and version 3 project persistence. Versions 1 and 2 remain readable.
+6. Added regression coverage for collision geometry, transforms, picking, persistence and OBJ validation.
+7. Verified the Windows build and CTest suite. Manually exercised full-world loading, box creation, OBJ import, display modes, project reopening and attachment.
+8. Native material assignments and unsupported primitives are not retained by the existing decoder. Native export remains future work.
 
-- Added rotation rings, Ctrl-click multi-selection and group translation, rotation and scaling.
-- Added local and world transform modes, grid snapping and ground snapping against loaded geometry.
-- Added project parent/child relationships and optional linked LOD-family transformations.
-- Added interior and collision reference fields to project entities.
-- Updated selection bounds from model bounds and edited transforms.
-- Extended project persistence to version 2 with hierarchy and association data. Version 1 projects remain readable.
-- Preserved project overrides across streaming and added tests for transform math, hierarchy serialization and cycle rejection.
-- Fixed reopening overrides when multiple catalog entries share a model path.
-- Fixed restoring hidden entities and added a list selection toggle.
-- Added scrolling and clipped rendering for large project lists and cached catalog filtering.
-- Fixed gizmo transforms to apply the final pointer position on release.
-- Tested full-world loading, project reopening, catalog placement, viewport transform handles, group edits, undo and redo, ground snapping and linked LOD edits on the local Windows build.
+## 04. Unreleased — Native world collision display
 
-## Unreleased — Phase 1 world editor
+1. Added automatic indexing and nearby loading of static native bounds from read-only archives.
+2. Added filled, shaded collision overlays, native bound picking and copying into projects.
+3. Added a configurable viewing range, indexing progress and a reusable bounds index cache.
+4. Corrected the composite bound child count offset and added bounds header regression tests.
+5. Verified the Windows build, CTest, native overlay, face selection and copying a local bound into the project. Cached projected faces when the camera is stationary.
 
-Development by suvyy, built on LeonidaWalker.
+## 05. Unreleased — Native collision extension
 
-- Added a separate world project layer with transform overrides, duplicates, catalog placement, hiding and removal.
-- Added viewport selection, selection bounds, XYZ transform handles and an editable transform inspector.
-- Added project undo and redo and versioned .lwproj files.
-- Project overrides remain in memory while models stream out and back in. Rebinding checks source model and transform signatures when the world reloads.
-- Game archives and the original world index are never written by the editor.
+1. Added asynchronous decoding of embedded drawable and fragment collision bounds, with entity and child transforms.
+2. Indexed interior placements and added nearby interior collision previews, room filtering and project copying. Interior resources are resolved by physics reference or an unambiguous matching asset or interior name.
+3. Preserved raw per-triangle native surface IDs in version 3 projects. Added surface coloring, a legend and ID filtering. Native material names remain unknown where no verified mapping is available.
+4. Added distance culling, shared decoded geometry and bounded collision caches. Copied native bounds are replaced by project previews while the project edit exists.
+5. Added synthetic tests for nested transforms, primitive bounds, material IDs, malformed data and project persistence. The world index is rebuilt once for the new interior placement data.
 
-Native map export, custom model import, archetypes, collision editing and interior editing remain future work.
+## 06. Unreleased — Collision viewport coverage
+
+1. Removed fixed limits on visible static bounds, embedded instances, interior placements and native preview triangles.
+2. Added conservative view culling and near-plane clipping for collision surfaces. Increased the default collision range to 10 km.
+3. Kept asynchronous decoding and byte-limited caches. The viewport still streams supported geometry within the configured range.
+4. Added synthetic view-culling tests. A live aerial overlay test showed low frame rates as geometry accumulated. The current overlay uses CPU projection and ImGui drawing and needs a GPU depth-tested rendering pass to reach the performance target.
+
+## 07. Unreleased — Collision viewport performance
+
+1. Restored the nearest 48 static bounds, 256 entity candidates, 64 interiors and 20,000 native preview triangles as temporary performance limits.
+2. Restored the 2 km default range and reduced instance decode batches. Full viewport coverage remains limited pending a GPU depth-tested renderer.
+
+## 08. Unreleased — Individual collision parts
+
+1. Preserve native composite leaf bounds and individual mesh polygons during decoding.
+2. Select and move only the clicked collision part. Project overrides hide the matching native part while leaving the rest visible.
+3. Added regression checks for part extraction and material preservation.
+4. Added Focus collision to frame the selected part up close.
+5. Verified in the Windows executable by focusing a native collision, dragging its translation gizmo, and checking undo and redo against the inspector bounds.
+
+## 09. Unreleased — Collision transform gizmos
+
+1. Selecting a native collision creates a nondestructive project override ready for editing.
+2. Added viewport translation, rotation and scale gizmos for project collisions, with local coordinates, grid snapping and undo support.
+3. Gizmos pivot around the collision bounds center. Original archives remain read-only.
+
+## 10. Unreleased — Collision picking
+
+1. Route left and right viewport clicks through the world viewport hit target for collision selection.
+2. Show the copy action for embedded and interior collisions even when static world bounds are hidden.
+
+## 11. Unreleased — DirectX 12 collision rendering
+
+1. Replaced CPU-projected collision faces with a native DirectX 12 pass using the world depth buffer.
+2. Added shared GPU vertex and index buffers, instanced draws, material colors, X-ray, wireframe and collision-only modes.
+3. Added frustum and distance culling, adaptive upload and GPU memory budgets, and fence-safe resource retirement.
+4. Kept project collision picking, transform gizmos, edits, persistence and undo/redo. Original archives remain read-only.
+5. Added a fixed-camera benchmark with CSV output for frame times, process CPU usage, GPU engine usage when available, local VRAM usage, collision triangles and draw calls.
+6. Built the Windows executable and passed both regression test suites. The native overlay was visually checked on the RX 6750 XT.
+7. Replaced fixed nearby collision and interior counts with memory-based decoding budgets.
+8. The preliminary aerial benchmark recorded 65.82 FPS disabled and 59.45 FPS enabled. This run preceded removal of the fixed nearby counts. Results are in collision-benchmark-20261229-005003-063.csv. Close-up and dense-interior benchmark results remain unverified.
+
+## 12. Future roadmap
+
+1. **Collision rendering** — Profile and refine GPU streaming, transparency and occlusion on the target PC.
+2. **Custom model importer** — Import original models into nondestructive project assets with validation.
+3. **Archetype editor** — Edit project archetypes and their resource references.
+4. **MLO editor** — Edit interior rooms, portals and collision associations.
+5. **DCC integration** — Explore Blender and 3ds Max workflows.
+6. **Native export** — Validate generated resources before offering export. Keep original archives read-only.

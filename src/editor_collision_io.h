@@ -8,7 +8,7 @@ inline void WriteCollisions(std::ostream& f,const std::vector<Collision>& cs,std
         const auto& c=cs[i]; if(!c.geometry) throw std::runtime_error("Missing collision geometry");
         ValidateGeometry(*c.geometry);
         if(i) f << ',';
-        f << "{\"name\":" << quote(c.name) << ",\"owner\":" << c.owner << ",\"material\":" << c.material
+        f << "{\"name\":" << quote(c.name) << ",\"nativeSource\":" << quote(c.nativeSource) << ",\"owner\":" << c.owner << ",\"material\":" << c.material
           << ",\"hidden\":" << (c.hidden?"true":"false") << ",\"matrix\":[";
         for(int j=0;j<12;j++) { if(j) f << ','; f << c.transform[j]; }
         f << "],\"vertices\":[";
@@ -17,6 +17,8 @@ inline void WriteCollisions(std::ostream& f,const std::vector<Collision>& cs,std
         }
         f << "],\"indices\":[";
         for(size_t j=0;j<c.geometry->indices.size();j++) { if(j) f << ','; f << c.geometry->indices[j]; }
+        f << "],\"surfaceIds\":[";
+        for(size_t j=0;j<c.geometry->triangleMaterials.size();j++) { if(j) f << ','; f << '"' << c.geometry->triangleMaterials[j] << '"'; }
         f << "]}";
     }
     f << "]";
@@ -30,7 +32,7 @@ inline std::vector<Collision> ReadCollisions(const json::Value& cs,size_t owners
     };
     std::vector<Collision> out;
     for(const auto& v:cs.arr) {
-        Collision c; c.name=v["name"].str(); c.owner=v["owner"].i32(-2);
+        Collision c; c.name=v["name"].str(); c.nativeSource=v["nativeSource"].str(); c.owner=v["owner"].i32(-2);
         double mat=v["material"].num(-1);
         if(c.owner< -1 || c.owner>=(int)owners || mat<0 || mat>UINT32_MAX || std::floor(mat)!=mat ||
            !v["matrix"].isArr() || v["matrix"].size()!=12) throw std::runtime_error("Invalid collision");
@@ -47,6 +49,14 @@ inline std::vector<Collision> ReadCollisions(const json::Value& cs,size_t owners
         for(const auto& n:is.arr) {
             double x=n.num(-1); if(x<0 || x>=g->vertices.size() || std::floor(x)!=x) throw std::runtime_error("Invalid collision index");
             g->indices.push_back((uint32_t)x);
+        }
+        const auto& ids=v["surfaceIds"];
+        if(ids.isArr()) {
+            if(ids.size()!=0 && ids.size()!=g->indices.size()/3) throw std::runtime_error("Invalid surface IDs");
+            for(const auto& id:ids.arr) {
+                auto s=id.str(); if(s.empty() || s.size()>20 || s.find_first_not_of("0123456789")!=std::string::npos) throw std::runtime_error("Invalid surface ID");
+                g->triangleMaterials.push_back(std::stoull(s));
+            }
         }
         ValidateGeometry(*g); c.geometry=g; out.push_back(std::move(c));
     }

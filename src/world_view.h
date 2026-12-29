@@ -199,6 +199,7 @@ public:
     void KeepGrass(const std::vector<float>& boxes);      // only batches in these areas (x0, y0, x1, y1 each); none: all
     size_t grassBatches() const { return grass_.size(); }
 
+    bool collisionPass=false, cameraLocked=false;
     void Draw(float w, float h);           // input, visibility, rendering
     int NextRequest();                     // nearest visible model not loaded yet (marks it Requested), or -1
     void OnMesh(int model, std::vector<WorldPart>&& parts, int lod, const float* until = nullptr, std::unique_ptr<PackedMesh> made = nullptr);      // until: the distances of the levels of detail, 4
@@ -207,6 +208,8 @@ public:
     void Home();                           // camera above the middle of the area, looking down at it
     void SetCamera(float x, float y, float z, float yawDeg, float pitchDeg);
 
+    bool collectCollisionCandidates=false;
+    std::vector<int> collisionCandidates;
     std::vector<WorldModel>& models() { return models_; }
     size_t entityCount() const { return ents_.size() + insts_.size(); }
     WorldEntity Entity(int i) const;        // an instance's with all that follows from its record
@@ -277,7 +280,7 @@ public:
     float pickAt[2] = {-1, -1};            // testing aid: click here (0..1) once everything in view is loaded
 
     editor::Project project;
-    bool editorDragging = false, collisionPicking = false;
+    bool editorDragging = false, collisionPicking = false, collisionClick = false;
     int editSelected = -1;
     std::vector<int> editSelection;
     struct TransformEntry { int slot; editor::Matrix start; };

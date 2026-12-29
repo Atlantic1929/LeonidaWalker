@@ -19,6 +19,7 @@
 #include "parallel.h"
 #include "rt_shadow.h"
 #include "world_index.h"
+#include "collision_gpu.h"
 
 template <class T> static void SafeRelease(void*& p) { if (p) { ((T*)p)->Release(); p = nullptr; } }
 #define REL(T, p) SafeRelease<T>(*(void**)&(p))
@@ -2712,8 +2713,11 @@ void WorldView::Draw(float w, float h) {
     int W = std::max(16, (int)w), H = std::max(16, (int)h);
     ImVec2 p0 = ImGui::GetCursorScreenPos();
     ImGui::InvisibleButton("##world3d", ImVec2((float)W, (float)H), ImGuiButtonFlags_MouseButtonLeft | ImGuiButtonFlags_MouseButtonRight);
-    bool hovered = ImGui::IsItemHovered(), active = ImGui::IsItemActive();
     ImGuiIO& io = ImGui::GetIO();
+    bool hovered = !cameraLocked && ImGui::IsItemHovered(), active = !cameraLocked && ImGui::IsItemActive();
+    collisionClick = collisionPicking && !orbit && !editorDragging && hovered &&
+        ((ImGui::IsMouseReleased(ImGuiMouseButton_Right) && io.MouseDragMaxDistanceSqr[1] < 16) ||
+         (ImGui::IsMouseReleased(ImGuiMouseButton_Left) && io.MouseDragMaxDistanceSqr[0] < 16));
     // a right click that did not turn the camera
     bool pick = !orbit && !editorDragging && !collisionPicking && hovered && ((ImGui::IsMouseReleased(ImGuiMouseButton_Right) && io.MouseDragMaxDistanceSqr[1] < 16) || (ImGui::IsMouseReleased(ImGuiMouseButton_Left) && io.MouseDragMaxDistanceSqr[0] < 16));
     float pickX = (io.MousePos.x - p0.x) / W, pickY = (io.MousePos.y - p0.y) / H;
@@ -3211,6 +3215,17 @@ void WorldView::Draw(float w, float h) {
             if(wantCasters && v.d<rtDistance+v.e.radius) casters.push_back(i);
         }
     }
+    collisionCandidates.clear();
+    if(collectCollisionCandidates) {
+        std::vector<std::pair<float,int>> collisionNear;
+        for(auto [model,id]:inst) if(id>=0 && model>=0 && (size_t)model<models_.size()) {
+            auto e=Entity(id); float d=0;
+            for(int a=0;a<3;a++) { float x=e.center[a]-cam[a]; d+=x*x; }
+            collisionNear.push_back({d,id});
+        }
+        std::sort(collisionNear.begin(),collisionNear.end());
+        for(size_t i=0;i<std::min<size_t>(256,collisionNear.size());i++) collisionCandidates.push_back(collisionNear[i].second);
+    }
     if(groundPending) {
         groundPending=false; groundReady=false;
         if(editSelected>=0) {
@@ -3305,7 +3320,7 @@ void WorldView::Draw(float w, float h) {
     UINT nvp = 1; D3D11_VIEWPORT oldVp; ctx->RSGetViewports(&nvp, &oldVp);
     const float skyWorld[4] = {0.55f, 0.66f, 0.78f, 1}, skyModel[4] = {0.27f, 0.29f, 0.32f, 1};
     const float* sky = orbit ? skyModel : skyWorld;
-    rtActive = rtTargets_ && rtShadows && textured && !wire;
+    rtActive = rtTargets_ && rtShadows && textured && !wire && !(collisionPass && collision_gpu::Only());
     const UINT nRt = rtActive ? 2 : 1;               // the direct sunlight on its own is only for the shadow rays
     if (wet_) { ReadRoofs(); if (!above.empty()) DrawRoofs(above); }
     ctx->ClearRenderTargetView((ID3D11RenderTargetView*)msaaRtv_, sky);
@@ -4011,6 +4026,7 @@ void WorldView::Draw(float w, float h) {
     }
     else if (wet_ && depthSrv_) { ctx->OMSetRenderTargets(0, nullptr, nullptr); ctx->CopyResource((ID3D11Texture2D*)depthCopy_, (ID3D11Texture2D*)depthTex_); }
     past_ = wet_ && depthSrv_; memcpy(pastVp_, &vp.m[0][0], 64);
+    if(collisionPass && collision_gpu::Active()) collision_gpu::Draw(msaaTex_,depthTex_,&vp.m[0][0],W,H);
     PERF("clouds");
     ctx->OMSetRenderTargets(0, nullptr, nullptr);
     ctx->RSSetState((ID3D11RasterizerState*)rsSolid_); ctx->OMSetDepthStencilState((ID3D11DepthStencilState*)dsLine_, 0);

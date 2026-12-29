@@ -3,6 +3,10 @@ project(LeonidaWalker CXX)
 
 include(CTest)
 if(BUILD_TESTING)
+    add_executable(native_collision_tests tests/native_collision_tests.cpp)
+    target_include_directories(native_collision_tests PRIVATE src)
+    target_compile_features(native_collision_tests PRIVATE cxx_std_17)
+    add_test(NAME native_collision_tests COMMAND native_collision_tests)
     add_executable(editor_project_tests tests/editor_project_tests.cpp)
     target_include_directories(editor_project_tests PRIVATE src)
     target_compile_features(editor_project_tests PRIVATE cxx_std_17)
@@ -24,7 +28,7 @@ add_custom_command(
     DEPENDS ${CMAKE_SOURCE_DIR}/src/rt_shadow.hlsl
     COMMENT "dxc rt_shadow.hlsl")
 add_executable(LeonidaWalker WIN32
-    src/editor_world.cpp
+    src/collision_gpu.cpp src/editor_world.cpp
     src/editor_selection.cpp
     src/main.cpp
     src/ttpf.cpp

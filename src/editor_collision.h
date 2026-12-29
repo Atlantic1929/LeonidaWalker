@@ -10,13 +10,16 @@
 #include <cstdint>
 
 namespace editor {
+struct CollisionPart { uint32_t first=0, count=0; };
 struct CollisionGeometry {
     std::vector<Vec> vertices;
     std::vector<uint32_t> indices;
+    std::vector<CollisionPart> parts; // native leaf bounds or polygons, in index order
+    std::vector<uint64_t> triangleMaterials; // empty for project meshes without native surface IDs
     mutable Vec lo{},hi{};
 };
 struct Collision {
-    std::string name;
+    std::string name, nativeSource; // optional read-only source identity for replacement previews
     int owner=-1; // project entity slot, or -1 for world space
     Matrix transform=Identity(); // relative to owner when attached
     uint32_t material=0;
@@ -29,6 +32,7 @@ inline Vec TransformPoint(const Matrix& m,Vec p) {
 inline void ValidateGeometry(const CollisionGeometry& g) {
     if(g.vertices.empty() || g.vertices.size()>1000000 || g.indices.empty() || g.indices.size()>6000000 || g.indices.size()%3)
         throw std::runtime_error("Invalid collision mesh size");
+    if(!g.triangleMaterials.empty() && g.triangleMaterials.size()!=g.indices.size()/3) throw std::runtime_error("Invalid collision materials");
     g.lo=g.hi=g.vertices[0];
     for(auto v:g.vertices) for(int a=0;a<3;a++) {
         float x=v[a]; if(!std::isfinite(x) || std::abs(x)>1e8f) throw std::runtime_error("Invalid collision vertex");

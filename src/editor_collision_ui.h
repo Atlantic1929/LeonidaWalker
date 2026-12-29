@@ -4,9 +4,49 @@
 #include <future>
 namespace collision_ui {
 inline native_collision::Preview& Native() { static native_collision::Preview p; return p; }
-inline bool& ShowNative() { static bool show=true; return show; }
+inline native_collision::Instances& Embedded() { static native_collision::Instances p; return p; }
 inline int& Mode() { static int v=0; return v; }
+inline bool& ShowInterior() { static bool show=true; return show; }
+inline native_collision::Interiors& Interior() { static native_collision::Interiors p; return p; }
+inline bool& ShowEmbedded() { static bool show=true; return show; }
+inline bool& Xray() { static bool v=false; return v; }
+inline bool& Wire() { static bool v=false; return v; }
+inline bool& CurrentRoom() { static bool show=false; return show; }
+inline ImU32 SurfaceColor(uint64_t id) {
+    const ImU32 palette[]={IM_COL32(220,75,205,255),IM_COL32(90,205,130,255),IM_COL32(90,180,220,255),IM_COL32(235,190,80,255),IM_COL32(160,135,225,255)};
+    uint64_t h=id^(id>>32); h*=11400714819323198485ull; return palette[(h>>32)%5];
+}
+inline uint64_t& MaterialFilter() { static uint64_t id=UINT64_MAX; return id; }
+inline bool& FilterEnabled() { static bool enabled=false; return enabled; }
+inline bool& ShowNative();
+inline std::vector<native_collision::Shape> Shapes() {
+    std::vector<native_collision::Shape> out;
+    if(ShowNative()) out=Native().visible;
+    if(ShowEmbedded() || ShowInterior()) for(auto& s:Embedded().visible)
+        if((s.entity>=0 && ShowEmbedded()) || (s.entity< -1 && ShowInterior())) out.push_back(s);
+    return out;
+}
+inline void UpdateInstances(WorldView& w,const std::shared_ptr<NativeMeshes>& meshes,const std::wstring& cache,double now) {
+    if(!w.collectCollisionCandidates && !(Mode()!=0 && ShowInterior())) return;
+    std::vector<native_collision::InstanceRequest> requests;
+    for(int id:w.collisionCandidates) {
+        auto e=w.Entity(id);
+        if(e.model<0 || (size_t)e.model>=w.models().size()) continue;
+        auto& model=w.models()[e.model]; if(model.path.empty()) continue;
+        float d=0; for(int a=0;a<3;a++) { float x=e.center[a]-w.cam[a]; d+=x*x; }
+        if(d>Native().radius*Native().radius) continue;
+        native_collision::InstanceRequest q; q.path=model.path; q.drawable=model.drawable; q.entity=id;
+        memcpy(q.transform.data(),e.m,48);
+        q.room=e.inside?w.RoomAt(e.center):-1;
+        requests.push_back(std::move(q));
+    }
+    if(Mode()!=0 && ShowInterior()) Interior().Append((std::filesystem::path(cache)/L"native_all.interior_collision").wstring(),Native(),w.cam,Native().radius,now,requests);
+    Embedded().Tick(meshes,requests,now);
+}
+inline bool& ShowNative() { static bool show=true; return show; }
 inline int& Selected() { static int v=-1; return v; }
+inline int& AnchorIndex() { static int v=-1; return v; }
+inline editor::Vec& AnchorPoint() { static editor::Vec v{}; return v; }
 inline editor::Matrix Owner(WorldView& w,int slot) { return slot>=0 && (size_t)slot<w.project.items.size() ? w.project.items[slot].matrix : editor::Identity(); }
 inline editor::Matrix World(WorldView& w,const editor::Collision& c) { return editor::Multiply(Owner(w,c.owner),c.transform); }
 inline void Controls(WorldView& w,const std::shared_ptr<NativeMeshes>& meshes) {
@@ -24,23 +64,83 @@ inline void Controls(WorldView& w,const std::shared_ptr<NativeMeshes>& meshes) {
     if(!ImGui::CollapsingHeader("Collision inspector")) { w.collisionPicking=Mode()!=0; return; }
     const char* modes[]={"Off","Overlay","Collision only"};
     ImGui::Combo("Collision display",&Mode(),modes,3);
+    auto& bench=collision_bench::Current();
+    if(!bench.Active()) {
+        if(ImGui::Button("Benchmark collision at current camera")) {
+            bench.Start(w.cam,w.yaw,w.pitch,Mode()); if(!Mode()) Mode()=1;
+        }
+    } else {
+        ImGui::Text("Benchmark %s, frame %d / 330",bench.phase?"enabled":"disabled",bench.frame);
+        if(ImGui::Button("Cancel benchmark")) { Mode()=bench.oldMode; bench.Stop(); }
+    }
+    if(Mode()) {
+        ImGui::Checkbox("X-ray",&Xray()); ImGui::SameLine(); ImGui::Checkbox("Wireframe",&Wire());
+        auto g=collision_gpu::GetStats();
+        if(g.available) ImGui::Text("GPU collision: %llu draws, %llu instances, %llu triangles, %.0f / %.0f MiB, %llu pending",
+            g.draws,g.instances,g.triangles,g.bytes/1048576.,g.budget/1048576.,g.pending);
+        if(!dx12::On()) ImGui::TextColored(C_DIM,"Collision rendering requires DirectX 12.");
+    }
     ImGui::Checkbox("Show native world bounds",&ShowNative());
+    ImGui::Checkbox("Show embedded model bounds",&ShowEmbedded());
+    ImGui::Checkbox("Show interior bounds",&ShowInterior());
+    if(ShowInterior() && Mode()) ImGui::TextWrapped("%s",Interior().status.c_str());
+    if(Mode() && (ShowEmbedded() || ShowInterior())) {
+        size_t models=0, interiors=0;
+        for(auto& s:Embedded().visible) { if(s.entity>=0) ++models; else ++interiors; }
+        ImGui::Text("Decoded instances: %zu models, %zu interiors",models,interiors);
+    }
+    ImGui::Checkbox("Filter to current room",&CurrentRoom());
+    if(CurrentRoom()) ImGui::Text("Current room %d",w.room);
+    ImGui::Checkbox("Filter by surface ID",&FilterEnabled());
+    if(FilterEnabled()) {
+        uint64_t id=MaterialFilter();
+        if(ImGui::InputScalar("Surface ID",ImGuiDataType_U64,&id)) MaterialFilter()=id;
+    }
+    if(Mode() && ImGui::TreeNode("Native surface legend")) {
+        static std::vector<const editor::CollisionGeometry*> previous;
+        static std::map<uint64_t,size_t> ids;
+        std::set<const editor::CollisionGeometry*> seen;
+        std::vector<const editor::CollisionGeometry*> current;
+        auto shapes=Shapes();
+        for(auto& s:shapes) if(s.geometry && seen.insert(s.geometry.get()).second) current.push_back(s.geometry.get());
+        if(current!=previous) {
+            ids.clear(); previous=current;
+            for(auto g:current) for(auto id:g->triangleMaterials) ++ids[id];
+        }
+        size_t shown=0;
+        for(auto [id,count]:ids) {
+            if(shown++>=128) { ImGui::TextUnformatted("Showing first 128 IDs"); break; }
+            ImGui::PushID((int)shown);
+            auto p=ImGui::GetCursorScreenPos(); float h=ImGui::GetTextLineHeight();
+            ImGui::GetWindowDrawList()->AddRectFilled(p,ImVec2(p.x+h,p.y+h),SurfaceColor(id));
+            ImGui::Dummy(ImVec2(h,h)); ImGui::SameLine();
+            char label[100]; snprintf(label,sizeof label,"ID %016llX | key %u | name unknown (%zu)",(unsigned long long)id,(unsigned)native_collision::MaterialKey(id),count);
+            if(ImGui::Selectable(label,FilterEnabled() && MaterialFilter()==id)) { MaterialFilter()=id; FilterEnabled()=true; }
+            ImGui::PopID();
+        }
+        ImGui::TreePop();
+    }
     ImGui::DragFloat("Native collision range",&Native().radius,5,50,5000,"%.0f m");
     if(Mode() && ShowNative()) {
         ImGui::TextWrapped("%s | %zu nearby loaded | %zu unavailable",Native().status.c_str(),Native().visible.size(),Native().Failed());
         if(!Native().Ready() && Native().total->load()) ImGui::Text("Bounds headers %zu / %zu",Native().scanned->load(),Native().total->load());
-        if(!Native().selected.empty()) {
+        }
+    if(Mode() && !Native().selected.empty()) {
             ImGui::TextWrapped("Native bound: %s",Native().selected.c_str());
-            for(const auto& s:Native().visible) if(s.record.path==Native().selected && s.geometry) {
+            for(const auto& s:Shapes()) if(s.Key()==Native().selected && s.geometry) {
                 if(ImGui::Button("Copy native bound to project")) {
-                    w.project.Checkpoint(); editor::Collision c; c.name=s.record.path; c.geometry=s.geometry;
+                    w.project.Checkpoint(); editor::Collision c; c.name=s.record.path; c.geometry=s.geometry; c.nativeSource=s.entity>=0?s.record.path:s.Key();
+                    c.transform=s.transform;
+                    if(s.entity>=0) {
+                        int slot=w.ProjectIndex(s.entity); if(slot<0) slot=w.EditItem(s.entity);
+                        if(slot>=0) editor::CollisionAttach(c,slot,Owner(w,slot),s.transform);
+                    }
                     w.project.collisions.push_back(std::move(c)); Selected()=(int)w.project.collisions.size()-1;
                     Native().selected.clear();
                 }
                 break;
             }
         }
-    }
     ImGui::InputText("Collision name",name,sizeof name);
     ImGui::DragFloat3("Box dimensions",dims,.1f,.001f,100000.f);
     if(ImGui::Button("Add box")) {
@@ -61,13 +161,8 @@ inline void Controls(WorldView& w,const std::shared_ptr<NativeMeshes>& meshes) {
     if(ImGui::Button("Read collision resource") && native[0] && meshes) {
         std::string path=native;
         job=std::async(std::launch::async,[meshes,path]()->std::shared_ptr<const editor::CollisionGeometry> {
-            rpf9::Entry e; auto bytes=meshes->files().Read(path,&e); decode::Mesh m;
-            if(e.version==6) m=decode::Collision(bytes,e.system);
-            else if(e.version==3) { if(!decode::HolderCollision(bytes,e.system,m)) throw std::runtime_error("Resource has no collision"); }
-            else throw std::runtime_error("Expected resource type 6 or 3");
-            auto g=std::make_shared<editor::CollisionGeometry>();
-            for(size_t i=0;i+2<m.pos.size();i+=3) g->vertices.push_back({m.pos[i],m.pos[i+1],m.pos[i+2]});
-            g->indices=std::move(m.idx); editor::ValidateGeometry(*g); return g;
+            rpf9::Entry e; auto bytes=meshes->files().Read(path,&e);
+            return native_collision::ReadGeometry(std::move(bytes),e.system,e.version);
         });
     }
     ImGui::EndDisabled();
@@ -86,6 +181,13 @@ inline void Controls(WorldView& w,const std::shared_ptr<NativeMeshes>& meshes) {
     int n=Selected();
     if(n>=0 && (size_t)n<w.project.collisions.size()) {
         auto& c=w.project.collisions[n];
+        ImGui::TextUnformatted("Collision gizmo");
+        ImGui::RadioButton("Translate##collision",&world_editor_ui::Mode(),0); ImGui::SameLine();
+        ImGui::RadioButton("Rotate##collision",&world_editor_ui::Mode(),1); ImGui::SameLine();
+        ImGui::RadioButton("Scale##collision",&world_editor_ui::Mode(),2); ImGui::SameLine();
+        ImGui::Checkbox("Local##collision",&world_editor_ui::Local()); ImGui::SameLine();
+        ImGui::Checkbox("Grid snap##collision",&world_editor_ui::Grid());
+        ImGui::DragFloat("Grid step##collision",&world_editor_ui::GridStep(),.1f,.01f,1000.f);
         char buf[128]; snprintf(buf,sizeof buf,"%s",c.name.c_str());
         bool changed=ImGui::InputText("Object name",buf,sizeof buf);
         if(ImGui::IsItemActivated()) w.project.Checkpoint();
@@ -123,6 +225,13 @@ inline void Controls(WorldView& w,const std::shared_ptr<NativeMeshes>& meshes) {
                 boundsGeometry=c.geometry; boundsMatrix=matrix;
             }
             ImGui::Text("World bounds %.2f %.2f %.2f to %.2f %.2f %.2f",lo[0],lo[1],lo[2],hi[0],hi[1],hi[2]);
+            if(ImGui::Button("Focus collision")) {
+                editor::Vec center{},half{};
+                for(int a=0;a<3;a++) { center[a]=(lo[a]+hi[a])*.5f; half[a]=(hi[a]-lo[a])*.5f; }
+                float distance=std::clamp(sqrtf(editor::Dot(half,half))*2.8f,4.f,1000.f);
+                float f[3]={cosf(w.pitch)*cosf(w.yaw),cosf(w.pitch)*sinf(w.yaw),sinf(w.pitch)};
+                w.SetCamera(center[0]-f[0]*distance,center[1]-f[1]*distance,center[2]-f[2]*distance,w.yaw*57.2957795f,w.pitch*57.2957795f);
+            }
             if(ImGui::TreeNode("Triangle editor")) {
                 static int triangle=0;
                 static int proposed[3]={0,1,2};
@@ -143,6 +252,7 @@ inline void Controls(WorldView& w,const std::shared_ptr<NativeMeshes>& meshes) {
                     try {
                         auto g=std::make_shared<editor::CollisionGeometry>(*c.geometry);
                         for(int a:proposed) g->indices.push_back((uint32_t)a);
+                        if(!g->triangleMaterials.empty()) g->triangleMaterials.push_back(UINT64_MAX);
                         editor::ValidateGeometry(*g); w.project.Checkpoint(); c.geometry=g; triangle=count; error.clear();
                     } catch(const std::exception& e) { error=e.what(); }
                 }
@@ -150,6 +260,7 @@ inline void Controls(WorldView& w,const std::shared_ptr<NativeMeshes>& meshes) {
                 if(ImGui::Button("Remove triangle")) {
                     auto g=std::make_shared<editor::CollisionGeometry>(*c.geometry);
                     g->indices.erase(g->indices.begin()+triangle*3,g->indices.begin()+triangle*3+3);
+                    if(!g->triangleMaterials.empty()) g->triangleMaterials.erase(g->triangleMaterials.begin()+triangle);
                     editor::ValidateGeometry(*g); w.project.Checkpoint(); c.geometry=g;
                 }
                 ImGui::EndDisabled(); ImGui::TreePop();

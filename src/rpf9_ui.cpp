@@ -1,5 +1,8 @@
 // The game's archives: tree, previews, textures and models; the world and the model viewer. The files are read by service.h and native_mesh.h.
 #include "app_common.h"
+#include "collision_gpu.h"
+#include "collision_benchmark.h"
+#include "d3d12_layer.h"
 #include "clothes.h"
 #include <shellapi.h>
 #include "rt_shadow.h"
@@ -28,6 +31,8 @@ extern std::string g_gpuName, g_apiName;
 #include "native_mesh.h"
 #include "editor_collision_import.h"
 #include "native_collision_preview.h"
+#include "native_collision_instances.h"
+#include "native_interior_collisions.h"
 #include "decode.h"
 #include <future>
 #include "timecycle_files.h"
@@ -1539,8 +1544,11 @@ void OpenTilePicker() {
 }
 
 #include "editor_ui.h"
+
+
 #include "editor_collision_ui.h"
 #include "editor_collision_draw.h"
+#include "collision_gpu_ui.h"
 
 void DrawWorld() {
     WorldView& w = S.world;
@@ -1576,7 +1584,7 @@ void DrawWorld() {
     ImGui::SameLine(); if (ImGui::Button("Home (H)")) w.Home();
     if (ImGui::IsItemHovered()) ImGui::SetTooltip("Above the middle of what is loaded, looking down at it");
 
-    if(!w.empty()) { world_editor_ui::Controls(w); collision_ui::Controls(w,S.meshes); collision_ui::Native().enabled=collision_ui::ShowNative() && collision_ui::Mode()!=0; collision_ui::Native().Tick(S.meshes,IndexPaths(),w.cam,ImGui::GetTime()); }
+    if(!w.empty()) { world_editor_ui::Controls(w); collision_ui::Controls(w,S.meshes); collision_ui::Native().enabled=(collision_ui::ShowNative() || collision_ui::ShowInterior()) && collision_ui::Mode()!=0; collision_ui::Native().Tick(S.meshes,IndexPaths(),w.cam,ImGui::GetTime(),w.yaw,w.pitch,ImGui::GetIO().DisplaySize.x/std::max(1.f,ImGui::GetIO().DisplaySize.y)); }
     ImVec2 p0 = ImGui::GetCursorScreenPos(), sz = ImGui::GetContentRegionAvail();
     if (sz.x < 20 || sz.y < 20) return;
     ImDrawList* dl = ImGui::GetWindowDrawList();
@@ -1593,7 +1601,17 @@ void DrawWorld() {
         CenterMessage(dl, p0, sz, msg, S.worldErr.empty() ? IM_COL32(200, 205, 215, 255) : IM_COL32(230, 100, 107, 255));
         return;
     }
-    w.Draw(sz.x, sz.y); collision_ui::Draw(w,p0,sz); if(!w.collisionPicking) world_editor_ui::Gizmo(w,p0,sz); static const bool film = getenv("TTPF_FILM") != nullptr; if (film) return;      // (no text in the picture)
+    w.collisionPass=collision_ui::Mode()!=0; w.collectCollisionCandidates=collision_ui::Mode()!=0 && collision_ui::ShowEmbedded();
+    auto& bench=collision_bench::Current();
+    w.cameraLocked=bench.Active();
+    if(w.cameraLocked) { memcpy(w.cam,bench.cam,sizeof(w.cam)); w.yaw=bench.yaw; w.pitch=bench.pitch; }
+    collision_ui::PrepareGpu(w,sz.x/std::max(1.f,sz.y));
+    w.Draw(sz.x, sz.y); collision_ui::UpdateInstances(w,S.meshes,IndexPaths().cache,ImGui::GetTime());
+    if(bench.Active()) {
+        auto stats=bench.phase?collision_gpu::GetStats():collision_gpu::Stats{};
+        bench.Tick(ImGui::GetIO().DeltaTime*1000.,stats,collision_gpu::LocalUsage());
+        if(!bench.Active()) collision_ui::Mode()=bench.oldMode;
+    } collision_ui::Draw(w,p0,sz); if(w.collisionPicking) { if(collision_ui::Selected()>=0) world_editor_ui::Gizmo(w,p0,sz,collision_ui::Selected(),collision_ui::AnchorIndex()==collision_ui::Selected()?&collision_ui::AnchorPoint():nullptr); } else world_editor_ui::Gizmo(w,p0,sz); static const bool film = getenv("TTPF_FILM") != nullptr; if (film) return;      // (no text in the picture)
     char st[256];
     snprintf(st, sizeof st, "%d visible   %d drawn   %d loading   %d draw calls   models %d / %zu loaded (%d failed)   %.0f MB",
              w.visible, w.drawn, w.waiting, w.draws, w.loaded, w.models().size(), w.failed, w.gpuBytes / 1048576.0);

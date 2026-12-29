@@ -24,6 +24,7 @@
 #include "imgui_impl_win32.h"
 #include "imgui_impl_dx11.h"
 #include "d3d12_layer.h"
+#include "collision_gpu.h"
 #include "native_mesh.h"
 #include "service.h"
 #include "timecycle_files.h"
@@ -90,6 +91,7 @@ static bool CreateDevice(HWND h, bool allow12) {
     CreateRT(); return true;
 }
 static void CleanupDevice() {
+    collision_gpu::Shutdown();
     rt::Shutdown();
     CleanupRT();
     if (g_swap) g_swap->Release();
