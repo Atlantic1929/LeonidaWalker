@@ -1,6 +1,7 @@
 #include "editor_project.h"
 #include "editor_transform.h"
 #include "editor_collision_import.h"
+#include "native_bounds_header.h"
 #include <iostream>
 #include <filesystem>
 #include <stdexcept>
@@ -54,6 +55,11 @@ int main() {
         check(cycleRejected,"cycle rejected");
         p.items[0].model=3; p.items[0].source=42;
         check(p.FindSource(42)==0,"source lookup");
+        std::vector<uint8_t> header(64); header[0x10]=6;
+        editor::Vec low={-2,-3,-4}, high={5,6,7}, gotLow{},gotHigh{};
+        memcpy(header.data()+0x20,high.data(),12); memcpy(header.data()+0x30,low.data(),12);
+        check(native_collision::Bounds(header,gotLow,gotHigh) && gotLow==low && gotHigh==high,"native bounds header");
+        header[0x10]=0; check(!native_collision::Bounds(header,gotLow,gotHigh),"invalid bounds type");
         auto box=editor::CollisionBox(2,4,6);
         check(box->vertices.size()==8 && box->indices.size()==36,"box geometry");
         check(box->lo[0]==-1 && box->hi[2]==3,"cached bounds");

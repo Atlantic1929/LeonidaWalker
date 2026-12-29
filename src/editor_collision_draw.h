@@ -27,6 +27,56 @@ inline void Draw(WorldView& w,ImVec2 origin,ImVec2 size) {
         ray=editor::Unit(ray);
     }
     float best=1e30f; int hit=-1; size_t budget=30000;
+    std::string nativeHit;
+    if(ShowNative()) {
+        struct Face { ImVec2 p[3]; float depth; ImU32 color; };
+        static std::vector<Face> faces;
+        static std::array<float,9> lastView{};
+        static std::vector<const editor::CollisionGeometry*> lastShapes;
+        static std::string lastSelection;
+        std::array<float,9> view={w.cam[0],w.cam[1],w.cam[2],w.yaw,w.pitch,origin.x,origin.y,size.x,size.y};
+        std::vector<const editor::CollisionGeometry*> shapes;
+        for(const auto& s:Native().visible) shapes.push_back(s.geometry.get());
+        bool rebuild=view!=lastView || shapes!=lastShapes || lastSelection!=Native().selected;
+        if(rebuild) { faces.clear(); faces.reserve(20000); lastView=view; lastShapes=shapes; lastSelection=Native().selected; }
+        for(const auto& s:Native().visible) {
+            if(!s.geometry) continue;
+            const auto& g=*s.geometry;
+            if(click) {
+                editor::Vec o={w.cam[0],w.cam[1],w.cam[2]};
+                if(editor::CollisionRayBox(o,ray,g.lo,g.hi)) for(size_t j=0;j<g.indices.size();j+=3) {
+                    float t; if(editor::CollisionRay(o,ray,g.vertices[g.indices[j]],g.vertices[g.indices[j+1]],g.vertices[g.indices[j+2]],t) && t<best) {
+                        best=t; nativeHit=s.record.path;
+                    }
+                }
+            }
+            if(!rebuild) continue;
+            unsigned hash=2166136261u; for(unsigned char ch:s.record.path) hash=(hash^ch)*16777619u;
+            const ImU32 palette[]={IM_COL32(220,75,205,255),IM_COL32(90,205,130,255),IM_COL32(90,180,220,255),IM_COL32(235,190,80,255),IM_COL32(160,135,225,255)};
+            ImU32 base=palette[hash%5];
+            if(Native().selected==s.record.path) base=IM_COL32(255,210,65,255);
+            for(size_t j=0;j<g.indices.size() && faces.size()<20000;j+=3) {
+                Face face{}; bool ok=true; editor::Vec v[3]; float depth=0;
+                for(int a=0;a<3;a++) {
+                    v[a]=g.vertices[g.indices[j+a]]; ok=project(v[a],face.p[a]) && ok;
+                    for(int k=0;k<3;k++) depth+=(v[a][k]-w.cam[k])*f[k]/3;
+                }
+                if(!ok) continue;
+                if((face.p[0].x<origin.x && face.p[1].x<origin.x && face.p[2].x<origin.x) ||
+                   (face.p[0].x>end.x && face.p[1].x>end.x && face.p[2].x>end.x) ||
+                   (face.p[0].y<origin.y && face.p[1].y<origin.y && face.p[2].y<origin.y) ||
+                   (face.p[0].y>end.y && face.p[1].y>end.y && face.p[2].y>end.y)) continue;
+                editor::Vec a{},b{}; for(int k=0;k<3;k++) { a[k]=v[1][k]-v[0][k]; b[k]=v[2][k]-v[0][k]; }
+                editor::Vec normal={a[1]*b[2]-a[2]*b[1],a[2]*b[0]-a[0]*b[2],a[0]*b[1]-a[1]*b[0]};
+                float len=sqrtf(editor::Dot(normal,normal));
+                float shade=len>1e-8f ? .55f+.45f*std::abs(normal[2])/len : .55f;
+                face.color=IM_COL32((int)((base & 255)*shade),(int)(((base>>8)&255)*shade),(int)(((base>>16)&255)*shade),230);
+                face.depth=depth; faces.push_back(face);
+            }
+        }
+        if(rebuild) std::sort(faces.begin(),faces.end(),[](const Face& a,const Face& b){ return a.depth>b.depth; });
+        for(const auto& face:faces) dl->AddTriangleFilled(face.p[0],face.p[1],face.p[2],face.color);
+    }
     for(size_t i=0;i<w.project.collisions.size();i++) {
         const auto& c=w.project.collisions[i];
         if(c.hidden || !c.geometry) continue;
@@ -54,7 +104,7 @@ inline void Draw(WorldView& w,ImVec2 origin,ImVec2 size) {
             if(ok) { dl->AddLine(p[0],p[1],col,1); dl->AddLine(p[1],p[2],col,1); dl->AddLine(p[2],p[0],col,1); }
         }
     }
-    if(click) Selected()=hit;
+    if(click) { Selected()=hit; Native().selected=hit<0 ? nativeHit : std::string{}; }
     int n=Selected();
     if(n>=0 && (size_t)n<w.project.collisions.size()) {
         const auto& c=w.project.collisions[n];

@@ -3,6 +3,8 @@
 #include "decode.h"
 #include <future>
 namespace collision_ui {
+inline native_collision::Preview& Native() { static native_collision::Preview p; return p; }
+inline bool& ShowNative() { static bool show=true; return show; }
 inline int& Mode() { static int v=0; return v; }
 inline int& Selected() { static int v=-1; return v; }
 inline editor::Matrix Owner(WorldView& w,int slot) { return slot>=0 && (size_t)slot<w.project.items.size() ? w.project.items[slot].matrix : editor::Identity(); }
@@ -22,6 +24,23 @@ inline void Controls(WorldView& w,const std::shared_ptr<NativeMeshes>& meshes) {
     if(!ImGui::CollapsingHeader("Collision inspector")) { w.collisionPicking=Mode()!=0; return; }
     const char* modes[]={"Off","Overlay","Collision only"};
     ImGui::Combo("Collision display",&Mode(),modes,3);
+    ImGui::Checkbox("Show native world bounds",&ShowNative());
+    ImGui::DragFloat("Native collision range",&Native().radius,5,50,5000,"%.0f m");
+    if(Mode() && ShowNative()) {
+        ImGui::TextWrapped("%s | %zu nearby loaded | %zu unavailable",Native().status.c_str(),Native().visible.size(),Native().Failed());
+        if(!Native().Ready() && Native().total->load()) ImGui::Text("Bounds headers %zu / %zu",Native().scanned->load(),Native().total->load());
+        if(!Native().selected.empty()) {
+            ImGui::TextWrapped("Native bound: %s",Native().selected.c_str());
+            for(const auto& s:Native().visible) if(s.record.path==Native().selected && s.geometry) {
+                if(ImGui::Button("Copy native bound to project")) {
+                    w.project.Checkpoint(); editor::Collision c; c.name=s.record.path; c.geometry=s.geometry;
+                    w.project.collisions.push_back(std::move(c)); Selected()=(int)w.project.collisions.size()-1;
+                    Native().selected.clear();
+                }
+                break;
+            }
+        }
+    }
     ImGui::InputText("Collision name",name,sizeof name);
     ImGui::DragFloat3("Box dimensions",dims,.1f,.001f,100000.f);
     if(ImGui::Button("Add box")) {

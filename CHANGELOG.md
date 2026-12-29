@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased — Native world collision display
+
+Development by suvyy.
+
+- Added automatic indexing and nearby loading of static native bounds from read-only archives.
+- Added filled, shaded collision overlays, native bound picking and copying into projects.
+- Added a configurable viewing range, indexing progress and a reusable bounds index cache.
+- Corrected the composite bound child count offset and added bounds header regression tests.
+- Verified the Windows build, CTest, native overlay, face selection and copying a local bound into the project. Cached projected faces when the camera is stationary.
+
 ## Unreleased — Phase 2 collision inspector and editor
 
 Development by suvyy.

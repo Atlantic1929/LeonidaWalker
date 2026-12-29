@@ -64,7 +64,7 @@ struct Bound {
 static Bound ReadBound(const R& r, size_t at, int depth = 0) {
     if (depth > 8) Fail("bounds nested deeper than 8"); Bound b; b.kind = r.u8(at + 0x10); for (int a = 0; a < 3; a++) { b.lo[a] = r.f(at + 0x30 + 4 * a); b.hi[a] = r.f(at + 0x20 + 4 * a); }
     if (b.kind == 6) {
-        const size_t children = r.ptr(at + 0x70), turns = r.ptr(at + 0x78); const int n = r.u16(at + 0x98);
+        const size_t children = r.ptr(at + 0x70), turns = r.ptr(at + 0x78); const int n = r.u16(at + 0x9A);
         for (int i = 0; i < n; i++) if (const size_t c = r.ptr(children + 8 * i); c != None) { std::array<double, 16> m; for (int k = 0; k < 16; k++) m[k] = k % 4 == 3 ? k == 15 : r.f(turns + 64 * i + 4 * k); b.children.push_back({ReadBound(r, c, depth + 1), m}); }
     } else if (b.kind == 5) {
         const size_t n = r.u32(at + 0xD0), np = r.u32(at + 0xD4), v = r.r.must(at + 0xB0), p = r.r.must(at + 0x88); if (n > (r.d.size() - v) / 6 || np > (r.d.size() - p) / 16) Fail("geometry bound at " + HexOf(at) + " runs past the resource");

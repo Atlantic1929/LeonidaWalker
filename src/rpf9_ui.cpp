@@ -27,6 +27,7 @@ extern std::string g_gpuName, g_apiName;
 #include "places.h"
 #include "native_mesh.h"
 #include "editor_collision_import.h"
+#include "native_collision_preview.h"
 #include "decode.h"
 #include <future>
 #include "timecycle_files.h"
@@ -1575,7 +1576,7 @@ void DrawWorld() {
     ImGui::SameLine(); if (ImGui::Button("Home (H)")) w.Home();
     if (ImGui::IsItemHovered()) ImGui::SetTooltip("Above the middle of what is loaded, looking down at it");
 
-    if(!w.empty()) { world_editor_ui::Controls(w); collision_ui::Controls(w,S.meshes); }
+    if(!w.empty()) { world_editor_ui::Controls(w); collision_ui::Controls(w,S.meshes); collision_ui::Native().enabled=collision_ui::ShowNative() && collision_ui::Mode()!=0; collision_ui::Native().Tick(S.meshes,IndexPaths(),w.cam,ImGui::GetTime()); }
     ImVec2 p0 = ImGui::GetCursorScreenPos(), sz = ImGui::GetContentRegionAvail();
     if (sz.x < 20 || sz.y < 20) return;
     ImDrawList* dl = ImGui::GetWindowDrawList();
