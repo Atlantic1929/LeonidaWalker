@@ -28,7 +28,7 @@
 namespace fs = std::filesystem;
 namespace world_index {
 using pres::Obj; using pres::File;
-constexpr int kVersion = 13;                  // of the files this makes: raise it when they change
+constexpr int kVersion = 15;                  // of the files this makes: raise it when they change
 
 // ---- member names (joaat; the ones in hexadecimal are not known as text)
 enum : uint32_t {
@@ -61,7 +61,7 @@ using LightList = std::vector<Light>;
 struct Placed { uint64_t arch; float where[7], sxy, sz; uint32_t variant; bool hasOwn; LightList own; };
 struct Lamp { uint64_t arch; LightList own; std::map<uint32_t, LightList> variants; };
 struct Room { float box[6]; uint32_t mod[2], name; bool operator==(const Room& o) const { return !memcmp(this, &o, sizeof o); } };
-struct Interior { uint64_t id; Box box; std::vector<Local> ents; std::vector<std::pair<uint32_t, std::vector<Local>>> sets; std::vector<Room> rooms;
+struct Interior { uint64_t id; uint32_t physics=0, asset=0, name=0; Box box; std::vector<Local> ents; std::vector<std::pair<uint32_t, std::vector<Local>>> sets; std::vector<Room> rooms;
                   std::vector<Placed> lit; std::vector<std::pair<uint32_t, std::vector<Placed>>> litSets; };
 struct Place { uint64_t arch; std::array<float, 7> where; std::vector<uint32_t> on; uint32_t group = 0; auto key() const { return std::tie(arch, where, on); } };
 struct Ent { float pos[3], rot[4], sxy, sz, lod, child; int kids, level, parent, parentMap; uint32_t model; uint64_t arch; };
@@ -157,7 +157,7 @@ static void ReadFile74(const std::string& path, const Obj& root, bool map, Out& 
         Lamp l; l.arch = id; OwnLights(a, l.own, &l.variants);
         if (!l.own.empty() || std::any_of(l.variants.begin(), l.variants.end(), [](auto& v) { return !v.second.empty(); })) o.lamps.push_back(std::move(l));
         if (a.type() != INTERIOR) continue;
-        Interior in; in.id = id; in.box = box;
+        Interior in; in.id = id; in.physics=(uint32_t)a.u(rpf9::Joaat("physicsDictionary")); in.asset=(uint32_t)a.u(rpf9::Joaat("assetName")); in.name=(uint32_t)a.u(NAME); in.box = box;
         auto read = [&](const Obj& of, std::vector<Local>& ents, std::vector<Placed>& placed) { for (auto& e : of.objs(ENTITIES)) if (e.has(POSITION)) { ents.push_back(ReadLocal(e)); if (lit) placed.push_back(ReadPlaced(e)); } };
         read(a, in.ents, in.lit);
         for (auto& s : a.objs(SETS)) { const uint32_t n = (uint32_t)s.u(NAME); in.sets.push_back({n, {}}); in.litSets.push_back({n, {}}); read(s, in.sets.back().second, in.litSets.back().second); }
@@ -325,7 +325,7 @@ std::string Stamp(const Paths& p) {          // changes with the game's archives
 
 // the kept description only fits these very files (OpenVI's old scripts write some of the same names)
 static std::string Mark(const Paths& p) {
-    std::string o; std::error_code ec; for (auto n : {L"all.bin", L"all.grass", L"native_all.interiors", L"native_all.bulbs", L"native_all.sets", L"native_all.groups", L"native_all.places"}) { const fs::path f = fs::path(p.cache) / n; o += " " + std::to_string(fs::file_size(f, ec)) + ":" + std::to_string(fs::last_write_time(f, ec).time_since_epoch().count()); }
+    std::string o; std::error_code ec; for (auto n : {L"all.bin", L"all.grass", L"native_all.interiors", L"native_all.bulbs", L"native_all.sets", L"native_all.groups", L"native_all.places", L"native_all.interior_collision"}) { const fs::path f = fs::path(p.cache) / n; o += " " + std::to_string(fs::file_size(f, ec)) + ":" + std::to_string(fs::last_write_time(f, ec).time_since_epoch().count()); }
     return o;
 }
 struct Model { std::string path; int drawable; uint32_t name; std::string sign; };
@@ -692,6 +692,8 @@ Reply Build(const Paths& paths, Progress* progress, int threads) {
     groups.scripts = groups.hashes.size();
     std::vector<Record> inner, extra; int count = 0; Rooms rooms;        // extra: what stands in the sets that are off until a script says so
     std::map<std::array<float, 6>, std::vector<Room>> roomsOf; for (auto& [id, in] : inside) { std::array<float, 6> k; memcpy(k.data(), in.box.lo, 12); memcpy(&k[3], in.box.hi, 12); auto& v = roomsOf[k]; for (auto& r : in.rooms) if (std::find(v.begin(), v.end(), r) == v.end()) v.push_back(r); }
+    struct InteriorCollision { uint32_t physics, asset, name; float matrix[12]; };
+    std::vector<InteriorCollision> interiorCollisions;
     for (auto& p : places) {
         const Interior& in = inside[p.arch]; float pq[4] = {-p.where[3], -p.where[4], -p.where[5], p.where[6]};       // an interior's rotation is stored as it is, unlike every other entity's
         const size_t inner0 = inner.size(), shown0 = shown.size(), rooms0 = rooms.names.size() / 3;
@@ -705,6 +707,15 @@ Reply Build(const Paths& paths, Progress* progress, int threads) {
         }
         mark(Span::Room, rooms0, rooms.names.size() / 3, p.group);
         if (!(p.where[0] >= lo[0] && p.where[0] <= hi[0] && p.where[1] >= lo[1] && p.where[1] <= hi[1])) continue;
+        if(in.physics || in.asset || in.name) {
+            InteriorCollision c{}; c.physics=in.physics; c.asset=in.asset; c.name=in.name;
+            for(int k=0;k<3;k++) {
+                V3 t=Turn(pq,{k==0?1.f:0.f,k==1?1.f:0.f,k==2?1.f:0.f});
+                c.matrix[k]=t.x; c.matrix[4+k]=t.y; c.matrix[8+k]=t.z;
+                c.matrix[k*4+3]=p.where[k];
+            }
+            interiorCollisions.push_back(c);
+        }
         count++; const float sx = in.box.hi[0] - in.box.lo[0], sy = in.box.hi[1] - in.box.lo[1], sz = in.box.hi[2] - in.box.lo[2], reach = in.box.lod + 0.5f * sqrtf(sx * sx + sy * sy + sz * sz);     // the game drops the whole interior there
         auto put = [&](const std::vector<Local>& es, std::vector<Record>& to) {
             for (auto& e : es) {
@@ -721,6 +732,7 @@ Reply Build(const Paths& paths, Progress* progress, int threads) {
         mark(Span::Entity, recs.size() + inner0, recs.size() + inner.size(), p.group); mark(Span::Effect, shown0, shown.size(), p.group);
         if (!p.group) for (size_t k = 0; k < in.sets.size(); k++) if (std::find(p.on.begin(), p.on.end(), in.sets[k].first) == p.on.end()) { const size_t from = extra.size(); put(in.sets[k].second, extra); mark(Span::Set, from, extra.size(), in.sets[k].first); }
     }
+    { Writer w(fs::path(paths.cache) / L"native_all.interior_collision"); w.Put(interiorCollisions.data(),interiorCollisions.size()*sizeof(InteriorCollision)); w.Done(); }
     { Writer w(fs::path(paths.cache) / L"native_all.interiors"); w.Put(inner.data(), inner.size() * sizeof(Record)); w.Done(); Writer q(fs::path(paths.cache) / L"native_all.rooms"); const uint64_t n = rooms.names.size() / 3; q.Put(&n, 8); q.Put(rooms.rows.data(), rooms.rows.size() * 4); q.Put(rooms.names.data(), rooms.names.size() * 4); q.Done(); }
     { Writer w(fs::path(paths.cache) / L"native_all.sets"); w.Put(extra.data(), extra.size() * sizeof(Record)); w.Done(); }
     head += ", \"sets\": {\"file\": " + file(L"native_all.sets") + ", \"entities\": " + std::to_string(extra.size()) + "}"; say(std::to_string(extra.size()) + " entities in sets of rooms that are off"); std::vector<Record>().swap(extra);

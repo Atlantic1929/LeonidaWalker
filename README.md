@@ -2,7 +2,9 @@
 
 # LeonidaWalker
 
-**Fly through the whole map of Grand Theft Auto VI, look at every model, browse every archive.**
+**World editor development by suvyy** — [Editor guide](docs/WORLD_EDITOR.md) · [Changelog](CHANGELOG.md)
+
+**An experimental world and interior authoring toolkit for LeonidaWalker.**
 
 ![Windows](https://img.shields.io/badge/Windows-10%20%7C%2011-0078D6)
 ![C++17](https://img.shields.io/badge/C%2B%2B-17-00599C)
@@ -27,6 +29,17 @@ it is not connected to CodeWalker and uses none of its code.
 > texture files, models or keys, and it does not run, unlock or modify the game. You need your own copy of the game. For learning and
 > interoperability.
 
+## Development status
+
+This fork is work in progress through Phase 21. It builds on LeonidaWalker’s native renderer and read-only resource readers.
+
+- Project entities, collision editing, undo/redo and project persistence are implemented.
+- Project model import/export, archetypes, rooms, portals and DCC interchange are available for supported static assets.
+- Resource graphs and validation cover project data. Native dependency discovery remains incomplete.
+- Native game resource export is disabled. LWResource and LWRS are editor-owned formats.
+- Windows Release and regression tests passed. Synthetic full-world stress samples reached approximately 28–30 FPS. Complex authored interiors and stable 60 FPS need further testing.
+
+See [CHANGELOG.md](CHANGELOG.md), [ROADMAP.md](ROADMAP.md) and [LIMITATIONS.md](LIMITATIONS.md).
 ## Gallery
 
 <table>
@@ -140,6 +153,12 @@ The first start of the whole map builds an index with its interiors and lamps (u
 | H | back to the start |
 
 If it stutters, switch off **RT shadows** and close other programs that use video memory.
+
+## Development documents
+
+- [Changelog](CHANGELOG.md)
+- [Roadmap](ROADMAP.md)
+- [Known limitations](LIMITATIONS.md)
 
 ## More
 

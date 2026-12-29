@@ -6,6 +6,8 @@
 #include <d3d11.h>
 #include <cstdint>
 #include <string>
+#include <vector>
+extern std::vector<std::wstring> g_projectDrops;
 
 #include "imgui.h"
 

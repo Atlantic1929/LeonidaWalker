@@ -30,3 +30,7 @@ The texture layout rules in `src/texdict.cpp` come, by way of OpenVI, from AMD's
 ## Dear ImGui, bcpack-rs
 
 See `third_party/imgui/LICENSE.txt` and the licence files in `third_party/bcpack-rs`.
+
+## cgltf
+
+The glTF reader uses [cgltf](https://github.com/jkuhlmann/cgltf) 1.15 under the MIT license. The license is included in third_party/cgltf/cgltf.h.

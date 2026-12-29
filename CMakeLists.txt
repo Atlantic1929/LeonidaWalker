@@ -1,6 +1,18 @@
 cmake_minimum_required(VERSION 3.20)
 project(LeonidaWalker CXX)
 
+include(CTest)
+if(BUILD_TESTING)
+    add_executable(native_collision_tests tests/native_collision_tests.cpp)
+    target_include_directories(native_collision_tests PRIVATE src)
+    target_compile_features(native_collision_tests PRIVATE cxx_std_17)
+    add_test(NAME native_collision_tests COMMAND native_collision_tests)
+    add_executable(editor_project_tests tests/editor_project_tests.cpp src/model_asset.cpp)
+    target_include_directories(editor_project_tests PRIVATE src)
+    target_compile_features(editor_project_tests PRIVATE cxx_std_17)
+    add_test(NAME editor_project_tests COMMAND editor_project_tests)
+endif()
+
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")  # tek başına çalışan .exe
@@ -16,6 +28,8 @@ add_custom_command(
     DEPENDS ${CMAKE_SOURCE_DIR}/src/rt_shadow.hlsl
     COMMENT "dxc rt_shadow.hlsl")
 add_executable(LeonidaWalker WIN32
+    src/collision_gpu.cpp src/editor_world.cpp src/model_asset.cpp src/project_textures.cpp
+    src/editor_selection.cpp
     src/main.cpp
     src/ttpf.cpp
     src/mesh_view.cpp

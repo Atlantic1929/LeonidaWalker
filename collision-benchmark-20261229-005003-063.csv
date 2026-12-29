@@ -1,0 +1,3 @@
+mode,frames,average_fps,mean_frame_ms,p95_frame_ms,process_cpu_percent_one_core,gpu_peak_engine_percent_mean,local_vram_MiB,collision_triangles,collision_draws,cam_x,cam_y,cam_z,yaw_rad,pitch_rad
+disabled,240,65.819,15.1932,18.2678,182.188,71.3529,1716.87,0,0,-1100,-1130,960,0.802851,-0.541052
+enabled,240,59.4499,16.8209,19.6327,164.004,69.2595,1984.86,2.84818e+06,50,-1100,-1130,960,0.802851,-0.541052

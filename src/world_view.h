@@ -8,13 +8,18 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
+#include <future>
 #include <map>
 #include <memory>
 #include <string>
 #include <utility>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
+#include "editor_project.h"
+#include "editor_transform.h"
 #include "clouds.h"
 #include "rain.h"
 #include "sky.h"
@@ -96,11 +101,14 @@ struct WorldSubmesh {
     uint64_t vehicleMaps[4] = {};         // ... ramp position, metalness / roughness / shade, two wear masks
     int flow = 0;                         // flowing water: 2 stream, 3 waterfall (terrainCb holds its constants)
     void* roomCb = nullptr; uint64_t roomMaps[3] = {};      // glass with a room behind it (owned by WorldView::vehicleCbs_): colours and light of its walls (cubes), furniture
+    bool projectMaterial = false; uint64_t projectMaps[4] = {};
 };
 struct WorldModel {
     std::string path, name;
     std::string sign;            // texts the map puts on it (JSON)
     int drawable = -1;
+    bool projectAsset = false;
+    uint64_t projectUploadId = 0;
     bool batch = false;          // a batch LOD (x_batchlod / y_batch_slod): unloaded soon after it stops drawing
     bool imposter = false;       // a far plant's card
     bool foliage = false;        // used by grass batches: alpha-tested, never in the blended pass
@@ -116,12 +124,14 @@ struct WorldModel {
     uint64_t texFrame = 0;     // when that was looked up
     float nearAt = 0, pixels = 0; uint64_t nearFrame = 0;   // nearest entity drawn with it this frame and its size on the screen
     double loadTime = 0;       // when its mesh arrived (seconds, ImGui clock)
+    float boundsMin[3] = {}, boundsMax[3] = {}; bool boundsValid=false;
     float radius = 0;      // half diagonal of the model's own bounds (entities without an archetype box use it)
     // ray tracing: positions and indices kept until the textures say which parts are opaque, then its structure
     // (it outlives the mesh while the model is near enough to cast a shadow into view: castUse)
     uint64_t castUse = 0;
     uint64_t rt = 0; bool rtPending = false; uint64_t loadFrame = 0;
     std::vector<float> rtPos; std::vector<uint32_t> rtIdx;
+    std::vector<uint64_t> projectTextureRefs;
 };
 
 // one part of a model as native_mesh.cpp describes it
@@ -162,6 +172,7 @@ struct WorldPart {
     uint64_t matMaps[2] = {};            // ... and their material maps
     float terrain[64] = {};              // terrain: material constants, laid out as cbuffer T of the shader
     std::vector<uint8_t> room; float roomK[24] = {}; uint64_t roomMaps[3] = {};      // a room behind the glass: tangent, colour2, texcoord3 per vertex; cbuffer R
+    bool projectMaterial = false; uint64_t projectMaps[4] = {};
 };
 
 // something under the cursor when the right button was clicked (kept as it was then: models come and go)
@@ -175,7 +186,8 @@ struct WorldHit {
 
 struct PackedMesh {
     std::vector<float> vb, rtPos; std::vector<uint32_t> ib, first; void *gvb = nullptr, *gib = nullptr, *groom = nullptr;        // ib: afterwards only what rtPos (of the first level of detail) needs; first: of each part
-    float radius = 0; int levels = 1; size_t bytes = 0;
+    float radius = 0; float boundsMin[3] = {}, boundsMax[3] = {}; bool boundsValid=false;
+    int levels = 1; size_t bytes = 0;
     PackedMesh() = default; PackedMesh(const PackedMesh&) = delete; ~PackedMesh();
 };
 std::unique_ptr<PackedMesh> PackMesh(ID3D11Device* dev, std::vector<WorldPart>& parts, const float* until, bool rays);
@@ -195,6 +207,7 @@ public:
     void KeepGrass(const std::vector<float>& boxes);      // only batches in these areas (x0, y0, x1, y1 each); none: all
     size_t grassBatches() const { return grass_.size(); }
 
+    bool collisionPass=false, cameraLocked=false;
     void Draw(float w, float h);           // input, visibility, rendering
     int NextRequest();                     // nearest visible model not loaded yet (marks it Requested), or -1
     void OnMesh(int model, std::vector<WorldPart>&& parts, int lod, const float* until = nullptr, std::unique_ptr<PackedMesh> made = nullptr);      // until: the distances of the levels of detail, 4
@@ -203,6 +216,8 @@ public:
     void Home();                           // camera above the middle of the area, looking down at it
     void SetCamera(float x, float y, float z, float yawDeg, float pitchDeg);
 
+    bool collectCollisionCandidates=false;
+    std::vector<int> collisionCandidates;
     std::vector<WorldModel>& models() { return models_; }
     size_t entityCount() const { return ents_.size() + insts_.size(); }
     WorldEntity Entity(int i) const;        // an instance's with all that follows from its record
@@ -272,10 +287,68 @@ public:
     bool pickNew = false;                  // set by a click, for the owner to clear
     float pickAt[2] = {-1, -1};            // testing aid: click here (0..1) once everything in view is loaded
 
+    editor::Project project;
+    std::string isolatedInterior, isolatedRoom, visibleEntitySet;
+    bool showInteriorGuides=false;
+    bool showMapExtents=false, showPortalNormals=false;
+    bool previewInteriorLight=false;
+    std::string previewLightInterior, previewLightRoom;
+    // 0 disables authoring, 1 resizes a room, 2 edits portal vertices, 3 places a portal.
+    int interiorTool=0;
+    std::string toolInterior,toolRoom,toolPortal;
+    float interiorSnap=.25f;
+    bool ProjectVisible(const editor::Item& q) const {
+        if(isolatedInterior.empty()) return true;
+        return q.interior==isolatedInterior && (isolatedRoom.empty() || q.room==isolatedRoom)
+            && (q.entitySet.empty() || q.entitySet==visibleEntitySet);
+    }
+    bool editorDragging = false, collisionPicking = false, collisionClick = false;
+    int editSelected = -1;
+    std::vector<int> editSelection;
+    struct TransformEntry { int slot; editor::Matrix start; };
+    void SelectEntity(int entity,bool toggle=false);
+    void ClearSelection();
+    std::vector<TransformEntry> BeginTransform(bool linkLod);
+    void ApplyTransform(const std::vector<TransformEntry>& entries,const editor::Matrix& delta);
+    bool ParentSelection();
+    WorldEntitySrc BoundsFor(int entity) const;
+    bool groundPending=false, groundReady=false; float groundZ=0;
+    void RequestGround();
+    std::string projectError;
+    int ProjectIndex(int i) const { int64_t n=(int64_t)i-(int64_t)entityCount(); return n>=0 && (size_t)n<project.items.size() ? (int)n : -1; }
+    void BindProject();
+    int InstallProjectAsset(const editor::ModelAsset& asset);
+    void TickProjectUploads(bool drain=false);
+    struct ProjectUploadResult {
+        std::vector<WorldPart> parts;
+        std::unique_ptr<PackedMesh> mesh;
+    };
+    struct ProjectUpload {
+        int model=-1;
+        std::string path;
+        size_t reserved=0;
+        uint64_t id=0;
+        std::shared_ptr<const editor::ModelAsset> asset;
+        std::future<ProjectUploadResult> job;
+    };
+    std::deque<ProjectUpload> projectUploads;
+    size_t projectUploadReserved=0;
+    uint64_t nextProjectUploadId=0;
+    void PruneProjectAssets();
+    uint64_t projectSession=0;
+    bool OpenProject(const std::filesystem::path& path);
+    int EditItem(int entity);
+    int DuplicateItem(int entity);
     void Derive();                         // recomputes entity matrices (after invertRot changes)
     void BoundParents();
 
 private:
+    std::vector<WorldEntity> projectEntityCache_;
+    std::unordered_set<int> projectCacheModels_;
+    std::unordered_set<int> projectSuppressed_;
+    std::vector<editor::Item> projectCacheInputs_;
+    std::vector<float> projectCacheLod_;
+    uint64_t projectCacheRevision_=0;
     void EnsureTarget(int w, int h);
     void Release();
     bool CreatePipeline();
@@ -286,8 +359,8 @@ private:
 
     ID3D11Device* dev_ = nullptr; ID3D11DeviceContext* ctx_ = nullptr;
     std::vector<WorldEntity> ents_; std::vector<WorldInstance> insts_; InstanceFile file_;
-    void MatrixOf(int i, float m[12]) const { if ((size_t)i < ents_.size()) memcpy(m, ents_[i].m, 48); else file_.Read(i - ents_.size(), m, nullptr); }
-    int ModelOf(int i) const { return (size_t)i < ents_.size() ? ents_[i].model : insts_[i - ents_.size()].model; }
+    void MatrixOf(int i, float m[12]) const { if (int p=ProjectIndex(i); p>=0) memcpy(m,project.items[p].matrix.data(),48); else if ((size_t)i < ents_.size()) memcpy(m, ents_[i].m, 48); else file_.Read(i - ents_.size(), m, nullptr); }
+    int ModelOf(int i) const { if (int p=ProjectIndex(i); p>=0) return project.items[p].model; return (size_t)i < ents_.size() ? ents_[i].model : insts_[i - ents_.size()].model; }
     std::vector<WorldEntitySrc> src_;
     std::vector<uint8_t> instScript_, grassScript_;      // Groups::Mark: two bits for each record of the file; a byte for each batch
     int InstanceGroup(size_t i) const;
@@ -319,6 +392,7 @@ private:
     int tw_ = 0, th_ = 0, samples_ = 4;
     void *msaaTex_ = nullptr, *msaaRtv_ = nullptr, *depthTex_ = nullptr, *dsv_ = nullptr, *resolveTex_ = nullptr;
     ID3D11ShaderResourceView* srv_ = nullptr;
+    void *projectPs_ = nullptr, *projectLightCb_ = nullptr;
     void *vs_ = nullptr, *ps_ = nullptr, *layout_ = nullptr, *cb_ = nullptr, *instVb_ = nullptr;
     void *lineVs_ = nullptr, *linePs_ = nullptr, *lineLayout_ = nullptr, *lineVb_ = nullptr;
     void *waterVb_ = nullptr, *waterIb_ = nullptr, *waterInst_ = nullptr;
@@ -332,6 +406,7 @@ private:
     void *directMsaa_ = nullptr, *directRtv_ = nullptr, *directRes_ = nullptr, *directMsaaSrv_ = nullptr, *directResRtv_ = nullptr, *msaaSrv_ = nullptr, *sceneRtv_ = nullptr;
     void *wideTex_[2] = {}, *wideRtv_[2] = {}, *wideSrv_[2] = {};      // ao.cpp
     std::vector<int> rtPending_;
+    std::vector<std::pair<uint64_t,uint64_t>> retiredProjectRt_;
     // LOD cross-fade (dithered, like GTA): per entity its opacity, the frame it was last chosen to draw, and
     // whether it is in fadeList_ (the entities drawn or still fading out)
     struct Fade { uint32_t seen : 31, in : 1; float a, hold; };      // hold: seconds it stays as it is once no longer chosen
@@ -371,7 +446,7 @@ private:
     void MakeNoise();
     void *waterPs_ = nullptr, *depthCopy_ = nullptr, *depthSrv_ = nullptr, *sceneTex_ = nullptr, *sceneSrv_ = nullptr;   // water pass
     void* waterMap_[4] = {};                   // SetWaterMap
-    void Pick(const float* dir, const std::vector<std::pair<int, int>>& inst, const float* grassM, size_t grassStride);
+    void Pick(const float* dir, const std::vector<std::pair<int, int>>& inst, const float* grassM, size_t grassStride, const float* origin=nullptr);
     int pickCalm_ = 0;
     int instCap_ = 0;
 };

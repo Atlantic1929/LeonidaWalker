@@ -1,6 +1,7 @@
 // DirectX 11 model görüntüleyici: parçaları ekran dışı bir hedefe çizer, ImGui içinde resim olarak gösterilir.
 #pragma once
 #include <cstdint>
+#include <cstdio>
 #include <string>
 #include <vector>
 
@@ -16,12 +17,20 @@ struct MeshPart {
     bool visible = true;
     float color[3] = {0.7f, 0.7f, 0.7f};
     float bmin[3] = {0, 0, 0}, bmax[3] = {0, 0, 0};
+    uint32_t exportTint = 0xffffff;
     uint64_t diffuse = 0;                       // atlas hash of the shader's diffusetex (0 = none)
     ID3D11ShaderResourceView* tex = nullptr;    // not owned (atlas cache)
     bool texFailed = false;
     // GPU
     void* vb = nullptr; void* ib = nullptr;
 };
+
+inline std::string ObjTextureName(uint64_t hash,uint32_t tint) {
+    char name[80];
+    if(tint==0xffffff) snprintf(name,sizeof name,"texture_%016llx.png",(unsigned long long)hash);
+    else snprintf(name,sizeof name,"texture_%016llx_t%06x.png",(unsigned long long)hash,tint);
+    return name;
+}
 
 enum ShadeMode { SHADE_TEXTURED, SHADE_SOLID, SHADE_PARTS, SHADE_NORMALS, SHADE_UV, SHADE_COUNT };
 
@@ -45,7 +54,7 @@ public:
 
     size_t totalVerts() const; size_t totalTris() const;
     bool empty() const { return parts_.empty(); }
-    bool SaveObj(const std::wstring& path) const;
+    bool SaveObj(const std::wstring& path, const std::vector<uint64_t>& exportedTextures = {}) const;
 
 private:
     void EnsureTarget(int w, int h);

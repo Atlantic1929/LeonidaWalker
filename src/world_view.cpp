@@ -1,4 +1,5 @@
-﻿#define WIN32_LEAN_AND_MEAN
+#include "project_textures.h"
+#define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <windows.h>
 #include <d3d11.h>
@@ -13,11 +14,13 @@
 #include "imgui.h"
 #include "atlas.h"
 #include "world_view.h"
+#include <unordered_set>
 #include "grade.h"
 #include "perf.h"
 #include "parallel.h"
 #include "rt_shadow.h"
 #include "world_index.h"
+#include "collision_gpu.h"
 
 template <class T> static void SafeRelease(void*& p) { if (p) { ((T*)p)->Release(); p = nullptr; } }
 #define REL(T, p) SafeRelease<T>(*(void**)&(p))
@@ -908,6 +911,55 @@ PO ps(VO i) {
     return o;
 }
 )";
+const char* kProjectHlsl = R"(
+cbuffer ProjectLight : register(b11) { float4 projectLightPosRadius; float4 projectLightColor; };
+PO projectps(VO i) {
+    GradeAt(i.p.y * grEye.w);
+    int flags=(int)tdAmount;
+    float4 base=float4(colour2,nrmScale);
+    if(flags & 1) base*=tex.Sample(smp,i.uv);
+    if(tdOn==1) clip(base.a-tdPower);
+    float3 n=normalize(i.n);
+    if(flags & 2) {
+        float3 dp1=ddx(i.w), dp2=ddy(i.w);
+        float2 du1=ddx(i.uv), du2=ddy(i.uv);
+        float det=du1.x*du2.y-du1.y*du2.x;
+        if(abs(det)>1e-8) {
+            float3 t=normalize((dp1*du2.y-dp2*du1.y)/det);
+            t=normalize(t-n*dot(n,t));
+            float3 b=normalize(cross(n,t))*sign(det);
+            float3 map=tex1.Sample(smp,i.uv).xyz*2-1;
+            n=normalize(t*map.x+b*map.y+n*map.z);
+        }
+    }
+    float rough=tdHigh, metal=tdLow;
+    if(flags & 4) {float4 r=tex2.Sample(smp,i.uv); rough*=flags & 16 ? r.g : r.r;}
+    if(flags & 8) {float4 m=tex3.Sample(smp,i.uv); metal*=flags & 16 ? m.b : m.r;}
+    rough=clamp(rough,0.04,1); metal=saturate(metal);
+    UnderClouds(i.w);
+    float3 l=SunDir(), v=normalize(cam.xyz-i.w), h=normalize(l+v);
+    float nl=saturate(dot(n,l)), nv=max(saturate(dot(n,v)),0.001);
+    float nh=saturate(dot(n,h)), vh=saturate(dot(v,h));
+    float a=rough*rough, a2=a*a, d=nh*nh*(a2-1)+1;
+    float distribution=a2/max(3.14159265*d*d,0.00001);
+    float k=(rough+1)*(rough+1)/8;
+    float visibility=(nl/(nl*(1-k)+k))*(nv/(nv*(1-k)+k));
+    float3 f0=lerp(float3(0.04,0.04,0.04),base.rgb,metal);
+    float3 fresnel=f0+(1-f0)*pow(1-vh,5);
+    float3 ambient=base.rgb*(1-metal)*Amb(n);
+    float3 direct=((1-fresnel)*(1-metal)*base.rgb/3.14159265+
+        distribution*visibility*fresnel/max(4*nl*nv,0.001))*SunL()*nl;
+    float3 toLight=projectLightPosRadius.xyz-i.w;
+    float distanceToLight=length(toLight);
+    float attenuation=saturate(1-distanceToLight/max(projectLightPosRadius.w,0.001));
+    direct+=base.rgb*(1-metal)*projectLightColor.rgb*projectLightColor.w*
+        attenuation*attenuation*saturate(dot(n,toLight/max(distanceToLight,0.001)));
+    PO o; o.c=float4(Bright(Haze(ambient+direct,i.w)),tdOn==2?saturate(base.a):1);
+    o.d=float4(max(o.c.rgb-Bright(Haze(ambient,i.w)),0),o.c.a);
+    o.a=float4(Thinned(ambient,i.w),o.c.a); o.n=float4(n*0.5+0.5,o.c.a);
+    return o;
+}
+)";
 const char* kFoliageHlsl = R"(
 // The game drops a leaf's pixel where its noise is above the alpha and lets the frames average out. The noise is shifted by
 // the texture position, so leaves behind each other fill each other's gaps. Here: the same noise, spread over the samples
@@ -1514,6 +1566,9 @@ void WorldView::Init(ID3D11Device* dev, ID3D11DeviceContext* ctx) {
     UINT q = 0;
     if (FAILED(dev_->CheckMultisampleQualityLevels(DXGI_FORMAT_R8G8B8A8_UNORM, 4, &q)) || q == 0) samples_ = 1;
     CreatePipeline();
+    if(const char* report=getenv("LW_PROJECT_SHADER_TEST")) {
+        std::ofstream f(report); f << "project_shader=" << (projectPs_?"ready":"failed") << "\n";
+    }
 }
 
 bool WorldView::CreatePipeline() {
@@ -1521,6 +1576,11 @@ bool WorldView::CreatePipeline() {
     if (!Compile(kHlsl, "vs", "vs_4_0", &vsb) || !Compile(kHlsl, "ps", "ps_4_1", &psb)) return false;
     dev_->CreateVertexShader(vsb->GetBufferPointer(), vsb->GetBufferSize(), nullptr, (ID3D11VertexShader**)&vs_);
     dev_->CreatePixelShader(psb->GetBufferPointer(), psb->GetBufferSize(), nullptr, (ID3D11PixelShader**)&ps_);
+    { ID3DBlob* pb=nullptr; std::string source=std::string(kHlsl)+kProjectHlsl;
+      if(Compile(source.c_str(),"projectps","ps_5_0",&pb)) {
+          dev_->CreatePixelShader(pb->GetBufferPointer(),pb->GetBufferSize(),nullptr,(ID3D11PixelShader**)&projectPs_); pb->Release();
+      }
+    }
     D3D11_INPUT_ELEMENT_DESC il[] = {
         {"POSITION", 0, DXGI_FORMAT_R32G32B32_FLOAT, 0, 0, D3D11_INPUT_PER_VERTEX_DATA, 0},
         {"NORMAL", 0, DXGI_FORMAT_R32G32B32_FLOAT, 0, 12, D3D11_INPUT_PER_VERTEX_DATA, 0},
@@ -1646,6 +1706,8 @@ bool WorldView::CreatePipeline() {
 
     D3D11_BUFFER_DESC bd = {}; bd.ByteWidth = sizeof(CB); bd.Usage = D3D11_USAGE_DYNAMIC; bd.BindFlags = D3D11_BIND_CONSTANT_BUFFER; bd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
     dev_->CreateBuffer(&bd, nullptr, (ID3D11Buffer**)&cb_);
+    bd.ByteWidth=32;
+    dev_->CreateBuffer(&bd, nullptr, (ID3D11Buffer**)&projectLightCb_);
     bd.ByteWidth = sizeof(Sky::Consts);
     dev_->CreateBuffer(&bd, nullptr, (ID3D11Buffer**)&skyCb_);
     bd.ByteWidth = sizeof(LineVert) * kLineCap; bd.BindFlags = D3D11_BIND_VERTEX_BUFFER;
@@ -1963,6 +2025,7 @@ void WorldView::Release() {
 }
 
 void WorldView::Shutdown() {
+    TickProjectUploads(true);
     Clear(); Release(); clouds.Release(true); rain.Clear();
     for (int k = 0; k < 2; k++) { REL(ID3D11DepthStencilView, roofDsv_[k]); REL(ID3D11ShaderResourceView, roofSrv_[k]); REL(ID3D11Texture2D, roofTex_[k]); }
     REL(ID3D11Texture2D, roofRead_); REL(ID3D11VertexShader, roofVs_); REL(ID3D11Buffer, roofCb_); REL(ID3D11Buffer, roofInst_); roofInstCap_ = 0; REL(ID3D11VertexShader, farVs_); REL(ID3D11PixelShader, farPs_); REL(ID3D11PixelShader, farJoinPs_); REL(ID3D11ShaderResourceView, farSrv_); REL(ID3D11Buffer, farBuf_); REL(ID3D11Buffer, farCb_); REL(ID3D11ShaderResourceView, farTexSrv_); REL(ID3D11RenderTargetView, farRtv_); REL(ID3D11Texture2D, farTex_); REL(ID3D11BlendState, farAdd_); farCount_ = 0;
@@ -1971,6 +2034,7 @@ void WorldView::Shutdown() {
     bloom.Shutdown(); ao.Shutdown(); lamps.Release(); REL(ID3D11PixelShader, meterPs_); REL(ID3D11PixelShader, rtDepthPs_);
     REL(ID3D11PixelShader, imposterPs_); REL(ID3D11VertexShader, imposterVs_);
     REL(ID3D11PixelShader, waterPs_); REL(ID3D11PixelShader, flowPs_); REL(ID3D11PixelShader, partPs_); REL(ID3D11VertexShader, partVs_); REL(ID3D11Buffer, partCb_); REL(ID3D11ShaderResourceView, partSrv_); REL(ID3D11Buffer, partBuf_); partCap_ = 0; REL(ID3D11VertexShader, flowVs_); REL(ID3D11PixelShader, cablePs_); REL(ID3D11VertexShader, cableVs_); REL(ID3D11VertexShader, skyVs_); REL(ID3D11PixelShader, skyPs_); REL(ID3D11Buffer, skyCb_); REL(ID3D11Buffer, gradeCb_); REL(ID3D11ShaderResourceView, skySrv_); REL(ID3D11Texture2D, skyTex_); for (auto& n : noise_) REL(ID3D11ShaderResourceView, n); REL(ID3D11PixelShader, foliagePs_); for (auto& k : kindPs_) REL(ID3D11PixelShader, k); for (auto& w : waterMap_) REL(ID3D11ShaderResourceView, w);
+    REL(ID3D11PixelShader, projectPs_); REL(ID3D11Buffer, projectLightCb_);
     REL(ID3D11VertexShader, vs_); REL(ID3D11PixelShader, ps_); REL(ID3D11InputLayout, layout_); REL(ID3D11Buffer, cb_); REL(ID3D11Buffer, instVb_);
     REL(ID3D11Buffer, waterVb_); REL(ID3D11Buffer, waterIb_); REL(ID3D11Buffer, waterInst_);
     REL(ID3D11VertexShader, lineVs_); REL(ID3D11PixelShader, linePs_); REL(ID3D11InputLayout, lineLayout_); REL(ID3D11Buffer, lineVb_);
@@ -1988,9 +2052,14 @@ void WorldView::Shutdown() {
 }
 
 void WorldView::Clear() {
-    hits.clear(); hitSel = -1; pickNew = false;
-    for (auto& m : models_) { REL(ID3D11Buffer, m.vb); REL(ID3D11Buffer, m.ib); REL(ID3D11Buffer, m.roomVb); if (m.rt) rt::RemoveModel(m.rt); }
+    ++projectSession;
+    projectCacheRevision_=0; projectEntityCache_.clear(); projectCacheModels_.clear();
+    projectCacheInputs_.clear(); projectCacheLod_.clear(); projectSuppressed_.clear();
+    ClearSelection(); pickNew = false; groundPending=groundReady=false;
+    for (auto& m : models_) { for(auto id:m.projectTextureRefs) project_tex::Release(id); REL(ID3D11Buffer, m.vb); REL(ID3D11Buffer, m.ib); REL(ID3D11Buffer, m.roomVb); if (m.rt) rt::RemoveModel(m.rt); }
     rtPending_.clear();
+    for(auto& entry:retiredProjectRt_) rt::RemoveModel(entry.first);
+    retiredProjectRt_.clear();
     models_.clear(); want_.clear();
     // swapped out, not cleared: a whole-map world holds a few GB here, and clear() keeps the capacity
     bulbs.clear(); std::vector<WorldEntity>().swap(ents_); std::vector<WorldEntitySrc>().swap(src_); std::vector<WorldInstance>().swap(insts_); file_ = {};
@@ -1999,6 +2068,23 @@ void WorldView::Clear() {
     gpuBytes = 0; instCap_ = 0; REL(ID3D11Buffer, instVb_);
     decltype(fades_)().swap(fades_); fadeList_.clear();
     CloseGrass(); std::vector<uint8_t>().swap(instScript_);
+}
+
+void WorldView::PruneProjectAssets() {
+    std::unordered_set<std::string> active;
+    for(const auto& a:project.assets) active.insert("project://"+a->id);
+    for(const auto& state:project.undo) for(const auto& a:state.assets) active.insert("project://"+a->id);
+    for(const auto& state:project.redo) for(const auto& a:state.assets) active.insert("project://"+a->id);
+    // Keep model indices stable for world entities and project history.
+    for(size_t index=0;index<models_.size();++index) {
+        auto& m=models_[index];
+        if(!m.projectAsset || m.path.empty() || active.count(m.path)) continue;
+        for(auto id:m.projectTextureRefs) project_tex::Release(id);
+        REL(ID3D11Buffer,m.vb); REL(ID3D11Buffer,m.ib); REL(ID3D11Buffer,m.roomVb);
+        if(m.rt) retiredProjectRt_.push_back({m.rt,frame_+120});
+        rtPending_.erase(std::remove(rtPending_.begin(),rtPending_.end(),(int)index),rtPending_.end());
+        gpuBytes-=std::min(gpuBytes,m.bytes); m=WorldModel{}; m.projectAsset=true;
+    }
 }
 
 void WorldView::SetGroups(std::shared_ptr<const world_index::Groups> g) {
@@ -2089,6 +2175,7 @@ void WorldView::SetWorld(std::vector<WorldEntity>&& ents, std::vector<WorldEntit
     BoundParents();
     BuildGrid();
     std::vector<int>().swap(roots_);
+    BindProject();
     Home();
 }
 
@@ -2100,6 +2187,23 @@ void InstanceFile::Read(size_t i, float m[12], float box[6]) const {
 }
 
 WorldEntity WorldView::Entity(int i) const {
+    if (int p=ProjectIndex(i); p>=0) {
+        if(projectCacheRevision_==project.revision && (size_t)p<projectEntityCache_.size())
+            return projectEntityCache_[p];
+        const auto& q=project.items[p]; WorldEntity e{};
+        if(q.source>=0 && (size_t)q.source<entityCount()) e=Entity(q.source);
+        else { e.lodDist=1500; e.parent=-1; e.lodLevel=0; e.radius=q.model>=0 ? models_[q.model].radius : 1; }
+        memcpy(e.m,q.matrix.data(),48); e.model=q.model; e.parent=-1; e.children=0;
+        if(!q.archetype.empty()) for(const auto& a:project.archetypes) if(a.id==q.archetype) { e.lodDist=a.lodDistance; break; }
+        auto b=BoundsFor(i);
+        for(int r=0;r<3;r++) e.center[r]=e.m[r*4+3];
+        float mid[3],half[3]; for(int a=0;a<3;a++) { mid[a]=(b.bmin[a]+b.bmax[a])*.5f; half[a]=(b.bmax[a]-b.bmin[a])*.5f; }
+        for(int r=0;r<3;r++) e.center[r]+=e.m[r*4]*mid[0]+e.m[r*4+1]*mid[1]+e.m[r*4+2]*mid[2];
+        float rr=0;
+        for(int c=0;c<8;c++) { float d[3]={}; for(int r=0;r<3;r++) for(int a=0;a<3;a++) d[r]+=e.m[r*4+a]*((c>>a)&1 ? half[a] : -half[a]); rr=std::max(rr,d[0]*d[0]+d[1]*d[1]+d[2]*d[2]); }
+        e.radius=sqrtf(rr);
+        return e;
+    }
     if ((size_t)i < ents_.size()) return ents_[i];
     const WorldInstance& q = insts_[i - ents_.size()]; WorldEntity e; float box[6];
     file_.Read(i - ents_.size(), e.m, box); WorldInstanceBounds(e, box, box + 3);
@@ -2118,6 +2222,7 @@ void WorldView::Adopt(WorldView& b) {
     memcpy(min_, b.min_, 12); memcpy(max_, b.max_, 12);
     bulbFirst = b.bulbFirst; bulbs = std::move(b.bulbs);
     if (groups) SetGroups(groups);
+    BindProject();
     Home();
 }
 
@@ -2354,7 +2459,11 @@ std::unique_ptr<PackedMesh> PackMesh(ID3D11Device* dev, std::vector<WorldPart>& 
         }
         for (size_t v = 0; v < n; v++) {
             float x = p.pos[v * 3], y = p.pos[v * 3 + 1], z = p.pos[v * 3 + 2];
-            if (std::isfinite(x) && std::isfinite(y) && std::isfinite(z)) q.radius = std::max(q.radius, sqrtf(x * x + y * y + z * z));
+            if (std::isfinite(x) && std::isfinite(y) && std::isfinite(z)) {
+                q.radius=std::max(q.radius,sqrtf(x*x+y*y+z*z)); float v[3]={x,y,z};
+                for(int a=0;a<3;a++) { q.boundsMin[a]=q.boundsValid ? std::min(q.boundsMin[a],v[a]) : v[a]; q.boundsMax[a]=q.boundsValid ? std::max(q.boundsMax[a],v[a]) : v[a]; }
+                q.boundsValid=true;
+            }
         }
         q.first.push_back((uint32_t)q.ib.size());
         for (uint32_t i : p.idx) q.ib.push_back(i + base);
@@ -2373,6 +2482,7 @@ std::unique_ptr<PackedMesh> PackMesh(ID3D11Device* dev, std::vector<WorldPart>& 
 
 void WorldView::OnMesh(int model, std::vector<WorldPart>&& parts, int lod, const float* until, std::unique_ptr<PackedMesh> made) {
     if (model < 0 || model >= (int)models_.size()) return;
+    if(projectCacheModels_.count(model)) {projectCacheRevision_=0; projectCacheInputs_.clear();}
     WorldModel& m = models_[model];
     if (!made) made = PackMesh(dev_, parts, orbit ? nullptr : until, rt::Available() && rtShadows && !m.rt);
     m.subs.clear();
@@ -2406,6 +2516,7 @@ m.levels = made->levels; if (until) memcpy(m.until, until, 16);
             s.vehicleCb = buf; memcpy(s.vehicleMaps, p.vehicleMaps, sizeof s.vehicleMaps);
         }
         memcpy(s.one, p.one, sizeof s.one);
+        s.projectMaterial=p.projectMaterial; memcpy(s.projectMaps,p.projectMaps,sizeof s.projectMaps);
         if (p.glowMap && p.hasUV) {
             if (p.glow[8] < 3 && atlas::Has(p.glowMap) && !atlas::Srgb(p.glowMap)) p.glow[8] += 4;
             void*& buf = vehicleCbs_[std::vector<float>(p.glow, p.glow + 16)];
@@ -2455,6 +2566,7 @@ m.levels = made->levels; if (until) memcpy(m.until, until, 16);
         m.subs.push_back(s);
     }
     m.radius = std::max(m.radius, made->radius);
+    if(made->boundsValid) { memcpy(m.boundsMin,made->boundsMin,12); memcpy(m.boundsMax,made->boundsMax,12); m.boundsValid=true; }
     if (m.subs.empty()) { m.state = WorldModel::Failed; m.empty = true; return; }
     if (!made->gvb || !made->gib) { m.subs.clear(); m.state = WorldModel::Failed; return; }
     m.vb = std::exchange(made->gvb, nullptr); m.ib = std::exchange(made->gib, nullptr); m.roomVb = std::exchange(made->groom, nullptr);
@@ -2493,7 +2605,7 @@ void WorldView::Evict() {
     } else if (lack) goal = std::min(goal, held - std::min(held, lack + ((size_t)64 << 20)));
     const int rest = lack > ((size_t)512 << 20) ? 30 : 120;       // far past what the card holds every frame waits for memory to be moved: worse than loading again
     std::vector<int> order;
-    for (int i = 0; i < (int)models_.size(); i++) if (models_[i].state == WorldModel::Loaded && models_[i].LastNeed() + rest < frame_) order.push_back(i);
+    for (int i = 0; i < (int)models_.size(); i++) if (!models_[i].projectAsset && models_[i].state == WorldModel::Loaded && models_[i].LastNeed() + rest < frame_) order.push_back(i);
     std::sort(order.begin(), order.end(), [&](int a, int b) { return models_[a].LastNeed() < models_[b].LastNeed(); });
     for (int i : order) {
         if (gpuBytes + rt::Bytes() <= goal) break;
@@ -2550,16 +2662,17 @@ void WorldView::PrepareRt() {
 
 // Everything drawn this frame that the ray cam + t * dir meets, triangle by triangle. The meshes live on the GPU only,
 // so those whose bounds the ray crosses are read back, nearest first, until nothing nearer can follow.
-void WorldView::Pick(const float* dir, const std::vector<std::pair<int, int>>& inst, const float* grassM, size_t grassStride) {
+void WorldView::Pick(const float* dir, const std::vector<std::pair<int, int>>& inst, const float* grassM, size_t grassStride, const float* origin) {
+    const float* rayOrigin=origin ? origin : cam;
     hits.clear(); hitSel = -1; pickNew = true; picks++;
     struct Cand { float t; int model, entity; float m[12]; };
     std::vector<Cand> cand;
     for (auto [mi, i] : inst) {
-        if (i >= 0 && FadeOf(i).seen != ((uint32_t)frame_ & 0x7FFFFFFF)) continue;          // fading out: its replacement counts
+        if (i >= 0 && ProjectIndex(i)<0 && FadeOf(i).seen != ((uint32_t)frame_ & 0x7FFFFFFF)) continue;          // fading out: its replacement counts
         Cand c{0, mi, i}; float* m = c.m; if (i >= 0) MatrixOf(i, m); else memcpy(m, (const char*)grassM + (size_t)(-1 - i) * grassStride, 48);
         float sc = 0;
         for (int c = 0; c < 3; c++) sc += m[c] * m[c] + m[4 + c] * m[4 + c] + m[8 + c] * m[8 + c];
-        float r = models_[mi].radius * sqrtf(sc), d[3] = {m[3] - cam[0], m[7] - cam[1], m[11] - cam[2]};
+        float r = models_[mi].radius * sqrtf(sc), d[3] = {m[3] - rayOrigin[0], m[7] - rayOrigin[1], m[11] - rayOrigin[2]};
         float b = d[0] * dir[0] + d[1] * dir[1] + d[2] * dir[2], c2 = d[0] * d[0] + d[1] * d[1] + d[2] * d[2] - b * b;
         if (c2 > r * r || b + r < 0) continue;
         c.t = std::max(0.0f, b - sqrtf(r * r - c2)); cand.push_back(c);
@@ -2622,7 +2735,7 @@ void WorldView::Pick(const float* dir, const std::vector<std::pair<int, int>>& i
                         a02 * a10 - a00 * a12, a10 * a21 - a11 * a20, a01 * a20 - a00 * a21, a00 * a11 - a01 * a10};
         float det = a00 * inv[0] + a01 * inv[3] + a02 * inv[6];
         if (fabsf(det) < 1e-20f) continue;
-        float o[3], d[3], w[3] = {cam[0] - m[3], cam[1] - m[7], cam[2] - m[11]};
+        float o[3], d[3], w[3] = {rayOrigin[0] - m[3], rayOrigin[1] - m[7], rayOrigin[2] - m[11]};
         for (int a = 0; a < 3; a++) {
             o[a] = (inv[a * 3] * w[0] + inv[a * 3 + 1] * w[1] + inv[a * 3 + 2] * w[2]) / det;
             d[a] = (inv[a * 3] * dir[0] + inv[a * 3 + 1] * dir[1] + inv[a * 3 + 2] * dir[2]) / det;
@@ -2655,7 +2768,7 @@ void WorldView::Pick(const float* dir, const std::vector<std::pair<int, int>>& i
         hit.model = c.model; hit.entity = c.entity < 0 ? -1 : c.entity;
         memcpy(hit.m, m, 48); memcpy(hit.mn, q.mn, 12); memcpy(hit.mx, q.mx, 12);
         hit.dist = t[z]; hit.soft = z == 1;
-        for (int a = 0; a < 3; a++) hit.pos[a] = cam[a] + dir[a] * t[z];
+        for (int a = 0; a < 3; a++) hit.pos[a] = rayOrigin[a] + dir[a] * t[z];
         const WorldSubmesh& s = mo.subs[part[z]];
         hit.sub = part[z]; hit.subs = (int)mo.subs.size(); hit.tris = (int)(q.idx.size() / 3); hit.verts = (int)(q.pos.size() / 3);
         hit.lod = mo.lod; hit.blend = s.blend; hit.bytes = mo.bytes; hit.tex = s.blend ? s.layers[0] : s.diffuse;
@@ -2685,14 +2798,47 @@ int WorldView::RoomAt(const float p[3]) const {
 }
 
 void WorldView::Draw(float w, float h) {
+    TickProjectUploads();
+    if(projectCacheRevision_!=project.revision || projectEntityCache_.size()!=project.items.size()) {
+        projectCacheRevision_=0; projectCacheModels_.clear(); projectSuppressed_.clear();
+        projectEntityCache_.resize(project.items.size());
+        std::unordered_map<std::string,float> lods;
+        for(const auto& a:project.archetypes) lods[a.id]=a.lodDistance;
+        size_t old=projectCacheInputs_.size();
+        projectCacheInputs_.resize(project.items.size()); projectCacheLod_.resize(project.items.size());
+        for(size_t p=0;p<project.items.size();++p) {
+            const auto& q=project.items[p]; const auto& prev=projectCacheInputs_[p];
+            auto it=lods.find(q.archetype); float lod=it==lods.end()?0:it->second;
+            if(p>=old || prev.model!=q.model || prev.source!=q.source || prev.matrix!=q.matrix ||
+               prev.archetype!=q.archetype || projectCacheLod_[p]!=lod) {
+                projectEntityCache_[p]=Entity((int)(entityCount()+p));
+                projectCacheInputs_[p]=q; projectCacheLod_[p]=lod;
+            }
+            if(q.model>=0) {
+                projectCacheModels_.insert(q.model);
+                if(q.source>=0) projectSuppressed_.insert(q.source);
+            }
+        }
+        projectCacheRevision_=project.revision;
+    }
+    project_tex::Poll(dev_,ctx_);
+    for(size_t i=0;i<retiredProjectRt_.size();) {
+        if(retiredProjectRt_[i].second<=frame_) {
+            rt::RemoveModel(retiredProjectRt_[i].first);
+            retiredProjectRt_.erase(retiredProjectRt_.begin()+i);
+        } else ++i;
+    }
     LARGE_INTEGER qf, q0, q1, q2; QueryPerformanceFrequency(&qf); QueryPerformanceCounter(&q0);
     int W = std::max(16, (int)w), H = std::max(16, (int)h);
     ImVec2 p0 = ImGui::GetCursorScreenPos();
     ImGui::InvisibleButton("##world3d", ImVec2((float)W, (float)H), ImGuiButtonFlags_MouseButtonLeft | ImGuiButtonFlags_MouseButtonRight);
-    bool hovered = ImGui::IsItemHovered(), active = ImGui::IsItemActive();
     ImGuiIO& io = ImGui::GetIO();
+    bool hovered = !cameraLocked && ImGui::IsItemHovered(), active = !cameraLocked && ImGui::IsItemActive();
+    collisionClick = collisionPicking && !orbit && !editorDragging && hovered &&
+        ((ImGui::IsMouseReleased(ImGuiMouseButton_Right) && io.MouseDragMaxDistanceSqr[1] < 16) ||
+         (ImGui::IsMouseReleased(ImGuiMouseButton_Left) && io.MouseDragMaxDistanceSqr[0] < 16));
     // a right click that did not turn the camera
-    bool pick = !orbit && hovered && ImGui::IsMouseReleased(ImGuiMouseButton_Right) && io.MouseDragMaxDistanceSqr[1] < 16;
+    bool pick = !orbit && !editorDragging && !collisionPicking && !interiorTool && hovered && ((ImGui::IsMouseReleased(ImGuiMouseButton_Right) && io.MouseDragMaxDistanceSqr[1] < 16) || (ImGui::IsMouseReleased(ImGuiMouseButton_Left) && io.MouseDragMaxDistanceSqr[0] < 16));
     float pickX = (io.MousePos.x - p0.x) / W, pickY = (io.MousePos.y - p0.y) / H;
     if (orbit) {
         if (active && (ImGui::IsMouseDown(ImGuiMouseButton_Right) || io.KeyShift)) {
@@ -2706,7 +2852,7 @@ void WorldView::Draw(float w, float h) {
         if (hovered && io.MouseWheel != 0) orbitDist = std::clamp(orbitDist * powf(0.85f, io.MouseWheel), 0.02f, 5000.0f);
         float d[3] = {cosf(pitch) * cosf(yaw), cosf(pitch) * sinf(yaw), sinf(pitch)};
         for (int a = 0; a < 3; a++) cam[a] = target[a] - d[a] * orbitDist;
-    } else if (active) {
+    } else if (active && ImGui::IsMouseDown(ImGuiMouseButton_Right)) {
         yaw -= io.MouseDelta.x * 0.004f;
         pitch = std::clamp(pitch - io.MouseDelta.y * 0.004f, -1.55f, 1.55f);
     }
@@ -2837,7 +2983,7 @@ void WorldView::Draw(float w, float h) {
     std::vector<Cells> spans;                         // the cells near enough, cut into pieces for the threads
     std::vector<int> casters;                         // entities that may cast ray traced shadows (near, not tiny)
     bool wantCasters = rtTargets_ && rtShadows && textured && !wire;
-    for (int b = 0; b < kBands && gridW_ > 0; b++) {
+    for (int b = 0; b < kBands && gridW_ > 0 && isolatedInterior.empty(); b++) {
         float R = bandMax_[b] * lodScale;
         if (R <= 0) continue;
         int base = b * gridW_ * gridH_;
@@ -3003,7 +3149,7 @@ void WorldView::Draw(float w, float h) {
     static const bool kSizes = getenv("TTPF_COUNT") != nullptr; if (kSizes && frame_ % 240 == 0) { static FILE* f = fopen((std::string(getenv("TTPF_COUNT")) + ".sizes").c_str(), "w"); if (f) { size_t s = 0; for (auto& p : draw) s += p.seen; fprintf(f, "near enough %zu, of them in view %zu, fading list %zu, casters %zu, spans %zu, wanted %zu\n", draw.size(), s, fadeList_.size(), casters.size(), spans.size(), want.size()); fflush(f); } }
     for (int i : instead) if (Fade& x = FadeOf(i); x.seen == fr) x.a = 1;
     {   // fading out: drawn until transparent. The threads find them, few of many
-        static std::vector<std::vector<int>> going; const size_t per = 8192, jobs = (fadeList_.size() + per - 1) / per; if (going.size() < jobs) going.resize(jobs);
+        static std::vector<std::vector<int>> going; const size_t per = 8192, jobs = isolatedInterior.empty() ? (fadeList_.size() + per - 1) / per : 0; if (going.size() < jobs) going.resize(jobs);
         FramePool::Get().Run(jobs, [&](size_t j) {
             going[j].clear();
             for (size_t k = j * per, end = std::min(fadeList_.size(), k + per); k < end; k++) {
@@ -3043,7 +3189,7 @@ void WorldView::Draw(float w, float h) {
     std::vector<Inst> gInst;
     struct Field { int b; float d2; }; std::vector<Field> fields;
     grassDrawn = 0;
-    if (grass && instances && !wire && !grass_.empty()) {
+    if (isolatedInterior.empty() && grass && instances && !wire && !grass_.empty()) {
         const float gs = std::max(0.05f, grassScale);
         // (the whole map's batches are looked through: in pieces, on the threads)
         const size_t per = 8192, pieces = (grass_.size() + per - 1) / per;
@@ -3141,14 +3287,145 @@ void WorldView::Draw(float w, float h) {
     if (pickAt[0] >= 0 && (pickCalm_ = waiting == 0 && drawn + visible > 0 ? pickCalm_ + 1 : 0) > 40) {
         pick = true; pickX = pickAt[0]; pickY = pickAt[1]; pickAt[0] = -1;
     }
+    // Project replacements retain their source LOD relationships when explicitly linked.
+    if(!project.items.empty()) {
+        const auto& suppressed=projectSuppressed_;
+        inst.erase(std::remove_if(inst.begin(),inst.end(),[&](const auto& v){ return suppressed.count(v.second)!=0; }),inst.end());
+        casters.erase(std::remove_if(casters.begin(),casters.end(),[&](int i){ return suppressed.count(i)!=0; }),casters.end());
+        struct Preview { WorldEntity e{}; float d=0; bool visible=false, ready=false, eligible=false, split=false; };
+        std::vector<Preview> preview(project.items.size());
+        for(size_t p=0;p<preview.size();p++) {
+            auto& q=project.items[p]; if(q.model<0 || q.hidden || q.removed || !ProjectVisible(q)) continue;
+            auto& v=preview[p]; v.e=Entity((int)(entityCount()+p));
+            float dx=v.e.px()-cam[0],dy=v.e.py()-cam[1],dz=v.e.pz()-cam[2];
+            v.d=sqrtf(dx*dx+dy*dy+dz*dz);
+            v.visible=v.d<=(q.archetype.empty()?std::max(1500.0f,v.e.lodDist):v.e.lodDist)*lodScale;
+            for(auto& plane:planes) if(plane[0]*v.e.center[0]+plane[1]*v.e.center[1]+plane[2]*v.e.center[2]+plane[3]<-v.e.radius) v.visible=false;
+        }
+        for(size_t p=0;p<preview.size();p++) {
+            auto& q=project.items[p]; auto& v=preview[p];
+            if(q.model<0 || q.hidden || q.removed || !ProjectVisible(q)) continue;
+            v.eligible=true;
+            for(int parent=q.lodChild ? q.parent : -1;parent>=0;) {
+                auto& pv=preview[parent]; auto& pq=project.items[parent];
+                if(pq.model<0 || pq.hidden || pq.removed || pv.d>=pv.e.childLod*lodScale) { v.eligible=false; break; }
+                parent=pq.lodChild ? pq.parent : -1;
+            }
+            if(!v.eligible || !v.visible) continue;
+            auto& m=models_[q.model]; Seen se{(int)(entityCount()+p),nullptr,nullptr,v.e.px(),v.e.py(),v.e.pz(),v.e.radius,v.e.lodDist,0,q.model,0};
+            ask(se,v.d,prio(v.d,v.e.radius)); m.lastUse=frame_;
+            v.ready=m.state==WorldModel::Loaded && texOk(m);
+            if(m.state==WorldModel::None) want.push_back({prio(v.d,v.e.radius),q.model});
+        }
+        // A coarse model stays visible until its visible linked children are ready.
+        std::vector<bool> any(preview.size(),false),all(preview.size(),true);
+        for(size_t p=0;p<preview.size();p++) {
+            const auto& q=project.items[p]; const auto& v=preview[p];
+            if(q.lodChild && q.parent>=0 && v.eligible && v.visible) { any[q.parent]=true; all[q.parent]=all[q.parent] && v.ready; }
+        }
+        for(size_t p=0;p<preview.size();p++) {
+            auto& v=preview[p]; auto& q=project.items[p];
+            if(!v.eligible || !v.visible || !v.ready || (any[p] && all[p])) continue;
+            bool blocked=false;
+            if(q.lodChild && q.parent>=0 && !all[q.parent]) blocked=true;
+            if(blocked) continue;
+            int i=(int)(entityCount()+p); inst.push_back({q.model,i});
+            if(wantCasters && v.d<rtDistance+v.e.radius) casters.push_back(i);
+        }
+    }
+    collisionCandidates.clear();
+    if(collectCollisionCandidates) {
+        std::vector<std::pair<float,int>> collisionNear;
+        for(auto [model,id]:inst) if(id>=0 && model>=0 && (size_t)model<models_.size()) {
+            auto e=Entity(id); float d=0;
+            for(int a=0;a<3;a++) { float x=e.center[a]-cam[a]; d+=x*x; }
+            collisionNear.push_back({d,id});
+        }
+        std::sort(collisionNear.begin(),collisionNear.end());
+        for(size_t i=0;i<std::min<size_t>(256,collisionNear.size());i++) collisionCandidates.push_back(collisionNear[i].second);
+    }
+    if(groundPending) {
+        groundPending=false; groundReady=false;
+        if(editSelected>=0) {
+            auto e=Entity(editSelected); float origin[3]={e.px(),e.py(),e.pz()+1000}, down[3]={0,0,-1};
+            std::unordered_set<int> excluded;
+            for(int id:editSelection) { excluded.insert(id); if(int p=ProjectIndex(id);p>=0) excluded.insert(project.items[p].source); }
+            std::vector<std::pair<int,int>> candidates;
+            for(auto v:inst) if(!excluded.count(v.second)) candidates.push_back(v);
+            auto oldHits=std::move(hits); int oldSel=hitSel,oldPicks=picks; bool oldNew=pickNew;
+            Pick(down,candidates,gInst.empty()?nullptr:gInst[0].r,sizeof(Inst),origin);
+            if(hitSel>=0 && !hits[hitSel].soft) { groundZ=hits[hitSel].pos[2]; groundReady=true; }
+            hits=std::move(oldHits); hitSel=oldSel; picks=oldPicks; pickNew=oldNew;
+            if(!groundReady) projectError="No loaded solid surface beneath the selection.";
+        }
+    }
     if (pick) {
         float ty = tanf(kFov / 2), x = (pickX * 2 - 1) * ty * W / H, y = (1 - pickY * 2) * ty;
         float u[3] = {-sinf(pitch) * cosf(yaw), -sinf(pitch) * sinf(yaw), cosf(pitch)}, dir[3];
         for (int a = 0; a < 3; a++) dir[a] = f[a] + rgt[a] * x + u[a] * y;
         Norm(dir);
         Pick(dir, inst, gInst.empty() ? nullptr : gInst[0].r, sizeof(Inst));
+        SelectEntity(hitSel>=0 ? hits[hitSel].entity : -1, ImGui::GetIO().KeyCtrl);
     }
-    if (hitSel >= 0 && hitSel < (int)hits.size()) {      // the chosen one's box
+    if(showMapExtents) {
+        for(const auto& map:project.maps) {
+            editor::Vec lo={1e30f,1e30f,1e30f},hi={-1e30f,-1e30f,-1e30f}; bool any=false;
+            for(int i:map.entities) {
+                if(i<0 || (size_t)i>=project.items.size() || project.items[i].removed) continue;
+                const auto& item=project.items[i];
+                auto b=BoundsFor((int)entityCount()+i);
+                for(int n=0;n<8;++n) {
+                    editor::Vec v{}; for(int k=0;k<3;++k) v[k]=(n&(1<<k))?b.bmax[k]:b.bmin[k];
+                    v=editor::TransformPoint(item.matrix,v);
+                    for(int k=0;k<3;++k) {lo[k]=std::min(lo[k],v[k]); hi[k]=std::max(hi[k],v[k]);}
+                    any=true;
+                }
+            }
+            if(!any || lines.size()+48>=kLineCap) continue;
+            WorldEntity e{}; WorldEntitySrc b{};
+            for(int k=0;k<3;++k) {e.m[k*4+k]=1; b.bmin[k]=lo[k]; b.bmax[k]=hi[k];}
+            AddBox(lines,e,&b,0xFF60D0FFu);
+            for(int k=0;k<3;++k) {b.bmin[k]-=map.streamingDistance; b.bmax[k]+=map.streamingDistance;}
+            AddBox(lines,e,&b,0xFF90A060u);
+        }
+    }
+    if(showInteriorGuides || showPortalNormals) for(const auto& interior:project.interiors) {
+        if(!isolatedInterior.empty() && isolatedInterior!=interior.id) continue;
+        if(showInteriorGuides) for(const auto& room:interior.rooms) {
+            if(!isolatedRoom.empty() && isolatedInterior==interior.id && isolatedRoom!=room.id) continue;
+            auto m=editor::RoomWorld(interior,room);
+            WorldEntity e{}; memcpy(e.m,m.data(),48);
+            WorldEntitySrc b{};
+            for(int a=0;a<3;++a) {b.bmin[a]=-room.half[a]; b.bmax[a]=room.half[a];}
+            if(lines.size()+24<kLineCap) AddBox(lines,e,&b,0xFF70D0FFu);
+        }
+        if(showInteriorGuides) for(const auto& portal:interior.portals) for(int i=0;i<4;++i) {
+            if(lines.size()+2>=kLineCap) break;
+            auto a=editor::TransformPoint(interior.world,portal.vertices[i]);
+            auto b=editor::TransformPoint(interior.world,portal.vertices[(i+1)%4]);
+            lines.push_back({{a[0],a[1],a[2]},0xFF80FF80u});
+            lines.push_back({{b[0],b[1],b[2]},0xFF80FF80u});
+        }
+        if(showPortalNormals) for(const auto& portal:interior.portals) {
+            if(lines.size()+2>=kLineCap) break;
+            editor::Vec center{},u{},v{};
+            for(auto p:portal.vertices) {p=editor::TransformPoint(interior.world,p); for(int k=0;k<3;++k) center[k]+=p[k]*.25f;}
+            auto a=editor::TransformPoint(interior.world,portal.vertices[0]);
+            auto b=editor::TransformPoint(interior.world,portal.vertices[1]);
+            auto c=editor::TransformPoint(interior.world,portal.vertices[2]);
+            for(int k=0;k<3;++k) {u[k]=b[k]-a[k]; v[k]=c[k]-a[k];}
+            auto normal=editor::Unit({u[1]*v[2]-u[2]*v[1],u[2]*v[0]-u[0]*v[2],u[0]*v[1]-u[1]*v[0]});
+            LineVert from{},to{}; from.c=to.c=0xFF40A0FFu;
+            for(int k=0;k<3;++k) {from.p[k]=center[k]; to.p[k]=center[k]+normal[k]*2;}
+            lines.push_back(from); lines.push_back(to);
+        }
+    }
+    if(!editSelection.empty()) {
+        for(int id:editSelection) {
+            if(lines.size()+24>=kLineCap) break;
+            auto e=Entity(id); auto b=BoundsFor(id); AddBox(lines,e,&b,id==editSelected ? 0xFF00E0FFu : 0xFF60A0FFu);
+        }
+    } else if (hitSel >= 0 && hitSel < (int)hits.size()) {
         const WorldHit& q = hits[hitSel];
         WorldEntity e; memcpy(e.m, q.m, 48); e.radius = 0;
         WorldEntitySrc b; memcpy(b.bmin, q.mn, 12); memcpy(b.bmax, q.mx, 12);
@@ -3183,7 +3460,7 @@ void WorldView::Draw(float w, float h) {
             int l = 0; while (l + 1 < m.levels && d >= m.until[l]) l++;
             // The last tenth of a level's reach: the next one comes in over it, then it goes. (Something fading by itself changes at once)
             const float end = l + 1 < m.levels ? m.until[l] : 0, band = end * 0.1f, t = end > 0 && d > end - band ? (d - (end - band)) / band : 0;
-            if (t <= 0 || (i < 0 ? gInst[-1 - i].fade != 0 : FadeOf(i).a < 1)) { a.push_back(key | (uint64_t)l << 42); continue; }
+            if (t <= 0 || (i < 0 ? gInst[-1 - i].fade != 0 : ProjectIndex(i)<0 && FadeOf(i).a < 1)) { a.push_back(key | (uint64_t)l << 42); continue; }
             const int come = std::clamp((int)(t * 2 * 511), 1, 511), go = std::clamp((int)((t * 2 - 1) * 511), 0, 511);
             a.push_back(key | (uint64_t)l << 42 | (go ? 512 + go : 0)); a.push_back(key | (uint64_t)(l + 1) << 42 | (come < 511 ? come : 0));
         }
@@ -3214,7 +3491,7 @@ void WorldView::Draw(float w, float h) {
     UINT nvp = 1; D3D11_VIEWPORT oldVp; ctx->RSGetViewports(&nvp, &oldVp);
     const float skyWorld[4] = {0.55f, 0.66f, 0.78f, 1}, skyModel[4] = {0.27f, 0.29f, 0.32f, 1};
     const float* sky = orbit ? skyModel : skyWorld;
-    rtActive = rtTargets_ && rtShadows && textured && !wire;
+    rtActive = rtTargets_ && rtShadows && textured && !wire && !(collisionPass && collision_gpu::Only());
     const UINT nRt = rtActive ? 2 : 1;               // the direct sunlight on its own is only for the shadow rays
     if (wet_) { ReadRoofs(); if (!above.empty()) DrawRoofs(above); }
     ctx->ClearRenderTargetView((ID3D11RenderTargetView*)msaaRtv_, sky);
@@ -3338,6 +3615,21 @@ void WorldView::Draw(float w, float h) {
         ctx->PSSetShaderResources(28, 1, (ID3D11ShaderResourceView**)&skySrv_);
     }
     void* boundCb = nullptr;
+    if(projectLightCb_) {
+        float light[8]={0,0,0,1,0,0,0,0};
+        if(previewInteriorLight) for(const auto& a:project.interiors) if(a.id==previewLightInterior)
+            for(const auto& r:a.rooms) if(r.id==previewLightRoom) {
+                auto pos=editor::Position(editor::RoomWorld(a,r));
+                for(int k=0;k<3;++k) {light[k]=pos[k]; light[4+k]=r.lightColor[k];}
+                light[3]=r.lightRadius; light[7]=r.lightIntensity;
+            }
+        D3D11_MAPPED_SUBRESOURCE mapped{};
+        if(SUCCEEDED(ctx->Map((ID3D11Buffer*)projectLightCb_,0,D3D11_MAP_WRITE_DISCARD,0,&mapped))) {
+            memcpy(mapped.pData,light,sizeof light);
+            ctx->Unmap((ID3D11Buffer*)projectLightCb_,0);
+        }
+        ctx->PSSetConstantBuffers(11,1,(ID3D11Buffer**)&projectLightCb_);
+    }
     static const WorldSubmesh kPlain{};
     const float* one = kPlain.one;           // the material constants setCB passes on
     float fine = 0;                          // ... close-up detail: 0 none, 1 on, 2 on with the material map bound
@@ -3410,6 +3702,7 @@ void WorldView::Draw(float w, float h) {
                 if (size_t b = (size_t)i - bulbFirst; (size_t)i >= bulbFirst && b < bulbs.size()) d[k].tint = bulbs[b];
                 else d[k].tint = (size_t)i < ents_.size() && ents_[i].inside ? 1 : 0;                 // no colour, only the mark for the shader
                 float mat[12]; MatrixOf(i, mat); memcpy(d[k].r, mat, sizeof d[k].r);
+                if(ProjectIndex(i)>=0) { d[k].fade=turn; fading[k+1]=ch!=0; continue; }
                 const Fade& x = FadeOf(i); float a = x.a;
                 fading[k + 1] = a < 1 || ch;
                 d[k].fade = a >= 1 ? turn : x.seen == fr ? 1 - a : -(1 - a);
@@ -3534,6 +3827,15 @@ void WorldView::Draw(float w, float h) {
         std::stable_sort(groups.begin(), groups.end(), [](const Group& a, const Group& b) { return a.step < b.step; });
         void* boundPs = ps_;
         auto usePs = [&](void* p) { if (!p) p = ps_; if (p != boundPs) { boundPs = p; ctx->PSSetShader((ID3D11PixelShader*)p, nullptr, 0); } };
+        auto projectShader = [&](const WorldSubmesh& s, float* factors) {
+            memcpy(factors,s.one,64);
+            ID3D11ShaderResourceView* maps[4]={}; int flags=0;
+            for(int j=0;j<4;++j) { maps[j]=project_tex::Get(s.projectMaps[j]); if(maps[j]) flags|=1<<j; }
+            if(s.projectMaps[2] && s.projectMaps[2]==s.projectMaps[3]) flags|=16;
+            factors[8]=textured?(float)flags:0.f;
+            ctx->PSSetShaderResources(0,4,maps);
+            one=factors; setCB(1,0); lastTex=-1; usePs(projectPs_);
+        };
         // glass with a room behind it: its own vertices and pictures (false: not all there yet, or not wanted: drawn as the wall it is in)
         static const bool kNoRooms = [] { const char* v = getenv("TTPF_WINDOWS"); return v && (*v == '0' || *v == '1'); }();      // testing aid
         const bool roomy = textured && !wire && roomVs_ && roomLayout_ && !kNoRooms && (orbit || PrepareWindows(H));
@@ -3569,6 +3871,12 @@ void WorldView::Draw(float w, float h) {
                     ctx->VSSetShader((ID3D11VertexShader*)vs_, nullptr, 0);
                     draws++;
                     continue;
+                }
+                if(s.projectMaterial && projectPs_ && !wire) {
+                    if(s.one[7]==2) { soft.push_back({k,e,mi,(int)si}); continue; }
+                    float factors[16]; projectShader(s,factors);
+                    ctx->DrawIndexedInstanced(s.count,(UINT)(e-k),s.first,0,(UINT)k);
+                    one=s.one; ++draws; continue;
                 }
                 one = s.one;
                 bindDetail(s);
@@ -3685,6 +3993,11 @@ void WorldView::Draw(float w, float h) {
                     lastModel = d.model;
                 }
                 auto& s = m.subs[d.sub];
+                if(s.projectMaterial && projectPs_) {
+                    float factors[16]; projectShader(s,factors);
+                    ctx->DrawIndexedInstanced(s.count,(UINT)(d.e-d.k),s.first,0,(UINT)d.k);
+                    one=s.one; ++draws; continue;
+                }
                 one = s.one;
                 bindDetail(s);
                 // the normal map first: what it does to the light on the ground, then the colours on top
@@ -3919,6 +4232,7 @@ void WorldView::Draw(float w, float h) {
     }
     else if (wet_ && depthSrv_) { ctx->OMSetRenderTargets(0, nullptr, nullptr); ctx->CopyResource((ID3D11Texture2D*)depthCopy_, (ID3D11Texture2D*)depthTex_); }
     past_ = wet_ && depthSrv_; memcpy(pastVp_, &vp.m[0][0], 64);
+    if(collisionPass && collision_gpu::Active()) collision_gpu::Draw(msaaTex_,depthTex_,&vp.m[0][0],W,H);
     PERF("clouds");
     ctx->OMSetRenderTargets(0, nullptr, nullptr);
     ctx->RSSetState((ID3D11RasterizerState*)rsSolid_); ctx->OMSetDepthStencilState((ID3D11DepthStencilState*)dsLine_, 0);

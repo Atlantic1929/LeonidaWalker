@@ -1,5 +1,13 @@
+#include "image_uri.h"
+#include "project_textures.h"
+#include <future>
+#include <chrono>
 // The game's archives: tree, previews, textures and models; the world and the model viewer. The files are read by service.h and native_mesh.h.
 #include "app_common.h"
+#include <wincodec.h>
+#include "collision_gpu.h"
+#include "collision_benchmark.h"
+#include "d3d12_layer.h"
 #include "clothes.h"
 #include <shellapi.h>
 #include "rt_shadow.h"
@@ -26,12 +34,23 @@ extern std::string g_gpuName, g_apiName;
 #include "crypt.h"
 #include "places.h"
 #include "native_mesh.h"
+#include "editor_collision_import.h"
+#include "native_collision_preview.h"
+#include "native_collision_instances.h"
+#include "native_interior_collisions.h"
+#include "decode.h"
+#include <future>
 #include "timecycle_files.h"
 #include "world_index.h"
 #include <memory>
 #include <thread>
 #include "mesh_view.h"
 #include "world_view.h"
+#include "project_inspection.h"
+#include "resource_graph.h"
+#include "resource_validation.h"
+#include "resource_description.h"
+#include "project_resource.h"
 #include "perf.h"
 #include "ttpf.h"
 
@@ -133,6 +152,7 @@ struct State {
     WorldView mv; bool mvInit = false, inModel = false, inClothes = false;
     char mvFind[256] = "", mvText[256] = ""; bool mvAll = false, mvOpenFirst = false, mvFinding = false, mvMore = false; std::string mvFound;
     std::vector<ModelRow> mvRows; ModelRow mvModel{"", "", -1};
+    std::vector<MeshPart> mvExportParts;
     std::vector<ModelPart> mvParts; std::vector<int> mvLods; std::vector<std::string> mvDrawables, mvTexts;
     int mvLod = 0, mvLodShown = 0, mvSample = 0, mvBoards = 0, mvHidden = 0, mvGen = 0, mvLoading = 0; bool mvStandins = false, mvAuto = false;
     std::string mvErr; float mvMin[3] = {}, mvMax[3] = {}; size_t mvVerts = 0, mvTris = 0;
@@ -463,11 +483,119 @@ void ExtractRaw() {
         S.status = r.ok ? "Extracted: " + Utf8(out) + " (" + FmtBytes(r.head["written"].i64()) + ")" : "Extract failed: " + r.error;
     });
 }
+struct ObjExportJob {
+    std::wstring path;
+    std::vector<uint64_t> hashes, exported;
+    size_t next=0, failed=0;
+    std::unique_ptr<MeshView> model;
+    int meshKey=-1, generation=0;
+    double started=0;
+};
+static ObjExportJob objExport;
+
+// Read the top mip of an atlas texture into a portable PNG.
+static bool ExportDiffuse(ID3D11ShaderResourceView* view,const std::wstring& path,uint32_t tint=0xffffff) {
+    if(!view || !g_dev || !g_ctx) return false;
+    ID3D11Resource* res=nullptr; ID3D11Texture2D *tex=nullptr,*stage=nullptr;
+    view->GetResource(&res);
+    if(!res) return false;
+    HRESULT hr=res->QueryInterface(IID_PPV_ARGS(&tex)); res->Release();
+    if(FAILED(hr)) return false;
+    D3D11_TEXTURE2D_DESC d{}; tex->GetDesc(&d);
+    if(!d.Width || !d.Height || d.Width>8192 || d.Height>8192 || d.ArraySize!=1 || d.SampleDesc.Count!=1) { tex->Release(); return false; }
+    auto fmt=d.Format; UINT w=d.Width,h=d.Height; d.ArraySize=1;
+    d.Usage=D3D11_USAGE_STAGING; d.BindFlags=0; d.CPUAccessFlags=D3D11_CPU_ACCESS_READ; d.MiscFlags=0;
+    hr=g_dev->CreateTexture2D(&d,nullptr,&stage);
+    if(FAILED(hr)) { tex->Release(); return false; }
+    g_ctx->CopyResource(stage,tex); tex->Release();
+    D3D11_MAPPED_SUBRESOURCE map{};
+    if(FAILED(g_ctx->Map(stage,0,D3D11_MAP_READ,0,&map))) { stage->Release(); return false; }
+    std::vector<uint8_t> rgba((size_t)w*h*4);
+    ttpf::Codec codec=ttpf::Codec::Raw; int block=0;
+    switch(fmt) {
+        case DXGI_FORMAT_BC1_UNORM: case DXGI_FORMAT_BC1_UNORM_SRGB: codec=ttpf::Codec::BC1; block=8; break;
+        case DXGI_FORMAT_BC2_UNORM: case DXGI_FORMAT_BC2_UNORM_SRGB: codec=ttpf::Codec::BC2; block=16; break;
+        case DXGI_FORMAT_BC3_UNORM: case DXGI_FORMAT_BC3_UNORM_SRGB: codec=ttpf::Codec::BC3; block=16; break;
+        case DXGI_FORMAT_BC4_UNORM: codec=ttpf::Codec::BC4; block=8; break;
+        case DXGI_FORMAT_BC5_UNORM: codec=ttpf::Codec::BC5; block=16; break;
+        case DXGI_FORMAT_BC7_UNORM: case DXGI_FORMAT_BC7_UNORM_SRGB: codec=ttpf::Codec::BC7; block=16; break;
+        default: break;
+    }
+    bool ok=true;
+    if(block) {
+        size_t row=((w+3)/4)*block, rows=(h+3)/4;
+        std::vector<uint8_t> bytes(row*rows);
+        if(map.RowPitch<row) ok=false;
+        else {
+            for(size_t y=0;y<rows;y++) memcpy(bytes.data()+y*row,(const uint8_t*)map.pData+y*map.RowPitch,row);
+            ttpf::DecodeBC(codec,bytes.data(),bytes.size(),(int)w,(int)h,rgba.data(),false);
+        }
+    } else if(fmt==DXGI_FORMAT_R8G8B8A8_UNORM || fmt==DXGI_FORMAT_R8G8B8A8_UNORM_SRGB ||
+              fmt==DXGI_FORMAT_B8G8R8A8_UNORM || fmt==DXGI_FORMAT_B8G8R8A8_UNORM_SRGB) {
+        for(UINT y=0;y<h;y++) memcpy(rgba.data()+(size_t)y*w*4,(const uint8_t*)map.pData+(size_t)y*map.RowPitch,(size_t)w*4);
+        if(fmt==DXGI_FORMAT_B8G8R8A8_UNORM || fmt==DXGI_FORMAT_B8G8R8A8_UNORM_SRGB)
+            for(size_t i=0;i<rgba.size();i+=4) std::swap(rgba[i],rgba[i+2]);
+    } else ok=false;
+    g_ctx->Unmap(stage,0); stage->Release();
+    if(ok && tint!=0xffffff) {
+        const unsigned rgb[3]={(tint>>16)&255,(tint>>8)&255,tint&255};
+        for(size_t i=0;i<rgba.size();i+=4) for(int c=0;c<3;c++) rgba[i+c]=(uint8_t)((rgba[i+c]*rgb[c]+127)/255);
+    }
+    return ok && SavePNG(path,(int)w,(int)h,rgba.data());
+}
+static void TickObjExport() {
+    auto& j=objExport; if(j.path.empty()) return;
+    if(j.model ? j.generation!=S.mvGen : (j.meshKey!=S.meshFor || j.generation!=S.gen || S.mesh.empty())) {
+        j={}; S.status="OBJ export cancelled because the model changed."; return;
+    }
+    if(j.next<j.hashes.size()) {
+        uint64_t hash=j.hashes[j.next]; bool failed=false;
+        auto* view=atlas::GetWhole(hash,&failed);
+        if(!view && !failed && ImGui::GetTime()-j.started<60) { S.status="Loading textures for OBJ export..."; return; }
+        bool saved=false, all=true;
+        const auto& parts=j.model ? j.model->parts() : S.mesh.parts();
+        std::set<uint32_t> tints;
+        for(const auto& p:parts) if(p.visible && p.hasUV && p.diffuse==hash) tints.insert(p.exportTint);
+        for(uint32_t tint:tints) {
+            auto file=std::filesystem::path(j.path).parent_path()/Wide(ObjTextureName(hash,tint));
+            bool ok=view && ExportDiffuse(view,file.wstring(),tint);
+            saved|=ok; all&=ok;
+        }
+        if(saved && all) j.exported.push_back(hash); else ++j.failed;
+        ++j.next; return;
+    }
+    bool ok=(j.model ? *j.model : S.mesh).SaveObj(j.path,j.exported);
+    S.status=ok ? "Saved OBJ and MTL: "+Utf8(j.path)+(j.failed?" (some textures unavailable)":"") : "Could not save OBJ or MTL.";
+    j={};
+}
+static void QueueModelObj(const std::wstring& path) {
+    if(path.empty() || S.mvExportParts.empty()) return;
+    objExport={}; auto& j=objExport; j.path=path; j.generation=S.mvGen;
+    j.started=ImGui::GetTime(); j.model=std::make_unique<MeshView>();
+    auto& parts=j.model->parts();
+    const auto& models=S.mv.models();
+    for(size_t i=0;i<S.mvExportParts.size();++i) {
+        if(!models.empty() && i<models[0].subs.size() && models[0].subs[i].hidden) continue;
+        parts.push_back(S.mvExportParts[i]);
+        auto& p=parts.back();
+        if(p.hasUV && p.diffuse && std::find(j.hashes.begin(),j.hashes.end(),p.diffuse)==j.hashes.end()) j.hashes.push_back(p.diffuse);
+    }
+    if(parts.empty()) { j={}; S.status="No visible model parts to export."; return; }
+    S.status="Preparing model OBJ material export...";
+}
+static void SaveModelObj() {
+    if(S.mvExportParts.empty()) return;
+    auto path=SaveDialog(Wide(S.mvModel.name+"_lod"+std::to_string(S.mvLodShown)+".obj"),L"Wavefront OBJ (*.obj)\0*.obj\0",L"obj");
+    QueueModelObj(path);
+}
 void SaveObj() {
     if (S.pv.node < 0 || S.mesh.empty()) return;
     std::wstring out = SaveDialog(Wide(S.nodes[S.pv.node].label + "_lod" + std::to_string(S.lod) + ".obj"), L"Wavefront OBJ (*.obj)\0*.obj\0", L"obj");
-    if (out.empty()) return;
-    S.status = S.mesh.SaveObj(out) ? "Saved: " + Utf8(out) : "Could not save OBJ.";
+    if(out.empty()) return;
+    objExport={}; objExport.path=out; objExport.meshKey=S.meshFor; objExport.generation=S.gen; objExport.started=ImGui::GetTime();
+    for(const auto& p:S.mesh.parts()) if(p.visible && p.diffuse && p.hasUV &&
+        std::find(objExport.hashes.begin(),objExport.hashes.end(),p.diffuse)==objExport.hashes.end()) objExport.hashes.push_back(p.diffuse);
+    S.status="Preparing OBJ material export...";
 }
 void SaveTexPng() {
     if (S.texRgba.empty() || S.pv.textures.empty()) return;
@@ -1534,11 +1662,25 @@ void OpenTilePicker() {
     });
 }
 
-void DrawWorld() {
+#include "project_recovery.h"
+#include "editor_ui.h"
+
+
+#include "editor_collision_ui.h"
+#include "editor_collision_draw.h"
+#include "collision_gpu_ui.h"
+void ModelOpenPath(const std::string& path);
+static void OpenCollisionModel(const editor::Collision& c);
+#include "interior_ui.h"
+#include "interior_viewport_ui.h"
+#include "project_explorer_ui.h"
+
+
+void DrawWorldToolbar() {
     WorldView& w = S.world;
     if (!S.worldTile[0]) snprintf(S.worldTile, sizeof S.worldTile, "%s", kDefaultTile);
     ImGui::AlignTextToFramePadding(); ImGui::TextColored(C_DIM, "Tile"); ImGui::SameLine();
-    ImGui::SetNextItemWidth(380); ImGui::InputText("##tile", S.worldTile, sizeof S.worldTile);
+    ImGui::SetNextItemWidth(std::clamp(ImGui::GetContentRegionAvail().x-260.f,100.f,380.f)); ImGui::InputText("##tile", S.worldTile, sizeof S.worldTile);
     ImGui::SameLine(); ImGui::BeginDisabled(S.worldLoading || !S.files);
     if (ImGui::Button("Tiles...")) OpenTilePicker();
     if (ImGui::IsItemHovered()) ImGui::SetTooltip("Choose the terrain tiles to load on a map");
@@ -1550,7 +1692,7 @@ void DrawWorld() {
     static bool pickerEnv = GetEnvironmentVariableW(L"TTPF_OPEN_TILES", nullptr, 0) > 0;   // testing aid
     if (pickerEnv && S.files && !w.empty()) { pickerEnv = false; OpenTilePicker(); }
     DrawTilePicker();
-    ImGui::SameLine(); ImGui::TextColored(C_DIM, "Time"); ImGui::SameLine(); ImGui::SetNextItemWidth(220);
+    ImGui::TextColored(C_DIM, "Time"); ImGui::SameLine(); ImGui::SetNextItemWidth(220);
     {
         char clock[16]; int mins = std::clamp((int)(w.hour * 60 + 0.5f), 0, 1439); snprintf(clock, sizeof clock, "%02d:%02d", mins / 60, mins % 60);
         ImGui::SliderFloat("##hour", &w.hour, 0, 23.99f, clock);
@@ -1568,6 +1710,11 @@ void DrawWorld() {
     ImGui::SameLine(); if (ImGui::Button("Home (H)")) w.Home();
     if (ImGui::IsItemHovered()) ImGui::SetTooltip("Above the middle of what is loaded, looking down at it");
 
+}
+
+void DrawWorld() {
+    WorldView& w = S.world;
+    if(!w.empty()) { world_editor_ui::Tick(w); w.collisionPicking=collision_ui::Mode()!=0; collision_ui::Native().enabled=(collision_ui::ShowNative() || collision_ui::ShowInterior()) && collision_ui::Mode()!=0; collision_ui::Native().Tick(S.meshes,IndexPaths(),w.cam,ImGui::GetTime(),w.yaw,w.pitch,ImGui::GetIO().DisplaySize.x/std::max(1.f,ImGui::GetIO().DisplaySize.y)); }
     ImVec2 p0 = ImGui::GetCursorScreenPos(), sz = ImGui::GetContentRegionAvail();
     if (sz.x < 20 || sz.y < 20) return;
     ImDrawList* dl = ImGui::GetWindowDrawList();
@@ -1584,24 +1731,20 @@ void DrawWorld() {
         CenterMessage(dl, p0, sz, msg, S.worldErr.empty() ? IM_COL32(200, 205, 215, 255) : IM_COL32(230, 100, 107, 255));
         return;
     }
-    w.Draw(sz.x, sz.y); static const bool film = getenv("TTPF_FILM") != nullptr; if (film) return;      // (no text in the picture)
-    char st[256];
-    snprintf(st, sizeof st, "%d visible   %d drawn   %d loading   %d draw calls   models %d / %zu loaded (%d failed)   %.0f MB",
-             w.visible, w.drawn, w.waiting, w.draws, w.loaded, w.models().size(), w.failed, w.gpuBytes / 1048576.0);
-    auto shadowText = [&](ImVec2 at, ImU32 c, const char* t) { dl->AddText(ImVec2(at.x + 1, at.y + 1), IM_COL32(0, 0, 0, 160), t); dl->AddText(at, c, t); };
-    shadowText(ImVec2(p0.x + 10, p0.y + 8), IM_COL32(235, 238, 242, 255), st);
-    {   // yaw / pitch as --world-cam takes them; compass heading clockwise from north (+y)
-        float yd = w.yaw * 57.29578f, pd = w.pitch * 57.29578f;
-        yd = fmodf(fmodf(yd, 360.0f) + 360.0f, 360.0f);
-        float hd = fmodf(450.0f - yd, 360.0f);
-        static const char* dirs[8] = {"N", "NE", "E", "SE", "S", "SW", "W", "NW"};
-        snprintf(st, sizeof st, "camera %.0f, %.0f, %.0f   heading %.0f\xC2\xB0 %s   pitch %.0f\xC2\xB0   speed %.0f m/s   LOD x%.2f   %.0f fps   (--world-cam %.0f,%.0f,%.0f,%.0f,%.0f)",
-                 w.cam[0], w.cam[1], w.cam[2], hd, dirs[(int)((hd + 22.5f) / 45.0f) % 8], pd, w.speed, w.lodScale, ImGui::GetIO().Framerate,
-                 w.cam[0], w.cam[1], w.cam[2], yd, pd);
-    }
-    shadowText(ImVec2(p0.x + 10, p0.y + 26), IM_COL32(220, 225, 232, 230), st);
-    shadowText(ImVec2(p0.x + 10, p0.y + sz.y - 24), IM_COL32(225, 230, 236, 220),
-               "Drag: look   Right click: what is this   WASD / arrows: move   E/Space, Q: up, down   Shift: fast   Ctrl: slow   Wheel: speed   H: home");
+    w.collisionPass=collision_ui::Mode()!=0; w.collectCollisionCandidates=collision_ui::Mode()!=0 && collision_ui::ShowEmbedded();
+    auto& bench=collision_bench::Current();
+    w.cameraLocked=bench.Active();
+    if(w.cameraLocked) { memcpy(w.cam,bench.cam,sizeof(w.cam)); w.yaw=bench.yaw; w.pitch=bench.pitch; }
+    collision_ui::PrepareGpu(w,sz.x/std::max(1.f,sz.y));
+    recovery_ui::Recovery().Tick(w.project);
+    project_explorer_ui::TickImports(w);
+    w.Draw(sz.x, sz.y); collision_ui::UpdateInstances(w,S.meshes,IndexPaths().cache,ImGui::GetTime());
+    if(bench.Active()) {
+        auto stats=bench.phase?collision_gpu::GetStats():collision_gpu::Stats{};
+        bench.Tick(ImGui::GetIO().DeltaTime*1000.,stats,collision_gpu::LocalUsage());
+        if(!bench.Active()) collision_ui::Mode()=bench.oldMode;
+    } collision_ui::Draw(w,p0,sz); if(w.interiorTool) interior_viewport_ui::Draw(w,p0,sz); else if(w.collisionPicking) { if(collision_ui::Selected()>=0) world_editor_ui::Gizmo(w,p0,sz,collision_ui::Selected(),collision_ui::AnchorIndex()==collision_ui::Selected()?&collision_ui::AnchorPoint():nullptr); } else world_editor_ui::Gizmo(w,p0,sz); static const bool film = getenv("TTPF_FILM") != nullptr; if (film) return;      // (no text in the picture)
+
 }
 
 void ModelOpenPath(const std::string& path);
@@ -1688,7 +1831,7 @@ static void ModelLoad(bool reframe) {
     Ask("model_mesh", args, [g, reframe](Reply& r) {
         S.mvLoading--;
         if (g != S.mvGen) return;
-        S.mvParts.clear(); S.mvLods.clear(); S.mvDrawables.clear(); S.mvTexts.clear(); S.mvVerts = S.mvTris = 0;
+        S.mvExportParts.clear(); S.mvParts.clear(); S.mvLods.clear(); S.mvDrawables.clear(); S.mvTexts.clear(); S.mvVerts = S.mvTris = 0;
         std::vector<WorldPart> parts;
         try { if (r.ok) parts = ParseParts(r); else S.mvErr = r.error; } catch (std::exception& e) { S.mvErr = e.what(); }
         for (auto& v : r.head["lods"].arr) S.mvLods.push_back(v.i32());
@@ -1714,6 +1857,26 @@ static void ModelLoad(bool reframe) {
             tex("overlay", p.overlay); tex("glyphs", p.sdf); tex("mask", p.maskTex); tex("metal", p.metalMap); tex("lookup", p.noise); tex("tint", p.tintTex);
             for (int l = 0; l < 4; l++) tex("normal", p.normals[l]);
             S.mvVerts += q.verts; S.mvTris += q.tris;
+            MeshPart exported; exported.name="part_"+std::to_string(i);
+            exported.pos=p.pos; exported.nrm=p.nrm; exported.uv=p.uv; exported.idx=p.idx;
+            exported.hasUV=p.hasUV && p.uv.size()>=p.pos.size()/3*2;
+            exported.diffuse=p.diffuse ? p.diffuse : p.layers[0] ? p.layers[0] : p.twoLayer ? p.mats[0] : 0;
+            // Approximate the game palette with a representative per-part tint.
+            if(p.paint && pi["palette"].boolean() && p.weights.size()>=4) {
+                double rgb[3]={}; size_t count=p.weights.size()/4;
+                for(size_t v=0;v<count;v++) for(int c=0;c<3;c++) {
+                    double value=p.weights[v*4+1+c];
+                    if(p.twoLayer && p.tint.size()>=v*4+3) {
+                        double blend=p.weights[v*4]/255.0;
+                        value=value*(1-blend)+p.tint[v*4+c]*blend;
+                    }
+                    rgb[c]+=value;
+                }
+                uint32_t tint=0;
+                for(int c=0;c<3;c++) tint=(tint<<8)|(uint32_t)std::clamp((int)(rgb[c]/count+0.5),0,255);
+                exported.exportTint=tint;
+            }
+            S.mvExportParts.push_back(std::move(exported));
             S.mvParts.push_back(std::move(q));
         }
         for (int a = 0; a < 3; a++) if (mn[a] > mx[a]) mn[a] = mx[a] = 0;
@@ -1730,7 +1893,16 @@ static void ModelLoad(bool reframe) {
         if (reframe) ModelFrame();
     }, "model_mesh");
 }
+static bool showingCollisionModel=false;
+static void EnsureModelViewer() {
+    if(!S.mvInit && g_dev && g_ctx) {
+        S.mv.Init(g_dev,g_ctx); S.mvInit=true;
+        S.mv.orbit=true; S.mv.allowRt=S.mv.rtShadows=false;
+        S.mv.fog=S.mv.water=S.mv.grass=false;
+    }
+}
 static void ModelOpen(const State::ModelRow& row, const std::string& sign = "") {
+    showingCollisionModel=false;
     S.mvModel = row; S.mvSign = sign; S.mvLod = 0; S.mvSample = 0; S.mvText[0] = 0;
     S.mvCamSet = false; S.mvCam[2] = 0;                    // the command line's camera was for its own model
     ModelLoad(true);
@@ -1755,6 +1927,43 @@ void ModelOpenPath(const std::string& path) {
     ModelOpen({S.mvFind, path, -1});
     S.world.pickNew = false;                // asked for by name: the world view's choice waits for its next click
     g_modelRequest = true;
+}
+// Display the selected collision geometry in the existing orbit viewer.
+static void OpenCollisionModel(const editor::Collision& c) {
+    if(!c.geometry || c.geometry->indices.empty() || !g_dev || !g_ctx) return;
+    EnsureModelViewer();
+    const auto& g=*c.geometry;
+    ++S.mvGen; S.mvExportParts.clear(); // discard any outstanding model request
+    showingCollisionModel=true;
+    S.mvModel={c.name,c.nativeSource,-1};
+    S.mvParts.clear(); S.mvLods.clear(); S.mvDrawables.clear(); S.mvTexts.clear();
+    S.mvLods.push_back(0); S.mvLod=S.mvLodShown=0; S.mvHidden=0; S.mvVerts=g.vertices.size(); S.mvTris=g.indices.size()/3;
+    WorldPart p; p.idx=g.indices;
+    p.pos.reserve(g.vertices.size()*3); p.nrm.assign(g.vertices.size()*3,0);
+    for(auto v:g.vertices) for(float x:v) p.pos.push_back(x);
+    for(size_t i=0;i+2<p.idx.size();i+=3) {
+        auto a=p.idx[i],b=p.idx[i+1],d=p.idx[i+2];
+        if(a>=g.vertices.size() || b>=g.vertices.size() || d>=g.vertices.size()) continue;
+        float u[3],v[3],n[3];
+        for(int k=0;k<3;k++) { u[k]=g.vertices[b][k]-g.vertices[a][k]; v[k]=g.vertices[d][k]-g.vertices[a][k]; }
+        for(int k=0;k<3;k++) n[k]=u[(k+1)%3]*v[(k+2)%3]-u[(k+2)%3]*v[(k+1)%3];
+        for(auto j:{a,b,d}) for(int k=0;k<3;k++) p.nrm[j*3+k]+=n[k];
+    }
+    for(size_t i=0;i<p.nrm.size();i+=3) {
+        float len=sqrtf(p.nrm[i]*p.nrm[i]+p.nrm[i+1]*p.nrm[i+1]+p.nrm[i+2]*p.nrm[i+2]);
+        if(len>1e-8f) for(int k=0;k<3;k++) p.nrm[i+k]/=len;
+    }
+    std::vector<WorldPart> parts; parts.push_back(std::move(p));
+    S.mvParts.push_back({"Collision","Collision geometry","",(int)S.mvVerts,(int)S.mvTris,255});
+    memcpy(S.mvMin,g.lo.data(),12); memcpy(S.mvMax,g.hi.data(),12);
+    std::vector<WorldEntity> ents(1); std::vector<WorldEntitySrc> src(1); std::vector<WorldModel> models(1);
+    ents[0]=WorldEntity{}; ents[0].lodDist=1e9f; ents[0].model=0; ents[0].parent=-1;
+    src[0]=WorldEntitySrc{}; src[0].rot[3]=1; src[0].sxy=src[0].sz=1;
+    memcpy(src[0].bmin,S.mvMin,12); memcpy(src[0].bmax,S.mvMax,12);
+    models[0].name=c.name; models[0].path=c.nativeSource;
+    S.mv.SetWorld(std::move(ents),std::move(src),std::move(models),S.mvMin,S.mvMax);
+    S.mv.OnMesh(0,std::move(parts),0); S.mvCam[2]=0; S.mvCamSet=false; ModelFrame();
+    g_modelRequest=true;
 }
 // the object chosen in the world view, alone in the list
 static void ModelOpenPicked() {
@@ -1824,7 +2033,7 @@ static void DrawPicked() {
         for (int i = 0; i < (int)w.hits.size(); i++) {
             const WorldHit& o = w.hits[i];
             char t[200]; snprintf(t, sizeof t, "%.1f m  %s%s##hit%d", o.dist, ModelLabel(w.models()[o.model]).c_str(), o.soft ? "  (see-through)" : "", i);
-            if (ImGui::Selectable(t, i == w.hitSel)) { w.hitSel = i; w.pickNew = true; }
+            if (ImGui::Selectable(t, i == w.hitSel)) { w.hitSel = i; w.pickNew = true; w.SelectEntity(o.entity); }
         }
     }
     if (clear) { w.hits.clear(); w.hitSel = -1; w.pickNew = false; }
@@ -1855,6 +2064,7 @@ static void DrawModelList() {
 }
 static void DrawModelView() {
     WorldView& w = S.mv;
+    if(!showingCollisionModel) {
     ImGui::AlignTextToFramePadding(); ImGui::TextColored(C_DIM, "LOD"); ImGui::SameLine(); ImGui::SetNextItemWidth(60);
     char b[64]; snprintf(b, sizeof b, "%d", S.mvLodShown);
     if (ImGui::BeginCombo("##mlod", b)) {
@@ -1873,14 +2083,38 @@ static void DrawModelView() {
             ImGui::EndCombo();
         }
     }
+    }
     ImGui::SameLine(); ImGui::Checkbox("Textured", &w.textured);
     ImGui::SameLine(); ImGui::Checkbox("Wireframe", &w.wire);
     ImGui::SameLine(); ImGui::Checkbox("Decals", &w.decals);
     ImGui::SameLine(); ImGui::Checkbox("Normal maps", &w.normalMaps); ImGui::SameLine(); ImGui::Checkbox("Detail", &w.detail);
     ImGui::SameLine(); WearSlider(w);
     ImGui::SameLine(); ImGui::Checkbox("Grid", &w.floorGrid);
-    ImGui::SameLine(); if (ImGui::Checkbox("Stand-ins", &S.mvStandins)) ModelLoad(false);
+    ImGui::SameLine(); if (!showingCollisionModel && ImGui::Checkbox("Stand-ins", &S.mvStandins)) ModelLoad(false);
     if (ImGui::IsItemHovered()) ImGui::SetTooltip("Also show the parts the game does not draw in the main view\n(simplified shapes for shadows, reflections and rain)");
+    ImGui::SameLine(); ImGui::BeginDisabled(S.mvExportParts.empty());
+    if(ImGui::Button("Save OBJ")) SaveModelObj();
+    ImGui::SameLine();
+    if(ImGui::Button("Save GLB")) {
+        auto path=SaveDialog(Wide(S.mvModel.name+".glb"),L"glTF binary (*.glb)\0*.glb\0",L"glb");
+        if(!path.empty()) try {
+            if(std::filesystem::exists(path)) throw std::runtime_error("Choose a new GLB file");
+            editor::ModelAsset a; a.id="reference"; a.name=S.mvModel.name; a.source=S.mvModel.path;
+            for(const auto& src:S.mvExportParts) {
+                editor::AssetPart p; p.material=src.name;
+                if(src.diffuse) { char name[40]; snprintf(name,sizeof name,"texture_%016llx",(unsigned long long)src.diffuse); p.textureReference=name; }
+                for(size_t i=0;i<src.pos.size()/3;++i) {
+                    editor::AssetVertex v;
+                    for(int k=0;k<3;++k) {v.position[k]=src.pos[i*3+k]; if(i*3+k<src.nrm.size()) v.normal[k]=src.nrm[i*3+k];}
+                    if(i*2+1<src.uv.size()) {v.uv[0]=src.uv[i*2]; v.uv[1]=src.uv[i*2+1];}
+                    p.vertices.push_back(v);
+                }
+                p.indices=src.idx; a.parts.push_back(std::move(p));
+            }
+            editor::ExportGlb(a,path); S.status="Saved reference GLB";
+        } catch(const std::exception& e) { S.status=e.what(); }
+    }
+    ImGui::EndDisabled();
     ImGui::SameLine(); if (ImGui::Button("Fit (F)") || (ImGui::IsWindowHovered(ImGuiHoveredFlags_ChildWindows) && !ImGui::GetIO().WantTextInput && ImGui::IsKeyPressed(ImGuiKey_F))) w.Frame(S.mvMin, S.mvMax, w.yaw * 57.29578f, w.pitch * 57.29578f);
     if (!S.mvTexts.empty()) {
         ImGui::AlignTextToFramePadding(); const bool sets = S.mvTexts[0].rfind("Colour set", 0) == 0;       // a vehicle prop's paints, not a sign
@@ -2006,7 +2240,27 @@ void DrawWorldOptions() {
 // What is there: the clicked object, the light, the numbers
 void DrawWorldInfo() {
     WorldView& w = S.world;
-    if (!w.empty()) DrawPicked();
+    int selected=collision_ui::Selected();
+    if(collision_ui::Mode()!=0 && selected>=0 && (size_t)selected<w.project.collisions.size()) {
+        const auto& c=w.project.collisions[selected];
+        SectionTitle("SELECTED COLLISION");
+        ImGui::TextColored(C_ACC,"%s",c.name.empty()?"Unnamed project collision":c.name.c_str());
+        if(!c.nativeSource.empty()) { ImGui::PushTextWrapPos(0); ImGui::TextColored(C_DIM,"%s",c.nativeSource.c_str()); ImGui::PopTextWrapPos(); }
+        ImGui::BeginDisabled(!c.geometry);
+        if(ImGui::Button("Open in Model viewer")) OpenCollisionModel(c);
+        ImGui::EndDisabled(); ImGui::SameLine();
+        if(ImGui::Button("Copy collision name")) ImGui::SetClipboardText(c.name.c_str());
+        ImGui::SameLine(); if(ImGui::Button("Clear collision")) { collision_ui::Selected()=-1; collision_ui::AnchorIndex()=-1; }
+        auto m=collision_ui::World(w,c);
+        ImGui::Text("Type: %s",c.nativeSource.empty()?"Project collision":"Native collision copy");
+        ImGui::Text("Position: %.2f, %.2f, %.2f",m[3],m[7],m[11]);
+        if(c.owner>=0 && (size_t)c.owner<w.project.items.size()) ImGui::TextWrapped("Owner: %s",w.project.items[c.owner].path.c_str());
+        if(c.geometry) {
+            ImGui::Text("Triangles: %zu",c.geometry->indices.size()/3);
+            if(!c.geometry->triangleMaterials.empty()) ImGui::Text("First surface ID: %016llX",(unsigned long long)c.geometry->triangleMaterials.front());
+            else ImGui::Text("Project material: %u",c.material);
+        }
+    } else if (!w.empty()) DrawPicked();
     SectionTitle("LIGHT");
     const float* sd = w.timecycle.lightDir();
     ImGui::Text("%s %.0f deg above the horizon", w.timecycle.consts().sunDir[2] < -0.02f ? "moon" : "sun", asinf(std::clamp(sd[2], -1.0f, 1.0f)) * 57.29578f);
@@ -2112,13 +2366,149 @@ void DrawRight() {
             for (const char* v = getenv("TTPF_PLACE"); v && *v;) { int p, s; if (sscanf_s(v, "%d:%d", &p, &s) == 2) S.placeState[p] = s; v = strchr(v, ','); if (v) v++; }
             const auto t = std::chrono::steady_clock::now(); ApplyPlaces(); printf("places set in %.0f ms\n", std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t).count()); fflush(stdout);
         }
+        static bool projectSmoke=getenv("TTPF_TEST_PROJECT_WORKFLOW")!=nullptr;
+        if(projectSmoke && !w.empty() && !S.worldLoading) {
+            projectSmoke=false;
+            auto asset=std::make_shared<editor::ModelAsset>();
+            asset->id="smoke-box"; asset->name="Synthetic box"; asset->source="test";
+            editor::AssetPart part; part.material="test";
+            if(const char* texture=getenv("LW_PROJECT_TEST_TEXTURE")) part.textureReference=texture;
+            auto box=editor::CollisionBox(2,2,2);
+            for(auto v:box->vertices) { editor::AssetVertex q; q.position=v; q.normal=editor::Unit(v); q.uv={v[0]*0.5f+0.5f,v[2]*0.5f+0.5f}; part.vertices.push_back(q); }
+            part.indices=box->indices; asset->parts.push_back(part);
+            int model=w.InstallProjectAsset(*asset);
+            if(model>=0) {
+                w.project.assets.push_back(asset);
+                editor::Archetype a; a.id="smoke-arch"; a.name="Synthetic"; a.model="project://smoke-box"; w.project.archetypes.push_back(a);
+                editor::Interior in; in.id="smoke-interior"; in.name="Synthetic interior";
+                in.world[3]=w.cam[0]+cosf(w.pitch)*cosf(w.yaw)*8; in.world[7]=w.cam[1]+cosf(w.pitch)*sinf(w.yaw)*8; in.world[11]=w.cam[2]+sinf(w.pitch)*8;
+                editor::Room r; r.id="room1"; r.name="Room 1"; in.rooms.push_back(r);
+                r.id="room2"; r.name="Room 2"; r.local[3]=4; in.rooms.push_back(r);
+                editor::Portal p; p.id="portal1"; p.front="room1"; p.back="room2"; in.portals.push_back(p);
+                in.portals.back().vertices={editor::Vec{2,-1,-1},editor::Vec{2,1,-1},editor::Vec{2,1,1},editor::Vec{2,-1,1}};
+                w.project.interiors.push_back(in);
+                editor::Item q; q.model=model; q.path=a.model; q.archetype=a.id; q.interior=in.id; q.room="room1"; q.matrix=in.world;
+                w.project.items.push_back(q); w.showInteriorGuides=true;
+                if(getenv("TTPF_TEST_PHASE21")) {
+                    auto& room=w.project.interiors.back().rooms[0];
+                    room.lightColor={1,.35f,.1f}; room.lightIntensity=4; room.lightRadius=8;
+                    editor::MapCollection map; map.id="smoke-map"; map.name="Synthetic map"; map.entities={0};
+                    w.project.maps.push_back(map); w.project.Touch();
+                    w.showMapExtents=true; w.showPortalNormals=true;
+                    w.previewInteriorLight=true; w.previewLightInterior=in.id; w.previewLightRoom=room.id;
+                    editor::ResourceGraph graph(w.project);
+                    editor::ResourceValidation validation(w.project);
+                    auto found=graph.Search("Synthetic map",(int)editor::ResourceKind::Map);
+                    if(const char* report=getenv("TTPF_PHASE21_REPORT")) {
+                        std::ofstream out(report);
+                        out<<(found.size()==1 && w.previewInteriorLight?"PASS":"FAIL")
+                           <<": resource graph and viewport preview initialized\n"<<validation.Report();
+                    }
+                }
+                if(getenv("TTPF_TEST_PHASE17_TOOLS")) {
+                    w.toolInterior=in.id; w.toolRoom="room1"; w.interiorTool=1;
+                    project_explorer_ui::RequestEditor(project_explorer_ui::Kind::Interior,in.id);
+                }
+                if(getenv("TTPF_TEST_PHASE17_STRESS")) {
+                    w.project.interiors.back().sets.push_back("Night");
+                    bool dense=getenv("TTPF_PHASE21_DENSE")!=nullptr;
+                    if(dense) {
+                        w.project.interiors.back().rooms[0].half={160,100,12};
+                        w.isolatedInterior=in.id; w.isolatedRoom="room1"; w.visibleEntitySet="Night";
+                    }
+                    editor::Collision collision; collision.name="Synthetic floor";
+                    collision.owner=0; collision.geometry=box; w.project.collisions.push_back(collision);
+                    for(int n=0;n<5000;++n) {
+                        auto copy=q; copy.room=dense?"room1":n%2?"room1":"room2"; copy.entitySet="Night";
+                        copy.matrix[3]+=(n%100-50)*3.f;
+                        copy.matrix[7]+=(n/100-25)*3.f;
+                        w.project.items.push_back(copy);
+                    }
+                    w.project.Touch();
+                }
+            }
+        }
+        if(const char* report=getenv("LW_PROJECT_UPLOAD_TEST")) {
+            static int stage=0;
+            auto ready=[&] {
+                return !w.project.items.empty() && w.project.items[0].model>=0 &&
+                    (size_t)w.project.items[0].model<w.models().size() &&
+                    w.models()[w.project.items[0].model].state==WorldModel::Loaded;
+            };
+            if(stage==0 && ready()) {
+                std::string error;
+                auto path=std::filesystem::path(report).replace_extension(".lwproj");
+                if(!w.project.Save(path,error)) {
+                    std::ofstream(report)<<"save failed: "<<error; stage=3;
+                } else {
+                    w.project=editor::Project{}; w.PruneProjectAssets();
+                    if(!w.OpenProject(path)) {
+                        std::ofstream(report)<<"reopen failed: "<<w.projectError; stage=3;
+                    } else stage=1;
+                }
+            } else if(stage==1 && ready()) {
+                std::ofstream(report)<<"PASS: project mesh uploaded, saved and reopened\n";
+                stage=3;
+            }
+        }
+        if(const char* report=getenv("TTPF_PHASE17_STRESS_REPORT")) {
+            static int frames=0;
+            if(w.project.items.size()>=5000 && ++frames==120) {
+                PROCESS_MEMORY_COUNTERS_EX mem{}; mem.cb=sizeof(mem);
+                GetProcessMemoryInfo(GetCurrentProcess(),(PROCESS_MEMORY_COUNTERS*)&mem,sizeof(mem));
+                std::ofstream out{std::filesystem::path(report)};
+                out<<"entities,"<<w.project.items.size()<<"\nfps,"<<ImGui::GetIO().Framerate
+                   <<"\nworld_cpu_ms,"<<w.cpuMs<<"\ndraw_calls,"<<w.draws
+                   <<"\nram_bytes,"<<mem.WorkingSetSize<<"\nlocal_gpu_bytes,"<<g_card.local<<"\n";
+            }
+        }
         // a right click shows what was clicked: the Info tab comes up with it
         static int picks = 0; static const bool info = getenv("TTPF_INFO") != nullptr; static bool first = info; const bool show = w.picks != picks || std::exchange(first, false); picks = w.picks;
-        if (!ImGui::BeginTabBar("wtabs", ImGuiTabBarFlags_FittingPolicyResizeDown)) return;
+        static int lastEntity=-1,lastCollision=-1;
+        static std::string lastNative;
+        const int entity=w.editSelected, collision=collision_ui::Selected();
+        const std::string native=collision_ui::Native().selected;
+        const bool showCollision=(collision>=0 && collision!=lastCollision) || (!native.empty() && native!=lastNative);
+        const bool showEditor=entity>=0 && entity!=lastEntity && !showCollision;
+        lastEntity=entity; lastCollision=collision; lastNative=native;
+        if (!ImGui::BeginTabBar("wtabs", ImGuiTabBarFlags_FittingPolicyScroll)) return;
+        static bool testProjectTab=getenv("TTPF_TEST_PROJECT_TAB")!=nullptr;
+        if (ImGui::BeginTabItem("Project",nullptr,std::exchange(testProjectTab,false) ? ImGuiTabItemFlags_SetSelected : 0)) {
+            ImGui::BeginChild("wproject");
+            if(!w.empty()) project_explorer_ui::Draw(w);
+            else ImGui::TextDisabled("Load a world to inspect the project.");
+            ImGui::EndChild(); ImGui::EndTabItem();
+        }
+        if (ImGui::BeginTabItem("Editor",nullptr,showEditor ? ImGuiTabItemFlags_SetSelected : 0)) {
+            ImGui::BeginChild("weditor");
+            if(!w.empty()) world_editor_ui::Controls(w);
+            else ImGui::TextDisabled("Load a world to edit entities.");
+            ImGui::EndChild(); ImGui::EndTabItem();
+        }
+        if (ImGui::BeginTabItem("Collision",nullptr,(showCollision && !collision_ui::RequestInfo()) ? ImGuiTabItemFlags_SetSelected : 0)) {
+            ImGui::BeginChild("wcollision");
+            if(!w.empty()) collision_ui::Controls(w,S.meshes);
+            else ImGui::TextDisabled("Load a world to inspect collisions.");
+            ImGui::EndChild(); ImGui::EndTabItem();
+        }
+        if (ImGui::BeginTabItem("Viewport")) {
+            ImGui::BeginChild("wviewport");
+            ImGui::Text("FPS: %.0f", ImGui::GetIO().Framerate);
+            ImGui::Text("Camera: %.0f, %.0f, %.0f", w.cam[0],w.cam[1],w.cam[2]);
+            ImGui::Text("Yaw %.1f | Pitch %.1f", w.yaw*57.29578f,w.pitch*57.29578f);
+            ImGui::Text("Speed %.0f m/s | LOD x%.2f",w.speed,w.lodScale);
+            ImGui::Separator();
+            ImGui::Text("Visible %d | Drawn %d | Loading %d",w.visible,w.drawn,w.waiting);
+            ImGui::Text("Draw calls %d | GPU models %.0f MiB",w.draws,w.gpuBytes/1048576.);
+            ImGui::SeparatorText("Navigation");
+            ImGui::TextWrapped("Drag to look. WASD or arrows to move. E/Space and Q to rise and descend. Shift speeds up, Ctrl slows down. Wheel changes speed. H returns home.");
+            ImGui::EndChild(); ImGui::EndTabItem();
+        }
         if (ImGui::BeginTabItem("Options")) { ImGui::BeginChild("wopts"); DrawWorldOptions(); ImGui::EndChild(); ImGui::EndTabItem(); }
         static bool places = getenv("TTPF_PLACES") != nullptr;
         if (ImGui::BeginTabItem("Places", nullptr, std::exchange(places, false) ? ImGuiTabItemFlags_SetSelected : 0)) { ImGui::BeginChild("wplaces"); DrawWorldPlaces(); ImGui::EndChild(); ImGui::EndTabItem(); }
-        const bool open = ImGui::BeginTabItem("Info", nullptr, show ? ImGuiTabItemFlags_SetSelected : 0);
+        const bool collisionInfo=std::exchange(collision_ui::RequestInfo(),false);
+        const bool open = ImGui::BeginTabItem("Info", nullptr, (show || collisionInfo) ? ImGuiTabItemFlags_SetSelected : 0);
         if (open) { ImGui::BeginChild("winfo"); DrawWorldInfo(); ImGui::EndChild(); ImGui::EndTabItem(); }
         ImGui::EndTabBar(); return;
     }
@@ -2318,6 +2708,28 @@ static void Rpf9Frame() {
     TakeNative(8);              // some 8 ms of models a frame
     PERF("panels");
     atlas::Poll();
+    // Opt-in synthetic OBJ/PNG export smoke test.
+    static bool exportTestDone=false;
+    if(!exportTestDone) if(const wchar_t* dir=_wgetenv(L"TTPF_TEST_OBJ_EXPORT")) {
+        exportTestDone=true;
+        const uint8_t pixels[]={255,0,0,255, 0,255,0,255, 0,0,255,255, 255,255,255,255};
+        D3D11_TEXTURE2D_DESC d{}; d.Width=d.Height=2; d.MipLevels=d.ArraySize=1;
+        d.Format=DXGI_FORMAT_R8G8B8A8_UNORM; d.SampleDesc.Count=1; d.BindFlags=D3D11_BIND_SHADER_RESOURCE;
+        D3D11_SUBRESOURCE_DATA data{pixels,8,0}; ID3D11Texture2D* tex=nullptr; ID3D11ShaderResourceView* srv=nullptr;
+        bool ok=SUCCEEDED(g_dev->CreateTexture2D(&d,&data,&tex));
+        if(ok) ok=SUCCEEDED(g_dev->CreateShaderResourceView(tex,nullptr,&srv));
+        std::filesystem::path folder(dir);
+        if(ok) ok=ExportDiffuse(srv,(folder/L"texture_0000000000001234.png").wstring());
+        MeshView mesh; MeshPart part; part.name="Test"; part.hasUV=true; part.diffuse=0x1234;
+        part.pos={0,0,0, 1,0,0, 0,1,0}; part.nrm={0,0,1, 0,0,1, 0,0,1};
+        part.uv={0,0, 1,0, 0,1}; part.idx={0,1,2}; mesh.parts().push_back(std::move(part));
+        if(ok) ok=mesh.SaveObj((folder/L"test.obj").wstring(),{0x1234});
+        std::ofstream(folder/L"result.txt")<<(ok?"pass":"fail");
+        if(srv) srv->Release(); if(tex) tex->Release();
+    }
+    TickObjExport();
+    static bool modelExportTest=false;
+    if(!modelExportTest && S.inModel && !S.mvExportParts.empty()) if(const wchar_t* out=_wgetenv(L"TTPF_TEST_MODEL_EXPORT")) { modelExportTest=true; QueueModelObj(out); }
     PERF("poll");
     if (S.worldAuto) { S.worldAuto = false; LoadWorld(false); }
     // testing aid: TTPF_FIND=<text> searches and opens the first member found; TTPF_EXPAND=<archive>/<folder>/... opens these in the tree
@@ -2335,10 +2747,7 @@ void Rpf9ModelCommandLine(const std::wstring& name, int lod, const std::wstring&
 
 void Rpf9ModelDraw(float h) {
     S.inWorld = S.inClothes = false; S.inModel = true;
-    if (!S.mvInit) {                     // before the answers are taken: its answer may bring a mesh
-        S.mv.Init(g_dev, g_ctx); S.mvInit = true;
-        S.mv.orbit = true; S.mv.allowRt = S.mv.rtShadows = false; S.mv.fog = S.mv.water = S.mv.grass = false;
-    }
+    EnsureModelViewer();
     Rpf9Frame();
     if (S.mvAuto) { S.mvAuto = false; ModelFind(true); }
     if (S.world.pickNew && S.files) ModelOpenPicked();
@@ -2363,7 +2772,19 @@ void Rpf9WorldDraw(float h) {
     S.inModel = S.inClothes = false;
     S.inWorld = true;
     Rpf9Frame();
-    float rightW = 360, sp = ImGui::GetStyle().ItemSpacing.x;
+    // Opt-in smoke test for the collision-to-model handoff.
+    static bool testCollisionViewer=std::getenv("TTPF_TEST_COLLISION_VIEWER")!=nullptr;
+    if(testCollisionViewer) {
+        testCollisionViewer=false;
+        editor::Collision c; c.name="Synthetic collision box"; c.geometry=editor::CollisionBox(4,3,2);
+        OpenCollisionModel(c);
+    }
+    float toolbarH = ImGui::GetFrameHeightWithSpacing()*2 + ImGui::GetStyle().WindowPadding.y*2;
+    ImGui::BeginChild("worldtoolbar", ImVec2(0,toolbarH), ImGuiChildFlags_Borders, ImGuiWindowFlags_NoScrollbar);
+    DrawWorldToolbar();
+    ImGui::EndChild();
+    h = std::max(20.f, h-toolbarH-ImGui::GetStyle().ItemSpacing.y);
+    float rightW = std::min(480.f, std::max(330.f, ImGui::GetContentRegionAvail().x*0.30f)), sp = ImGui::GetStyle().ItemSpacing.x;
     float cw = ImGui::GetContentRegionAvail().x - rightW - sp;
     ImGui::BeginChild("wcenter", ImVec2(cw, h), ImGuiChildFlags_Borders, ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
     DrawWorld();
@@ -2425,7 +2846,8 @@ void Rpf9MenuItems() {
     ImGui::Separator();
     bool member = S.pv.ready;
     if (ImGui::MenuItem("Extract raw...", nullptr, false, member)) ExtractRaw();
-    if (ImGui::MenuItem("Save OBJ...", nullptr, false, !S.mesh.empty())) SaveObj();
+    if(S.inModel) { if(ImGui::MenuItem("Save OBJ...",nullptr,false,!S.mvExportParts.empty())) SaveModelObj(); }
+    else if (ImGui::MenuItem("Save OBJ...", nullptr, false, !S.mesh.empty())) SaveObj();
     if (ImGui::MenuItem("Save texture as PNG...", nullptr, false, !S.texRgba.empty())) SaveTexPng();
 }
 
@@ -2482,7 +2904,7 @@ std::wstring Rpf9Lapse() {
 bool Rpf9Busy() {
     return (S.inClothes && clothes::Busy()) || !S.started || (S.files && S.files->busy()) || S.pv.loading || S.meshLoading || S.texLoading || !S.cmdOpen.empty() ||
            (S.tab == T_3D && S.mesh.shade == SHADE_TEXTURED && !S.mesh.empty() && atlas::Busy()) || S.worldAuto || !S.fromFiles.empty() ||
-           (S.inModel && (S.mvAuto || S.mvFinding || S.mvLoading || (S.mv.textured && atlas::Busy()))) ||
+           !objExport.path.empty() || (S.inModel && (S.mvAuto || S.mvFinding || S.mvLoading || (S.mv.textured && atlas::Busy()))) ||
            (S.inWorld && (S.world.pickAt[0] >= 0 || S.worldLoading || S.worldInflight > 0 || (S.world.textured && atlas::Busy())));
 }
 
