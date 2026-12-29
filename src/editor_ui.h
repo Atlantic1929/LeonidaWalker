@@ -48,7 +48,7 @@ inline void Controls(WorldView& w) {
     }
     ImGui::SameLine(); if(ImGui::Button("Open project")) w.OpenProject(file);
     ImGui::EndDisabled();
-    ImGui::SameLine(); if(ImGui::Button("New project")) { w.project.Checkpoint(); w.project.items.clear(); w.ClearSelection(); }
+    ImGui::SameLine(); if(ImGui::Button("New project")) { w.project.Checkpoint(); w.project.items.clear(); w.project.collisions.clear(); w.ClearSelection(); }
     ImGui::BeginDisabled(w.project.undo.empty());
     if(ImGui::Button("Undo")) { w.project.Undo(); w.ClearSelection(); } ImGui::EndDisabled();
     ImGui::SameLine(); ImGui::BeginDisabled(w.project.redo.empty());

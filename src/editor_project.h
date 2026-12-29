@@ -7,6 +7,8 @@
 #include <windows.h>
 #endif
 #include "json.h"
+#include "editor_collision.h"
+#include "editor_collision_io.h"
 #include <array>
 #include <cmath>
 #include <cstdint>
@@ -42,18 +44,20 @@ inline uint32_t Signature(const float* m, const std::string& path) {
 }
 struct Project {
     std::vector<Item> items;
-    std::vector<std::vector<Item>> undo, redo;
+    std::vector<Collision> collisions;
+    struct State { std::vector<Item> items; std::vector<Collision> collisions; };
+    std::vector<State> undo, redo;
     mutable std::unordered_map<int,int> sources;
     mutable bool sourceIndexValid=false;
     void RegisterSource(int source,int slot) { if(sourceIndexValid && source>=0) sources[source]=slot; }
     void Checkpoint() {
         sourceIndexValid=false; sources.clear();
-        undo.push_back(items);
+        undo.push_back({items,collisions});
         if (undo.size()>64) undo.erase(undo.begin());
         redo.clear();
     }
-    void Undo() { if (!undo.empty()) { sourceIndexValid=false; sources.clear(); redo.push_back(items); items=std::move(undo.back()); undo.pop_back(); } }
-    void Redo() { if (!redo.empty()) { sourceIndexValid=false; sources.clear(); undo.push_back(items); items=std::move(redo.back()); redo.pop_back(); } }
+    void Undo() { if (!undo.empty()) { sourceIndexValid=false; sources.clear(); redo.push_back({items,collisions}); items=std::move(undo.back().items); collisions=std::move(undo.back().collisions); undo.pop_back(); } }
+    void Redo() { if (!redo.empty()) { sourceIndexValid=false; sources.clear(); undo.push_back({items,collisions}); items=std::move(redo.back().items); collisions=std::move(redo.back().collisions); redo.pop_back(); } }
     int FindSource(int source) const {
         if(source<0) return -1;
         if(!sourceIndexValid) {
@@ -94,7 +98,7 @@ struct Project {
             if(std::filesystem::exists(tmp)) throw std::runtime_error("Temporary file already exists");
 #endif
             std::ofstream f(tmp, std::ios::binary|std::ios::trunc);
-            f << "{\"version\":2,\"entities\":[\n" << std::setprecision(9);
+            f << "{\"version\":3,\"entities\":[\n" << std::setprecision(9);
             for (size_t i=0;i<items.size();i++) {
                 const auto& e=items[i];
                 if(i) f << ",\n";
@@ -106,7 +110,7 @@ struct Project {
                 for (int j=0;j<12;j++) { if(j) f << ','; f << e.matrix[j]; }
                 f << "]}";
             }
-            f << "\n]}"; f.close();
+            f << "\n],\"collisions\":"; WriteCollisions(f,collisions,Quote); f << "}"; f.close();
             if (!f) throw std::runtime_error("Could not write project");
 #ifdef _WIN32
             // MoveFileExW provides replacement on Windows without deleting the destination first.
@@ -121,7 +125,7 @@ struct Project {
     static Project Parse(const std::string& text) {
         auto root=json::Parser(text).Parse();
         int version=root["version"].i32();
-        if ((version!=1 && version!=2) || !root["entities"].isArr()) throw std::runtime_error("Unsupported project");
+        if ((version!=1 && version!=2 && version!=3) || !root["entities"].isArr()) throw std::runtime_error("Unsupported project");
         Project p;
         std::unordered_set<int> sources;
         for (const auto& v:root["entities"].arr) {
@@ -147,6 +151,7 @@ struct Project {
             if(n>=0 && state[n]==1) throw std::runtime_error("Parent cycle");
             for(int k:chain) state[k]=2;
         }
+        if(version>=3) p.collisions=ReadCollisions(root["collisions"],p.items.size());
         return p;
     }
 };

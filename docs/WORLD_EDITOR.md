@@ -20,11 +20,11 @@ Start `LeonidaWalker.exe` and configure the folder containing the archives of yo
 
 ## Storage and limitations
 
-Projects contain transforms, model paths, visibility, parent links and association references. Version 2 projects retain version 1 read compatibility. The editor keeps game archives and the original streaming index read-only. Projects do not contain game assets.
+Projects contain transforms, model paths, visibility, parent links and association references. Version 3 projects retain version 1 and 2 read compatibility. The editor keeps game archives and the original streaming index read-only. Projects do not contain game assets.
 
 Source references use the world entity index and a signature of the original transform and model path. Reopening requires a matching world and catalog. A mismatch is rejected on open. Overrides persist as models stream out and back in.
 
-Native map export, custom model import, archetype editing, collision editing and interior editing remain future work. LOD linking is optional. Without it, editing a single source entity can leave its other LODs at their original locations.
+The collision inspector is documented in [Collision inspector and editor](COLLISION_EDITOR.md). Native map export, custom model import, archetype editing and interior editing remain future work. LOD linking is optional. Without it, editing a single source entity can leave its other LODs at their original locations.
 
 ## Build and checks
 

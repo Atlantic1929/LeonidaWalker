@@ -2715,7 +2715,7 @@ void WorldView::Draw(float w, float h) {
     bool hovered = ImGui::IsItemHovered(), active = ImGui::IsItemActive();
     ImGuiIO& io = ImGui::GetIO();
     // a right click that did not turn the camera
-    bool pick = !orbit && !editorDragging && hovered && ((ImGui::IsMouseReleased(ImGuiMouseButton_Right) && io.MouseDragMaxDistanceSqr[1] < 16) || (ImGui::IsMouseReleased(ImGuiMouseButton_Left) && io.MouseDragMaxDistanceSqr[0] < 16));
+    bool pick = !orbit && !editorDragging && !collisionPicking && hovered && ((ImGui::IsMouseReleased(ImGuiMouseButton_Right) && io.MouseDragMaxDistanceSqr[1] < 16) || (ImGui::IsMouseReleased(ImGuiMouseButton_Left) && io.MouseDragMaxDistanceSqr[0] < 16));
     float pickX = (io.MousePos.x - p0.x) / W, pickY = (io.MousePos.y - p0.y) / H;
     if (orbit) {
         if (active && (ImGui::IsMouseDown(ImGuiMouseButton_Right) || io.KeyShift)) {

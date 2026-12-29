@@ -277,7 +277,7 @@ public:
     float pickAt[2] = {-1, -1};            // testing aid: click here (0..1) once everything in view is loaded
 
     editor::Project project;
-    bool editorDragging = false;
+    bool editorDragging = false, collisionPicking = false;
     int editSelected = -1;
     std::vector<int> editSelection;
     struct TransformEntry { int slot; editor::Matrix start; };

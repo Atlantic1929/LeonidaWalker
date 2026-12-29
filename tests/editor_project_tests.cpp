@@ -1,5 +1,6 @@
 #include "editor_project.h"
 #include "editor_transform.h"
+#include "editor_collision_import.h"
 #include <iostream>
 #include <filesystem>
 #include <stdexcept>
@@ -53,6 +54,34 @@ int main() {
         check(cycleRejected,"cycle rejected");
         p.items[0].model=3; p.items[0].source=42;
         check(p.FindSource(42)==0,"source lookup");
+        auto box=editor::CollisionBox(2,4,6);
+        check(box->vertices.size()==8 && box->indices.size()==36,"box geometry");
+        check(box->lo[0]==-1 && box->hi[2]==3,"cached bounds");
+        check(editor::CollisionRayBox({0,0,10},{0,0,-1},box->lo,box->hi),"ray box hit");
+        check(!editor::CollisionRayBox({5,0,10},{0,0,-1},box->lo,box->hi),"ray box miss");
+        float t=0; check(editor::CollisionRay({0,0,2},{0,0,-1},{-1,-1,0},{1,-1,0},{0,1,0},t) && std::abs(t-2)<1e-5f,"triangle picking");
+        editor::Collision c; c.name="box"; c.geometry=box; c.material=17;
+        auto owner=editor::Identity(); owner[3]=10;
+        auto world=editor::Identity(); world[3]=12;
+        check(editor::CollisionAttach(c,0,owner,world) && c.transform[3]==2,"attach preserves world");
+        p.items[0].matrix=owner; p.collisions.push_back(c);
+        p.Checkpoint(); p.items[0].matrix[3]=20;
+        std::vector<editor::Matrix> owners={p.items[0].matrix};
+        check(editor::CollisionWorld(p.collisions[0],owners)[3]==22,"collision follows owner");
+        p.Undo(); check(p.items[0].matrix[3]==10 && p.collisions.size()==1,"collision undo");
+        p.Redo(); check(p.items[0].matrix[3]==20,"collision redo");
+        check(p.Save(file,error),"collision save");
+        std::ifstream cf2(file,std::ios::binary); std::string saved((std::istreambuf_iterator<char>(cf2)),{}); cf2.close();
+        auto cp=editor::Project::Parse(saved);
+        check(cp.collisions.size()==1 && cp.collisions[0].owner==0 && cp.collisions[0].material==17 &&
+              cp.collisions[0].geometry->indices==box->indices,"collision round trip");
+        auto obj=dir/L"mesh.obj";
+        { std::ofstream f(obj); f << "v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n"; }
+        check(editor::ReadCollisionObj(obj)->indices.size()==3,"OBJ import");
+        { std::ofstream f(obj); f << "v 0 0 0\nf 1 2 3\n"; }
+        bool badObj=false; try { editor::ReadCollisionObj(obj); } catch(...) { badObj=true; }
+        check(badObj,"invalid OBJ rejected");
+        std::filesystem::remove(obj);
         std::filesystem::remove(file); std::filesystem::remove(dir);
         std::cout << "Project tests passed\n"; return 0;
     } catch(const std::exception& e) { std::cerr << e.what() << "\n"; return 1; }

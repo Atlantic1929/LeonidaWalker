@@ -26,6 +26,9 @@ extern std::string g_gpuName, g_apiName;
 #include "crypt.h"
 #include "places.h"
 #include "native_mesh.h"
+#include "editor_collision_import.h"
+#include "decode.h"
+#include <future>
 #include "timecycle_files.h"
 #include "world_index.h"
 #include <memory>
@@ -1535,6 +1538,8 @@ void OpenTilePicker() {
 }
 
 #include "editor_ui.h"
+#include "editor_collision_ui.h"
+#include "editor_collision_draw.h"
 
 void DrawWorld() {
     WorldView& w = S.world;
@@ -1570,7 +1575,7 @@ void DrawWorld() {
     ImGui::SameLine(); if (ImGui::Button("Home (H)")) w.Home();
     if (ImGui::IsItemHovered()) ImGui::SetTooltip("Above the middle of what is loaded, looking down at it");
 
-    if(!w.empty()) world_editor_ui::Controls(w);
+    if(!w.empty()) { world_editor_ui::Controls(w); collision_ui::Controls(w,S.meshes); }
     ImVec2 p0 = ImGui::GetCursorScreenPos(), sz = ImGui::GetContentRegionAvail();
     if (sz.x < 20 || sz.y < 20) return;
     ImDrawList* dl = ImGui::GetWindowDrawList();
@@ -1587,7 +1592,7 @@ void DrawWorld() {
         CenterMessage(dl, p0, sz, msg, S.worldErr.empty() ? IM_COL32(200, 205, 215, 255) : IM_COL32(230, 100, 107, 255));
         return;
     }
-    w.Draw(sz.x, sz.y); world_editor_ui::Gizmo(w,p0,sz); static const bool film = getenv("TTPF_FILM") != nullptr; if (film) return;      // (no text in the picture)
+    w.Draw(sz.x, sz.y); collision_ui::Draw(w,p0,sz); if(!w.collisionPicking) world_editor_ui::Gizmo(w,p0,sz); static const bool film = getenv("TTPF_FILM") != nullptr; if (film) return;      // (no text in the picture)
     char st[256];
     snprintf(st, sizeof st, "%d visible   %d drawn   %d loading   %d draw calls   models %d / %zu loaded (%d failed)   %.0f MB",
              w.visible, w.drawn, w.waiting, w.draws, w.loaded, w.models().size(), w.failed, w.gpuBytes / 1048576.0);

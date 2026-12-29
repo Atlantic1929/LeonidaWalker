@@ -1,5 +1,18 @@
 # Changelog
 
+## Unreleased — Phase 2 collision inspector and editor
+
+Development by suvyy.
+
+- Added project collision wireframes with overlay and collision-only display, viewport picking, bounds and material ID inspection.
+- Added original boxes, OBJ import, vertex and triangle editing, duplication, hiding and removal.
+- Added read-only import of supported native collision mesh and box geometry from explicit archive paths.
+- Added entity attachment and detachment. Attached collision transforms follow project entity edits across streaming.
+- Added collision undo and redo and version 3 project persistence. Versions 1 and 2 remain readable.
+- Added regression coverage for collision geometry, transforms, picking, persistence and OBJ validation.
+- Verified the Windows build and CTest suite. Manually exercised full-world loading, box creation, OBJ import, display modes, project reopening and attachment.
+- Native material assignments and unsupported primitives are not retained by the existing decoder. Native export remains future work.
+
 ## Unreleased — Entity editing improvements
 
 Development by suvyy.
