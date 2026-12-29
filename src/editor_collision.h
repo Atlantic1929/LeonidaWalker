@@ -20,6 +20,7 @@ struct CollisionGeometry {
 };
 struct Collision {
     std::string name, nativeSource; // optional read-only source identity for replacement previews
+    std::string interior, room;
     int owner=-1; // project entity slot, or -1 for world space
     Matrix transform=Identity(); // relative to owner when attached
     uint32_t material=0;

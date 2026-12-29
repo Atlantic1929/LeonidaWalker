@@ -126,14 +126,111 @@ Development by suvyy.
 
 9. Confirmed the exported brown paint appears in Blender. For native Z-up orientation, import with Forward -Y and Up Z.
 
-## 14. Future roadmap
+## 14. Unreleased — Project Explorer
 
-1. ✅ **World editor** — Selection, transforms, project persistence and undo/redo.
-2. ✅ **Collision editor** — Native previews, picking, editing and project persistence.
-3. ✅ **DX12 collision pass** — Instanced rendering, culling and adaptive budgets. Further profiling remains planned.
-4. ✅ **OBJ material export** — MTL and available diffuse textures.
-5. **Custom model importer** — Import original models into nondestructive project assets with validation.
-6. **Archetype editor** — Edit project archetypes and their resource references.
-7. **MLO editor** — Edit interior rooms, portals and collision associations.
-8. **DCC integration** — Explore Blender and 3ds Max workflows.
-9. **Native export** — Validate generated resources before offering export. Keep original archives read-only.
+Development by suvyy.
+
+1. Added a World sidebar project tree for entities, parent/child relationships, models, attached and standalone collisions, and interior and collision references.
+2. Added a property inspector, resource dependency navigation, viewport selection, undo and redo.
+3. Added project validation for references, hierarchy cycles, transforms, collision ownership and geometry.
+4. Kept version 3 project persistence unchanged. Archetype records and editable interiors remain future work.
+5. Added synthetic regression coverage for the project index and validation.
+6. Built the Windows executable and passed both regression suites. Verified the Project tab in a live world viewport.
+7. Widened the world sidebar and enabled scrolling for tabs on smaller windows. Live testing covered the empty project view.
+
+## 15. Unreleased — Model assets and interior development
+
+Development by suvyy.
+
+1. Added project-owned model assets with OBJ, glTF and GLB import and export, Z-up conversion, material slots and project persistence.
+2. Added separate GLB collision export and reference-model GLB export.
+3. Added project archetypes with bounds, sphere, LOD, flags and resource associations.
+4. Added interior projects, room transforms, portal vertices, entity sets, room collision associations and isolation guides.
+5. Added a structured project interchange and Blender and 3ds Max bridges. A synthetic Blender 4.2.3 round trip passed. Max remains untested in its host.
+6. Added the versioned LWResource model container with CRC validation. Native game resource writing remains unsupported.
+7. Added synthetic asset, resource, hierarchy and interior round-trip tests. Project assets have a bounded GPU budget and use synchronous uploads.
+8. Documented workflows and limitations in docs/WORLD_DEVELOPMENT.md.
+9. Verified the Windows world viewport with a synthetic imported asset and interior guides. Added an audit of the existing native reader layouts.
+10. Added a Blender operator for original mesh assets and verified it with a headless round-trip test.
+
+## 16. Unreleased — Project Explorer polish
+
+Development by suvyy.
+
+1. Separated resource navigation and asset, archetype and interior editing into Explorer and Editors tabs.
+2. Added a resizable property inspector, resource filtering, viewport focus and direct world transform fields.
+3. Added a native file browser for model imports and resource links to the appropriate editor.
+4. Cached the project tree and validation results until the project changes. Undo and redo invalidate the cache.
+5. Preserved the existing transform basis when editing position alone.
+6. Added regression coverage for project revision invalidation.
+7. Built the Windows executable and passed both regression suites. Live-tested world loading, validation, the file picker, synthetic OBJ import, placement, duplication and undo.
+8. Adjusted import and export controls to fit the sidebar after live inspection. Full hardware performance profiling remains pending.
+
+## 17. Unreleased — Interior authoring and DCC integration
+
+Development by suvyy.
+
+1. Added viewport room-bound handles, portal placement and planar vertex dragging with grid snapping.
+2. Added interior duplication, entity set assignment and management, and retained room collision isolation.
+3. Extended the Max bridge with a tool panel, mesh and UV extraction, material assignments and original mesh intake.
+4. Added material slot editing, texture references, alpha metadata, local texture previews and missing-file notices.
+5. Added asset and archetype duplication, asset renaming, validation reports and model drag-and-drop.
+6. Added project backups and periodic recovery snapshots outside the game directory.
+7. Added a bounded background model decoding queue, one upload per frame and retirement of unused project GPU assets.
+8. Added project performance counters and synthetic 5,000-entity regression coverage.
+9. Verified the Windows Release build, CTest and original two-room round trips in Blender 4.2.3 and 3ds Max 2024 batch host.
+10. Fully asynchronous GPU uploads, native game export and interactive DCC panel validation remain open. Project texture rendering was added in section 19. LWResource is editor-owned.
+
+## 18. Roadmap moved
+
+The current plan is in [ROADMAP.md](ROADMAP.md). Known constraints are in [LIMITATIONS.md](LIMITATIONS.md).
+
+## 19. Unreleased — Project material rendering and embedded images
+
+Development by suvyy.
+
+1. Added world viewport shading for project diffuse, normal, roughness and metallic textures, including alpha masks and blended materials.
+2. Added bounded background image decoding, shared texture resources and a limit of one texture upload per frame.
+3. Added glTF and GLB embedded PNG and JPEG image import, project persistence and embedded image export.
+4. Fixed imported texture paths and added embedded image previews in the material editor.
+5. Added synthetic image URI, buffer-view image and material round-trip regression tests.
+6. Built the Windows Release executable and passed both CTest suites. Live-tested file and embedded checker textures in the world viewport.
+7. Rechecked the Blender 4.2.3 and 3ds Max 2024 batch round trips. Texture uploads still run on the render thread. Project textures are limited to 2048 pixels per side and a 256 MiB GPU cache. Interactive DCC validation and native game export remain pending.
+
+## 20. Unreleased — DCC panels and texture upload pacing
+
+Development by suvyy.
+
+1. Split project texture uploads into chunks of up to 512 KiB per frame after background decoding.
+2. Added a Blender sidebar panel for project import, export and selected mesh intake.
+3. Enlarged the Max bridge panel and clarified the import and export workflow.
+4. Tested the Max panel with an original two-room project and checked the exported geometry, transforms, portals and entity sets.
+5. Passed the Blender 4.2.3 round trip, Windows Release build and both CTest suites.
+6. Mesh uploads still run on the render thread. Native game export remains unverified and disabled.
+7. Added Blender Principled material nodes and texture references for diffuse, normal, roughness and metallic slots. Added a synthetic texture round-trip check.
+8. Fixed final pointer movement on short interior handle drags. Live-tested room resizing, portal vertex movement and portal placement in the Windows viewport.
+9. Live-tested a 1024-pixel checker texture through incremental uploads. The updated executable is in the project folder.
+10. Added 3ds Max diffuse bitmap transfer and verified its reference in the 2024 batch round trip.
+11. Added a bounded worker queue for project mesh packing and GPU buffer creation. Publishing and texture references remain on the viewport thread.
+12. Added cancellation checks for reused model slots and reserved memory for pending uploads.
+13. Added Max Physical Material support for diffuse, normal, roughness and metallic textures, with a passing 2024 round-trip test.
+14. Added an opt-in live project upload, save and reopen check.
+15. Verified live project mesh upload, save, unload and reopen. Rebuilt the Windows executable.
+16. Verified edited Max material values and bitmap paths on export. Added Blender alpha settings and tested material edits.
+17. Ran the updated 5,001-entity live stress test at one camera position. It averaged 35.8 FPS with 27.1 ms world CPU time. Saved the sample in docs/phase17-stress-final.csv.
+
+## 21. Unreleased — Advanced resource development
+
+Development by suvyy.
+
+1. Added project resource search by name, hash and type, dependency links and reverse references.
+2. Added resource navigation to supported editors and the Model viewer.
+3. Added editable map collections, entity membership and optional bounds and streaming-margin visualization.
+4. Added LOD hierarchy inspection, duplicate placement detection and missing reference validation.
+5. Added portal normals, room adjacency and containment checks, and room point-light previews for project materials.
+6. Added versioned editor resource descriptions, archetype creation from descriptions and preservation of unknown description fields on re-export.
+7. Added LWRS v1 validation for alignment, length, checksum and asset bounds. Native export remains disabled.
+8. Cached project transforms, bounds and source suppression, with invalidation on edits and model updates.
+9. Added synthetic regression tests and documented Windows viewport stress measurements at street and aerial camera positions.
+10. The 5,001-entity stress test remains below 60 FPS in the recorded samples. Dense authored interior profiling and native resource serialization remain pending.
+11. Optimized interior isolation to skip native world geometry and grass. A synthetic 5,001-entity isolated room measured 127.6 FPS and 6.95 ms world CPU time. This excludes the native world.

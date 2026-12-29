@@ -1,5 +1,10 @@
+#include "image_uri.h"
+#include "project_textures.h"
+#include <future>
+#include <chrono>
 // The game's archives: tree, previews, textures and models; the world and the model viewer. The files are read by service.h and native_mesh.h.
 #include "app_common.h"
+#include <wincodec.h>
 #include "collision_gpu.h"
 #include "collision_benchmark.h"
 #include "d3d12_layer.h"
@@ -41,6 +46,11 @@ extern std::string g_gpuName, g_apiName;
 #include <thread>
 #include "mesh_view.h"
 #include "world_view.h"
+#include "project_inspection.h"
+#include "resource_graph.h"
+#include "resource_validation.h"
+#include "resource_description.h"
+#include "project_resource.h"
 #include "perf.h"
 #include "ttpf.h"
 
@@ -1652,12 +1662,19 @@ void OpenTilePicker() {
     });
 }
 
+#include "project_recovery.h"
 #include "editor_ui.h"
 
 
 #include "editor_collision_ui.h"
 #include "editor_collision_draw.h"
 #include "collision_gpu_ui.h"
+void ModelOpenPath(const std::string& path);
+static void OpenCollisionModel(const editor::Collision& c);
+#include "interior_ui.h"
+#include "interior_viewport_ui.h"
+#include "project_explorer_ui.h"
+
 
 void DrawWorldToolbar() {
     WorldView& w = S.world;
@@ -1719,12 +1736,14 @@ void DrawWorld() {
     w.cameraLocked=bench.Active();
     if(w.cameraLocked) { memcpy(w.cam,bench.cam,sizeof(w.cam)); w.yaw=bench.yaw; w.pitch=bench.pitch; }
     collision_ui::PrepareGpu(w,sz.x/std::max(1.f,sz.y));
+    recovery_ui::Recovery().Tick(w.project);
+    project_explorer_ui::TickImports(w);
     w.Draw(sz.x, sz.y); collision_ui::UpdateInstances(w,S.meshes,IndexPaths().cache,ImGui::GetTime());
     if(bench.Active()) {
         auto stats=bench.phase?collision_gpu::GetStats():collision_gpu::Stats{};
         bench.Tick(ImGui::GetIO().DeltaTime*1000.,stats,collision_gpu::LocalUsage());
         if(!bench.Active()) collision_ui::Mode()=bench.oldMode;
-    } collision_ui::Draw(w,p0,sz); if(w.collisionPicking) { if(collision_ui::Selected()>=0) world_editor_ui::Gizmo(w,p0,sz,collision_ui::Selected(),collision_ui::AnchorIndex()==collision_ui::Selected()?&collision_ui::AnchorPoint():nullptr); } else world_editor_ui::Gizmo(w,p0,sz); static const bool film = getenv("TTPF_FILM") != nullptr; if (film) return;      // (no text in the picture)
+    } collision_ui::Draw(w,p0,sz); if(w.interiorTool) interior_viewport_ui::Draw(w,p0,sz); else if(w.collisionPicking) { if(collision_ui::Selected()>=0) world_editor_ui::Gizmo(w,p0,sz,collision_ui::Selected(),collision_ui::AnchorIndex()==collision_ui::Selected()?&collision_ui::AnchorPoint():nullptr); } else world_editor_ui::Gizmo(w,p0,sz); static const bool film = getenv("TTPF_FILM") != nullptr; if (film) return;      // (no text in the picture)
 
 }
 
@@ -2075,6 +2094,26 @@ static void DrawModelView() {
     if (ImGui::IsItemHovered()) ImGui::SetTooltip("Also show the parts the game does not draw in the main view\n(simplified shapes for shadows, reflections and rain)");
     ImGui::SameLine(); ImGui::BeginDisabled(S.mvExportParts.empty());
     if(ImGui::Button("Save OBJ")) SaveModelObj();
+    ImGui::SameLine();
+    if(ImGui::Button("Save GLB")) {
+        auto path=SaveDialog(Wide(S.mvModel.name+".glb"),L"glTF binary (*.glb)\0*.glb\0",L"glb");
+        if(!path.empty()) try {
+            if(std::filesystem::exists(path)) throw std::runtime_error("Choose a new GLB file");
+            editor::ModelAsset a; a.id="reference"; a.name=S.mvModel.name; a.source=S.mvModel.path;
+            for(const auto& src:S.mvExportParts) {
+                editor::AssetPart p; p.material=src.name;
+                if(src.diffuse) { char name[40]; snprintf(name,sizeof name,"texture_%016llx",(unsigned long long)src.diffuse); p.textureReference=name; }
+                for(size_t i=0;i<src.pos.size()/3;++i) {
+                    editor::AssetVertex v;
+                    for(int k=0;k<3;++k) {v.position[k]=src.pos[i*3+k]; if(i*3+k<src.nrm.size()) v.normal[k]=src.nrm[i*3+k];}
+                    if(i*2+1<src.uv.size()) {v.uv[0]=src.uv[i*2]; v.uv[1]=src.uv[i*2+1];}
+                    p.vertices.push_back(v);
+                }
+                p.indices=src.idx; a.parts.push_back(std::move(p));
+            }
+            editor::ExportGlb(a,path); S.status="Saved reference GLB";
+        } catch(const std::exception& e) { S.status=e.what(); }
+    }
     ImGui::EndDisabled();
     ImGui::SameLine(); if (ImGui::Button("Fit (F)") || (ImGui::IsWindowHovered(ImGuiHoveredFlags_ChildWindows) && !ImGui::GetIO().WantTextInput && ImGui::IsKeyPressed(ImGuiKey_F))) w.Frame(S.mvMin, S.mvMax, w.yaw * 57.29578f, w.pitch * 57.29578f);
     if (!S.mvTexts.empty()) {
@@ -2327,6 +2366,102 @@ void DrawRight() {
             for (const char* v = getenv("TTPF_PLACE"); v && *v;) { int p, s; if (sscanf_s(v, "%d:%d", &p, &s) == 2) S.placeState[p] = s; v = strchr(v, ','); if (v) v++; }
             const auto t = std::chrono::steady_clock::now(); ApplyPlaces(); printf("places set in %.0f ms\n", std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t).count()); fflush(stdout);
         }
+        static bool projectSmoke=getenv("TTPF_TEST_PROJECT_WORKFLOW")!=nullptr;
+        if(projectSmoke && !w.empty() && !S.worldLoading) {
+            projectSmoke=false;
+            auto asset=std::make_shared<editor::ModelAsset>();
+            asset->id="smoke-box"; asset->name="Synthetic box"; asset->source="test";
+            editor::AssetPart part; part.material="test";
+            if(const char* texture=getenv("LW_PROJECT_TEST_TEXTURE")) part.textureReference=texture;
+            auto box=editor::CollisionBox(2,2,2);
+            for(auto v:box->vertices) { editor::AssetVertex q; q.position=v; q.normal=editor::Unit(v); q.uv={v[0]*0.5f+0.5f,v[2]*0.5f+0.5f}; part.vertices.push_back(q); }
+            part.indices=box->indices; asset->parts.push_back(part);
+            int model=w.InstallProjectAsset(*asset);
+            if(model>=0) {
+                w.project.assets.push_back(asset);
+                editor::Archetype a; a.id="smoke-arch"; a.name="Synthetic"; a.model="project://smoke-box"; w.project.archetypes.push_back(a);
+                editor::Interior in; in.id="smoke-interior"; in.name="Synthetic interior";
+                in.world[3]=w.cam[0]+cosf(w.pitch)*cosf(w.yaw)*8; in.world[7]=w.cam[1]+cosf(w.pitch)*sinf(w.yaw)*8; in.world[11]=w.cam[2]+sinf(w.pitch)*8;
+                editor::Room r; r.id="room1"; r.name="Room 1"; in.rooms.push_back(r);
+                r.id="room2"; r.name="Room 2"; r.local[3]=4; in.rooms.push_back(r);
+                editor::Portal p; p.id="portal1"; p.front="room1"; p.back="room2"; in.portals.push_back(p);
+                in.portals.back().vertices={editor::Vec{2,-1,-1},editor::Vec{2,1,-1},editor::Vec{2,1,1},editor::Vec{2,-1,1}};
+                w.project.interiors.push_back(in);
+                editor::Item q; q.model=model; q.path=a.model; q.archetype=a.id; q.interior=in.id; q.room="room1"; q.matrix=in.world;
+                w.project.items.push_back(q); w.showInteriorGuides=true;
+                if(getenv("TTPF_TEST_PHASE21")) {
+                    auto& room=w.project.interiors.back().rooms[0];
+                    room.lightColor={1,.35f,.1f}; room.lightIntensity=4; room.lightRadius=8;
+                    editor::MapCollection map; map.id="smoke-map"; map.name="Synthetic map"; map.entities={0};
+                    w.project.maps.push_back(map); w.project.Touch();
+                    w.showMapExtents=true; w.showPortalNormals=true;
+                    w.previewInteriorLight=true; w.previewLightInterior=in.id; w.previewLightRoom=room.id;
+                    editor::ResourceGraph graph(w.project);
+                    editor::ResourceValidation validation(w.project);
+                    auto found=graph.Search("Synthetic map",(int)editor::ResourceKind::Map);
+                    if(const char* report=getenv("TTPF_PHASE21_REPORT")) {
+                        std::ofstream out(report);
+                        out<<(found.size()==1 && w.previewInteriorLight?"PASS":"FAIL")
+                           <<": resource graph and viewport preview initialized\n"<<validation.Report();
+                    }
+                }
+                if(getenv("TTPF_TEST_PHASE17_TOOLS")) {
+                    w.toolInterior=in.id; w.toolRoom="room1"; w.interiorTool=1;
+                    project_explorer_ui::RequestEditor(project_explorer_ui::Kind::Interior,in.id);
+                }
+                if(getenv("TTPF_TEST_PHASE17_STRESS")) {
+                    w.project.interiors.back().sets.push_back("Night");
+                    bool dense=getenv("TTPF_PHASE21_DENSE")!=nullptr;
+                    if(dense) {
+                        w.project.interiors.back().rooms[0].half={160,100,12};
+                        w.isolatedInterior=in.id; w.isolatedRoom="room1"; w.visibleEntitySet="Night";
+                    }
+                    editor::Collision collision; collision.name="Synthetic floor";
+                    collision.owner=0; collision.geometry=box; w.project.collisions.push_back(collision);
+                    for(int n=0;n<5000;++n) {
+                        auto copy=q; copy.room=dense?"room1":n%2?"room1":"room2"; copy.entitySet="Night";
+                        copy.matrix[3]+=(n%100-50)*3.f;
+                        copy.matrix[7]+=(n/100-25)*3.f;
+                        w.project.items.push_back(copy);
+                    }
+                    w.project.Touch();
+                }
+            }
+        }
+        if(const char* report=getenv("LW_PROJECT_UPLOAD_TEST")) {
+            static int stage=0;
+            auto ready=[&] {
+                return !w.project.items.empty() && w.project.items[0].model>=0 &&
+                    (size_t)w.project.items[0].model<w.models().size() &&
+                    w.models()[w.project.items[0].model].state==WorldModel::Loaded;
+            };
+            if(stage==0 && ready()) {
+                std::string error;
+                auto path=std::filesystem::path(report).replace_extension(".lwproj");
+                if(!w.project.Save(path,error)) {
+                    std::ofstream(report)<<"save failed: "<<error; stage=3;
+                } else {
+                    w.project=editor::Project{}; w.PruneProjectAssets();
+                    if(!w.OpenProject(path)) {
+                        std::ofstream(report)<<"reopen failed: "<<w.projectError; stage=3;
+                    } else stage=1;
+                }
+            } else if(stage==1 && ready()) {
+                std::ofstream(report)<<"PASS: project mesh uploaded, saved and reopened\n";
+                stage=3;
+            }
+        }
+        if(const char* report=getenv("TTPF_PHASE17_STRESS_REPORT")) {
+            static int frames=0;
+            if(w.project.items.size()>=5000 && ++frames==120) {
+                PROCESS_MEMORY_COUNTERS_EX mem{}; mem.cb=sizeof(mem);
+                GetProcessMemoryInfo(GetCurrentProcess(),(PROCESS_MEMORY_COUNTERS*)&mem,sizeof(mem));
+                std::ofstream out{std::filesystem::path(report)};
+                out<<"entities,"<<w.project.items.size()<<"\nfps,"<<ImGui::GetIO().Framerate
+                   <<"\nworld_cpu_ms,"<<w.cpuMs<<"\ndraw_calls,"<<w.draws
+                   <<"\nram_bytes,"<<mem.WorkingSetSize<<"\nlocal_gpu_bytes,"<<g_card.local<<"\n";
+            }
+        }
         // a right click shows what was clicked: the Info tab comes up with it
         static int picks = 0; static const bool info = getenv("TTPF_INFO") != nullptr; static bool first = info; const bool show = w.picks != picks || std::exchange(first, false); picks = w.picks;
         static int lastEntity=-1,lastCollision=-1;
@@ -2336,7 +2471,14 @@ void DrawRight() {
         const bool showCollision=(collision>=0 && collision!=lastCollision) || (!native.empty() && native!=lastNative);
         const bool showEditor=entity>=0 && entity!=lastEntity && !showCollision;
         lastEntity=entity; lastCollision=collision; lastNative=native;
-        if (!ImGui::BeginTabBar("wtabs", ImGuiTabBarFlags_FittingPolicyResizeDown)) return;
+        if (!ImGui::BeginTabBar("wtabs", ImGuiTabBarFlags_FittingPolicyScroll)) return;
+        static bool testProjectTab=getenv("TTPF_TEST_PROJECT_TAB")!=nullptr;
+        if (ImGui::BeginTabItem("Project",nullptr,std::exchange(testProjectTab,false) ? ImGuiTabItemFlags_SetSelected : 0)) {
+            ImGui::BeginChild("wproject");
+            if(!w.empty()) project_explorer_ui::Draw(w);
+            else ImGui::TextDisabled("Load a world to inspect the project.");
+            ImGui::EndChild(); ImGui::EndTabItem();
+        }
         if (ImGui::BeginTabItem("Editor",nullptr,showEditor ? ImGuiTabItemFlags_SetSelected : 0)) {
             ImGui::BeginChild("weditor");
             if(!w.empty()) world_editor_ui::Controls(w);
@@ -2642,7 +2784,7 @@ void Rpf9WorldDraw(float h) {
     DrawWorldToolbar();
     ImGui::EndChild();
     h = std::max(20.f, h-toolbarH-ImGui::GetStyle().ItemSpacing.y);
-    float rightW = std::min(360.f, std::max(280.f, ImGui::GetContentRegionAvail().x*0.30f)), sp = ImGui::GetStyle().ItemSpacing.x;
+    float rightW = std::min(480.f, std::max(330.f, ImGui::GetContentRegionAvail().x*0.30f)), sp = ImGui::GetStyle().ItemSpacing.x;
     float cw = ImGui::GetContentRegionAvail().x - rightW - sp;
     ImGui::BeginChild("wcenter", ImVec2(cw, h), ImGuiChildFlags_Borders, ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
     DrawWorld();

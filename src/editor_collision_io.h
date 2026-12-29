@@ -9,7 +9,7 @@ inline void WriteCollisions(std::ostream& f,const std::vector<Collision>& cs,std
         ValidateGeometry(*c.geometry);
         if(i) f << ',';
         f << "{\"name\":" << quote(c.name) << ",\"nativeSource\":" << quote(c.nativeSource) << ",\"owner\":" << c.owner << ",\"material\":" << c.material
-          << ",\"hidden\":" << (c.hidden?"true":"false") << ",\"matrix\":[";
+          << ",\"interior\":" << quote(c.interior) << ",\"room\":" << quote(c.room) << ",\"hidden\":" << (c.hidden?"true":"false") << ",\"matrix\":[";
         for(int j=0;j<12;j++) { if(j) f << ','; f << c.transform[j]; }
         f << "],\"vertices\":[";
         for(size_t j=0;j<c.geometry->vertices.size();j++) {
@@ -32,7 +32,7 @@ inline std::vector<Collision> ReadCollisions(const json::Value& cs,size_t owners
     };
     std::vector<Collision> out;
     for(const auto& v:cs.arr) {
-        Collision c; c.name=v["name"].str(); c.nativeSource=v["nativeSource"].str(); c.owner=v["owner"].i32(-2);
+        Collision c; c.interior=v["interior"].str(); c.room=v["room"].str(); c.name=v["name"].str(); c.nativeSource=v["nativeSource"].str(); c.owner=v["owner"].i32(-2);
         double mat=v["material"].num(-1);
         if(c.owner< -1 || c.owner>=(int)owners || mat<0 || mat>UINT32_MAX || std::floor(mat)!=mat ||
            !v["matrix"].isArr() || v["matrix"].size()!=12) throw std::runtime_error("Invalid collision");

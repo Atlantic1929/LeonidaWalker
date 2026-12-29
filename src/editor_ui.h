@@ -46,16 +46,30 @@ inline void Controls(WorldView& w) {
         std::error_code ec; bool exists=std::filesystem::exists(file,ec),ok=!ec;
         if(exists) { try { std::ifstream f(file,std::ios::binary); std::string t((std::istreambuf_iterator<char>(f)),{}); editor::Project::Parse(t); } catch(...) { ok=false; } }
         if(!ok) w.projectError="Destination is not a valid project file";
-        else { w.projectError.clear(); w.project.Save(file,w.projectError); }
+        else { w.projectError.clear(); if(recovery_ui::ProjectRecovery::Backup(file,w.projectError)) w.project.Save(file,w.projectError); }
     }
     ImGui::SameLine(); if(ImGui::Button("Open project")) w.OpenProject(file);
     ImGui::EndDisabled();
-    ImGui::SameLine(); if(ImGui::Button("New project")) { w.project.Checkpoint(); w.project.items.clear(); w.project.collisions.clear(); w.ClearSelection(); }
+    ImGui::SameLine(); if(ImGui::Button("New project")) { ++w.projectSession; w.project.Checkpoint(); w.project.items.clear(); w.project.collisions.clear(); w.project.assets.clear(); w.project.archetypes.clear(); w.project.interiors.clear(); w.project.maps.clear(); w.isolatedInterior.clear(); w.isolatedRoom.clear(); w.previewInteriorLight=false; w.ClearSelection(); }
     ImGui::BeginDisabled(w.project.undo.empty());
     if(ImGui::Button("Undo")) { w.project.Undo(); w.ClearSelection(); } ImGui::EndDisabled();
     ImGui::SameLine(); ImGui::BeginDisabled(w.project.redo.empty());
     if(ImGui::Button("Redo")) { w.project.Redo(); w.ClearSelection(); } ImGui::EndDisabled();
     if(!w.projectError.empty()) ImGui::TextColored(ImVec4(1,.45f,.3f,1),"%s",w.projectError.c_str());
+    if(ImGui::TreeNode("Recovery snapshots")) {
+        auto& recovery=recovery_ui::Recovery();
+        if(!recovery.error.empty()) ImGui::TextWrapped("%s",recovery.error.c_str());
+        static std::vector<std::filesystem::path> candidates;
+        if(ImGui::Button("Refresh snapshots")) candidates=recovery.Candidates();
+        for(const auto& candidate:candidates) {
+            auto label=candidate.filename().u8string();
+            ImGui::PushID(label.c_str());
+            if(ImGui::Button("Open snapshot")) w.OpenProject(candidate);
+            ImGui::SameLine(); ImGui::TextUnformatted(label.c_str()); ImGui::PopID();
+        }
+        ImGui::TextDisabled("Snapshots every 60 seconds while the world is open.");
+        ImGui::TreePop();
+    }
     ImGui::TextUnformatted("Click to select. Ctrl+click toggles objects.");
     if(w.editSelected>=0) {
         auto e=w.Entity(w.editSelected);
@@ -107,7 +121,7 @@ inline void Controls(WorldView& w) {
                     char buf[512]; snprintf(buf,sizeof buf,"%s",value.c_str());
                     bool changed=ImGui::InputText(label,buf,sizeof buf);
                     if(ImGui::IsItemActivated()) w.project.Checkpoint();
-                    if(changed) value=buf;
+                    if(changed) { value=buf; w.project.Touch(); }
                 };
                 assoc("Interior reference",q.interior); assoc("Collision reference",q.collision);
                 ImGui::Text("Parent project slot: %d",q.parent);

@@ -55,6 +55,7 @@ static bool g_model = false;    // single model viewer mode (g_world is off)
 static bool g_clothes = false;  // the clothes (g_world and g_model are off)
 bool g_modelRequest = false;
 static std::vector<std::wstring> g_dropped;
+std::vector<std::wstring> g_projectDrops;
 std::string g_gpuName, g_apiName;
 
 // on laptops with two GPUs, ask for the fast one
@@ -926,7 +927,18 @@ static void DrawRight() {
 static void DrawFrame() {
     ImGuiIO& io = ImGui::GetIO();
     PollFind();
-    if (!g_dropped.empty()) { auto d = std::move(g_dropped); g_dropped.clear(); AddPaths(d); }
+    if (!g_dropped.empty()) {
+        auto d = std::move(g_dropped); g_dropped.clear();
+        std::vector<std::wstring> other;
+        for(auto& path:d) {
+            auto ext=fs::path(path).extension().wstring();
+            std::transform(ext.begin(),ext.end(),ext.begin(),::towlower);
+            if(g_world && (ext==L".obj" || ext==L".gltf" || ext==L".glb" || ext==L".lwresource"))
+                g_projectDrops.push_back(path);
+            else other.push_back(path);
+        }
+        if(!other.empty()) AddPaths(other);
+    }
     if (io.KeyCtrl && ImGui::IsKeyPressed(ImGuiKey_O)) AddPaths(OpenFilesDialog());
 
     ImGui::SetNextWindowPos(ImVec2(0, 0)); ImGui::SetNextWindowSize(io.DisplaySize);

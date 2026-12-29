@@ -73,7 +73,8 @@ inline void PrepareGpu(WorldView& w,float aspect) {
     }
     for(size_t i=0;i<w.project.collisions.size();i++) {
         const auto& c=w.project.collisions[i];
-        if(c.hidden || !c.geometry || (c.owner>=0 && ((size_t)c.owner>=w.project.items.size() || w.project.items[c.owner].hidden || w.project.items[c.owner].removed))) continue;
+        if(!w.isolatedInterior.empty() && !c.interior.empty() && (c.interior!=w.isolatedInterior || (!w.isolatedRoom.empty() && c.room!=w.isolatedRoom))) continue;
+        if(c.hidden || !c.geometry || (c.owner>=0 && ((size_t)c.owner>=w.project.items.size() || w.project.items[c.owner].hidden || w.project.items[c.owner].removed || !w.ProjectVisible(w.project.items[c.owner])))) continue;
         if(opt.filter && c.geometry->triangleMaterials.empty() && c.material!=opt.material) continue;
         auto m=World(w,c); if(visible(*c.geometry,m)) out.push_back({c.geometry,m,c.material,(int)i==Selected()});
     }

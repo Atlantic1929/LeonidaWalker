@@ -23,6 +23,11 @@ WorldEntitySrc WorldView::BoundsFor(int i) const {
     int p=ProjectIndex(i);
     int source=p>=0 ? project.items[p].source : i;
     int model=p>=0 ? project.items[p].model : source>=0 && (size_t)source<entityCount() ? ModelOf(source) : -1;
+    if(p>=0 && !project.items[p].archetype.empty()) {
+        for(const auto& a:project.archetypes) if(a.id==project.items[p].archetype) {
+            memcpy(b.bmin,a.boundsMin.data(),12); memcpy(b.bmax,a.boundsMax.data(),12); return b;
+        }
+    }
     if(model>=0 && (size_t)model<models_.size() && models_[model].boundsValid) {
         memcpy(b.bmin,models_[model].boundsMin,12); memcpy(b.bmax,models_[model].boundsMax,12);
     } else if(source>=0 && (size_t)source<src_.size()) {
@@ -96,6 +101,7 @@ std::vector<WorldView::TransformEntry> WorldView::BeginTransform(bool linkLod) {
 void WorldView::ApplyTransform(const std::vector<TransformEntry>& entries,const editor::Matrix& delta) {
     for(const auto& e:entries) if(e.slot>=0 && (size_t)e.slot<project.items.size())
         project.items[e.slot].matrix=editor::Multiply(delta,e.start);
+    project.Touch();
 }
 
 bool WorldView::ParentSelection() {

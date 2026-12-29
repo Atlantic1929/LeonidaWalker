@@ -279,6 +279,23 @@ inline void Controls(WorldView& w,const std::shared_ptr<NativeMeshes>& meshes) {
                 ImGui::TreePop();
             }
         }
+        if(ImGui::Button("Export collision GLB") && c.geometry) {
+            auto path=SaveDialog(L"collision.glb",L"glTF binary (*.glb)\0*.glb\0",L"glb");
+            if(!path.empty()) try {
+                if(std::filesystem::exists(path)) throw std::runtime_error("Choose a new GLB file");
+                editor::ModelAsset a; a.id="collision"; a.name=c.name; a.source="project collision";
+                editor::AssetPart p; p.material="collision_"+std::to_string(c.material);
+                for(auto v:c.geometry->vertices) {editor::AssetVertex q; q.position=v; p.vertices.push_back(q);}
+                p.indices=c.geometry->indices;
+                for(size_t j=0;j+2<p.indices.size();j+=3) {
+                    auto& a0=p.vertices[p.indices[j]]; auto& b=p.vertices[p.indices[j+1]]; auto& d=p.vertices[p.indices[j+2]];
+                    editor::Vec u{},v{}; for(int k=0;k<3;++k) {u[k]=b.position[k]-a0.position[k]; v[k]=d.position[k]-a0.position[k];}
+                    editor::Vec n=editor::Unit({u[1]*v[2]-u[2]*v[1],u[2]*v[0]-u[0]*v[2],u[0]*v[1]-u[1]*v[0]});
+                    for(auto idx:{p.indices[j],p.indices[j+1],p.indices[j+2]}) p.vertices[idx].normal=n;
+                }
+                a.parts.push_back(std::move(p)); editor::ExportGlb(a,path);
+            } catch(const std::exception& e) { error=e.what(); }
+        }
         if(ImGui::Button("Duplicate collision")) { auto copy=c; copy.name+=" copy"; w.project.Checkpoint(); w.project.collisions.push_back(copy); Selected()=(int)w.project.collisions.size()-1; }
         ImGui::SameLine();
         if(ImGui::Button("Remove collision")) { w.project.Checkpoint(); w.project.collisions.erase(w.project.collisions.begin()+n); Selected()=-1; }

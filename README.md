@@ -143,6 +143,12 @@ The first start of the whole map builds an index with its interiors and lamps (u
 
 If it stutters, switch off **RT shadows** and close other programs that use video memory.
 
+## Development documents
+
+- [Changelog](CHANGELOG.md)
+- [Roadmap](ROADMAP.md)
+- [Known limitations](LIMITATIONS.md)
+
 ## More
 
 [docs/TECHNICAL.md](docs/TECHNICAL.md) has the file formats, material rules, what is still a stand-in, and the testing options. Some comments in the source are
