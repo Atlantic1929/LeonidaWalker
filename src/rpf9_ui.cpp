@@ -1359,6 +1359,7 @@ static std::vector<WorldPart> ParseParts(Reply& r) {
         p.fade = pi["fade"].boolean();
         p.valpha = pi["valpha"].boolean();
         p.adecal = pi["adecal"].boolean(); p.noShadow = pi["noshadow"].boolean();
+        p.bucket = (int)pi["bucket"].num(-1);
         p.water = pi["water"].boolean();
         p.cable = pi["cable"].boolean();
         p.imposter = pi["imposter"].boolean();

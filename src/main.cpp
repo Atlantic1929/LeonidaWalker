@@ -957,7 +957,7 @@ static void DrawFrame() {
             ImGui::EndMenu();
         }
         if (ImGui::BeginMenu("Help")) {
-            ImGui::TextColored(C_ACC, "LeonidaWalker 0.2.0");
+            ImGui::TextColored(C_ACC, "LeonidaWalker 0.2.1");
             ImGui::TextColored(C_DIM, "Map, model and texture explorer. Unofficial: not connected to Rockstar Games or Take-Two.");
             ImGui::TextColored(C_DIM, "Contains no game files; needs your own copy of the game.");
             ImGui::Separator();
@@ -1089,7 +1089,7 @@ static LRESULT WINAPI WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
 static LONG WINAPI Crashed(EXCEPTION_POINTERS* e) {
     wchar_t path[MAX_PATH]; GetModuleFileNameW(nullptr, path, MAX_PATH); if (wchar_t* s = wcsrchr(path, L'\\')) s[1] = 0; wcscat_s(path, L"LeonidaWalker_crash.txt");
     FILE* f = nullptr; if (_wfopen_s(&f, path, L"w")) return EXCEPTION_CONTINUE_SEARCH;
-    fprintf(f, "LeonidaWalker 0.2.0, %s\ncode %08lx", g_gpuName.c_str(), e->ExceptionRecord->ExceptionCode);
+    fprintf(f, "LeonidaWalker 0.2.1, %s\ncode %08lx", g_gpuName.c_str(), e->ExceptionRecord->ExceptionCode);
     if (e->ExceptionRecord->ExceptionCode == EXCEPTION_ACCESS_VIOLATION) fprintf(f, ", %s %p", e->ExceptionRecord->ExceptionInformation[0] ? "writing" : "reading", (void*)e->ExceptionRecord->ExceptionInformation[1]);
     fprintf(f, "\n"); CONTEXT c = *e->ContextRecord;
     for (int i = 0; i < 40 && c.Rip; i++) {

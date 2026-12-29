@@ -9,6 +9,7 @@
 #include <filesystem>
 #include <fstream>
 #include <list>
+#include <set>
 #include <thread>
 
 #include "hashes.h"
@@ -233,6 +234,7 @@ static std::pair<double, double> Stretched(const std::vector<float>& p, const st
 using Vals = std::vector<double>;
 struct Shader {
     uint32_t hash = 0;
+    int bucket = 0;                                                     // how the game draws it: 0 solid, 1 see-through, 2 decal, 3 cut out (+ 0x80 plants)
     std::map<uint32_t, uint64_t> tex;                                   // parameter -> texture id
     struct Const { uint32_t name; size_t at; int size; };
     std::vector<Const> consts; const Resource& r;
@@ -242,7 +244,7 @@ struct Shader {
         try {
             const size_t group = r.must(drawable + 0x10); const uint32_t i = r.u16(r.must(model + 0x20) + 2 * geometry);
             if (i >= r.u16(group + 0x18)) return;
-            s = r.must(r.must(group + 0x10) + 8 * i); hash = r.u32(s);
+            s = r.must(r.must(group + 0x10) + 8 * i); hash = r.u32(s); bucket = r.u8(s + 0x39);
         } catch (NotHere&) { throw; } catch (std::exception&) { return; }
         try {
             const size_t textures = r.deref(s + 0x10), params = r.deref(s + 0x20);
@@ -545,7 +547,12 @@ bool NativeMeshes::Impl::MakePart(Geometry& g, const Shader& s, const std::strin
     const Stream* uvs = g.get(UV0); bool hasUV = uvs != nullptr;
     part.set("vertices", Num((double)n)); part.set("triangles", Num((double)g.triangles())); part.set("uv", Yes(hasUV));
     auto tex = s.tex; const bool blank = tex.count(DIFFUSE) && tex[DIFFUSE] == NO_TEXTURE;
-    for (auto it = tex.begin(); it != tex.end();) it = it->second == NO_TEXTURE ? tex.erase(it) : std::next(it);
+    // Blank slots hold the game's texture "blank_white". Where white changes nothing they count as empty; the colours, masks and dirt of layers are read as white. (Banners have two white layers, and their picture where
+    // others have dirt)
+    std::set<uint32_t> white;
+    if (tex.count(PAINT_BASE) && g.get(COLOUR0) && g.get(COLOUR1) && !In(shader, VEHICLE_SHADERS) && !TwoLayerConstants(s, false).empty()) { white = {PAINT_LAYERS[0], PAINT_LAYERS[1], PAINT_LAYERS[2]}; for (auto& t : MORE_TEXTURES) { white.insert(t[0]); white.insert(t[1]); }
+        if (!In(shader, TWO_LAYER_DECALS) && s.like(TWO_LAYER_dirt, {1})[0] * s.like(TWO_LAYER_dirtmix, {1})[0] > 0) white.insert(PAINT_GRIME); }
+    for (auto it = tex.begin(); it != tex.end();) it = it->second == NO_TEXTURE && !white.count(it->first) ? tex.erase(it) : std::next(it);
     auto has = [&](uint32_t t) { return tex.count(t) != 0; };
     auto id = [&](uint32_t t) { auto it = tex.find(t); return it == tex.end() ? 0 : it->second; };
     auto palette = [&](uint64_t want) -> const Palette* { auto it = palettes.find(want); if (it == palettes.end()) it = palettes.emplace(want, DrawablePalette(r, drawable, want)).first; return it->second.empty() ? nullptr : &it->second; };
@@ -817,6 +824,7 @@ bool NativeMeshes::Impl::MakePart(Geometry& g, const Shader& s, const std::strin
         }
     }
     part.set("uv1", Yes(uv1 != nullptr)); part.set("uv2", Yes(uv2 != nullptr)); part.set("tintoff", Yes(!tintOff.empty()));
+    part.set("bucket", Num(s.bucket & 0x7F));
     Put(blob, g.pos.data(), n * 3); Put(blob, normals.data(), n * 3);
     if (hasUV) PutUV(blob, *uvs); if (uv1) PutUV(blob, *uv1); if (uv2) PutUV(blob, *uv2);
     Put(blob, weights.data(), weights.size()); Put(blob, tangent.data(), tangent.size()); Put(blob, tint.data(), tint.size());

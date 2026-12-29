@@ -83,6 +83,7 @@ struct WorldSubmesh {
     bool fade = false;                                                        // always blended (leaf litter)
     bool valpha = false;                                                      // blended by vertex alpha too (weights r)
     bool adecal = false;                                                      // layered decal (base layer alpha)
+    int bucket = -1;                                                          // the game's draw class: 0 solid, 1 see-through, 2 decal, 3 cut out
     uint64_t sdf = 0;                                                         // sign lettering: glyph distance field (uv)
     void* detailCb = nullptr;             // close-up detail constants (owned by WorldView::detailCbs_), null: none
     bool hidden = false;                                                      // switched off in the model viewer
@@ -142,6 +143,7 @@ struct WorldPart {
     bool fade = false;                   // overlay (leaf litter): always blended, by its weights' r (colour0.a)
     bool valpha = false;                 // weights' r = opacity (colour0.a), used when the part is blended
     bool adecal = false;                 // layered decal: blended by its base layer's alpha
+    int bucket = -1;                     // the game's draw class
     bool plain = false;                  // no texture: its weights' gba are its colour (vehicle props)
     uint64_t glowMap = 0, glowScreen = 0, glowOver = 0; float glow[16] = {};      // (the last four: how the picture over the screen slides, how it is laid on, 1: there is one, + 2: the vertices have a colour)
          // shines: colour, cd/m2; power, view exponent; uv set (2: the first, and a screen), turn, cd/m2 by day (-1: the same)

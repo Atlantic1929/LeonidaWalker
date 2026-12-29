@@ -19,6 +19,7 @@
 #include <unordered_set>
 
 #include "ttpf.h"
+#include "hashes.h"
 #include "perf.h"
 
 namespace fs = std::filesystem;
@@ -514,10 +515,20 @@ static void Ask(Slot& s, bool whole) {
     s.whole |= whole;
 }
 
+// What an empty slot of the game's materials shows: opaque white
+static ID3D11ShaderResourceView* White() {
+    static ID3D11ShaderResourceView* v = [] {
+        const uint32_t px = 0xFFFFFFFF; D3D11_SUBRESOURCE_DATA in = {&px, 4}; D3D11_TEXTURE2D_DESC d = {}; d.Width = d.Height = d.MipLevels = d.ArraySize = 1; d.Format = DXGI_FORMAT_R8G8B8A8_UNORM; d.SampleDesc.Count = 1; d.Usage = D3D11_USAGE_IMMUTABLE; d.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+        ID3D11Texture2D* t = nullptr; ID3D11ShaderResourceView* s = nullptr; if (SUCCEEDED(g_dev->CreateTexture2D(&d, &in, &t))) { g_dev->CreateShaderResourceView(t, nullptr, &s); t->Release(); }
+        return s;
+    }();
+    return v;
+}
 static ID3D11ShaderResourceView* Find(uint64_t hash, bool* failed, int* alpha, bool whole) {
     if (failed) *failed = false;
     if (alpha) *alpha = 0;
     if (!hash || st == Off || st == Failed) { if (failed) *failed = st == Failed; return nullptr; }
+    if (hash == ::hash::NO_TEXTURE) return White();
     Memo& mm = MemoOf(hash); const uint64_t asked = hash;
     if (mm.hash == hash && mm.era == era && mm.s->srv) { Ask(*mm.s, whole); if (alpha) *alpha = mm.s->alpha; return mm.s->srv; }
     std::lock_guard<std::mutex> l(mu);

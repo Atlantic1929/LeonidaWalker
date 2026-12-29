@@ -760,7 +760,7 @@ PO ps(VO i) {
                 float lo = saturate(0.5 - w), hi = saturate(0.5 + w);
                 alpha = lerp(t.a, saturate((t.a - lo) / (hi - lo)), up);
                 clip(alpha - 0.05);
-            } else if (!SOLID && !ROOM && params.y > 0.5) clip(t.a - 0.3);
+            } else if (!SOLID && !ROOM && cutout > -0.5 && params.y > 0.5) clip(t.a - 0.3);      // (cutout -1: solid in the game, whatever its alpha)
         }
         if (params.y > 2.5 && params.y < 3.5 && tdOn == 0) { alpha *= i.wt.r; clip(alpha - 0.01); }   // overlay faded by vertex alpha
         if (mat.z > 0) {
@@ -1783,7 +1783,7 @@ void WorldView::DrawRoofs(const std::vector<int>& above) {
     for (size_t k = 0, e; k < list.size(); k = e) {
         for (e = k; e < list.size() && list[e].first == list[k].first; e++) {} WorldModel& m = models_[list[k].first]; if (!m.vb || !m.ib) continue;
         ID3D11Buffer* bufs[2] = {(ID3D11Buffer*)m.vb, (ID3D11Buffer*)roofInst_}; UINT strides[2] = {kStride, sizeof(Inst)}, offs[2] = {0, 0}; ctx->IASetVertexBuffers(0, 2, bufs, strides, offs); ctx->IASetIndexBuffer((ID3D11Buffer*)m.ib, DXGI_FORMAT_R32_UINT, 0);
-        for (auto& s : m.subs) if (!s.level && !s.cable && !s.water && !s.flow && !s.imposter && !s.fade && !s.adecal && !s.valpha && !s.sdf && !s.hidden && !s.glowMap && s.one[13] == 0) ctx->DrawIndexedInstanced(s.count, (UINT)(e - k), s.first, 0, (UINT)k);
+        for (auto& s : m.subs) if (!s.level && !s.cable && !s.water && !s.flow && !s.imposter && !s.fade && !s.adecal && !s.valpha && !s.sdf && !s.hidden && !s.glowMap && s.one[13] <= 0) ctx->DrawIndexedInstanced(s.count, (UINT)(e - k), s.first, 0, (UINT)k);
     }
     ctx->OMSetRenderTargets(0, nullptr, nullptr); ctx->CopyResource((ID3D11Texture2D*)roofRead_, (ID3D11Texture2D*)roofTex_[0]); roofAsked_ = true;
 }
@@ -2391,7 +2391,7 @@ m.levels = made->levels; if (until) memcpy(m.until, until, 16);
         if (tan && !p.imposter && !p.water && !p.flow) for (uint64_t v : s.normals) if (v) atlas::AsNormal(v);
         s.valpha = p.valpha && blend;
         s.fade = p.fade && s.valpha;
-        s.adecal = p.adecal && mode == 2;
+        s.adecal = p.adecal && mode == 2; s.bucket = p.bucket;
         s.imposter = p.imposter; m.imposter |= p.imposter; s.noShadow = p.noShadow;
         if (s.imposter) { memcpy(s.mats, p.mats, sizeof s.mats); memcpy(s.normals, p.normals, sizeof s.normals); for (uint64_t v : {s.diffuse, s.normals[0], s.mats[0]}) atlas::KeepMips(v); }
         s.cable = p.cable; s.water = p.water; s.flow = p.flow; s.plain = p.plain && blend && p.hasUV;
@@ -2405,7 +2405,7 @@ m.levels = made->levels; if (until) memcpy(m.until, until, 16);
             }
             s.vehicleCb = buf; memcpy(s.vehicleMaps, p.vehicleMaps, sizeof s.vehicleMaps);
         }
-        memcpy(s.one, p.one, sizeof s.one);
+        memcpy(s.one, p.one, sizeof s.one); if (s.bucket == 0 && !s.fade && s.one[13] == 0) s.one[13] = -1;
         if (p.glowMap && p.hasUV) {
             if (p.glow[8] < 3 && atlas::Has(p.glowMap) && !atlas::Srgb(p.glowMap)) p.glow[8] += 4;
             void*& buf = vehicleCbs_[std::vector<float>(p.glow, p.glow + 16)];
@@ -2532,7 +2532,7 @@ void WorldView::PrepareRt() {
             else if (!s.blend && s.diffuse) {
                 bool failed = false; int alpha = 0;
                 ID3D11ShaderResourceView* t = atlas::Get(s.diffuse, &failed, &alpha);
-                if (t) use = alpha == 0;
+                if (t) use = alpha == 0 || (alpha != 3 && s.bucket == 0);
                 else if (!failed) { waiting = true; break; }
             }
             if (use) idx.insert(idx.end(), m.rtIdx.begin() + s.first, m.rtIdx.begin() + s.first + s.count);
@@ -2632,7 +2632,7 @@ void WorldView::Pick(const float* dir, const std::vector<std::pair<int, int>>& i
             const WorldSubmesh& s = mo.subs[si]; if (s.level) continue;
             if (s.sdf || (size_t)s.first + s.count > q.idx.size()) continue;
             bool soft = c.entity < 0 || s.fade || s.adecal;
-            if (!soft && !s.blend && s.diffuse) { int alpha = 0; bool bad = false; if (atlas::Get(s.diffuse, &bad, &alpha)) soft = alpha == 2; }
+            if (!soft && !s.blend && s.diffuse) { int alpha = 0; bool bad = false; if (atlas::Get(s.diffuse, &bad, &alpha)) soft = alpha == 2 && s.bucket != 0 && s.bucket != 3; }
             if (soft && c.entity >= 0 && !decals) continue;
             for (uint32_t j = s.first; j + 2 < s.first + s.count; j += 3) {
                 const float *A = &q.pos[(size_t)q.idx[j] * 3], *B = &q.pos[(size_t)q.idx[j + 1] * 3], *C = &q.pos[(size_t)q.idx[j + 2] * 3];
@@ -3607,6 +3607,7 @@ void WorldView::Draw(float w, float h) {
                     draws++;
                     continue;
                 }
+                if (alpha == 1 || alpha == 2) { if (s.bucket == 0) alpha = 0; else if (s.bucket == 3) alpha = 1; }       // the game's word counts, not the texture's look
                 if (t && alpha == 3) continue;          // black placeholder: drawing it gives black squares
                 if (s.fade && !s.diffuse && textured && !wire) {     // a decal without colours: its relief
                     if (decals && normalMaps && s.normals[0] && atlas::Get(s.normals[0])) soft.push_back({k, e, mi, (int)si});
@@ -3651,7 +3652,7 @@ void WorldView::Draw(float w, float h) {
                 bool cover = t && s.one[13] > 0 && samples_ > 1;     // cut-outs: the alpha is their coverage
                 float bf[4] = {0, 0, 0, 0};
                 const bool leaves = t && s.one[13] > 1.5f && foliagePs_;
-                usePs(ov || !t || wire ? leaves ? foliagePs_ : ps_ : leaves ? kindPs_[0] ? kindPs_[0] : foliagePs_ : kindPs_[2 + (still && alpha == 0 && s.one[13] == 0 && !(s.one[7] > 0))]);
+                usePs(ov || !t || wire ? leaves ? foliagePs_ : ps_ : leaves ? kindPs_[0] ? kindPs_[0] : foliagePs_ : kindPs_[2 + (still && alpha == 0 && s.one[13] <= 0 && !(s.one[7] > 0))]);
                 if (behind) { usePs(roomPs_[ov ? 0 : 1]); cover = false; }
                 if (leaves) {}
                 else if (cover) ctx->OMSetBlendState((ID3D11BlendState*)blendCover_, bf, 0xffffffff);

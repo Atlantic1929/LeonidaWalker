@@ -613,6 +613,13 @@ Testing aids: `TTPF_PERF=<file>` ms per stage (CPU/GPU) every 60 frames, `TTPF_Q
 `TTPF_FRAMES_ALL=1` with `TTPF_FRAMES` lists every frame (with who holds the card's memory), `TTPF_WIGGLE=<degrees>` with
 `TTPF_LAPSE` turns and rests, `tools/shots/drag.ps1` (env `DCAM`, `DOUT`, `DROUNDS`, `DFULL`) drags the mouse in a normal start, `TTPF_TEX_MB`, `TTPF_UNPACKED=1`, `TTPF_ONE_SHADER=1`, `TTPF_MODEL_ORDER=1`.
 
+### Draw class (what is see-through)
+
+Byte 0x39 of a material's record says how the game draws it: 0 solid, 1 see-through, 2 decal, 3 cut out, 6 water; + 0x80 for plants (0x3C: 1 << class, 0x3D: 0xFF). In 377,000 parts it agrees with
+what the shaders' own switches say of decals and cut-outs. It is per part: the same shader comes solid and cut out. Class 0 is drawn solid and casts a shadow whatever its texture's alpha, and class 3 is
+never blended. Before, the texture's alpha alone decided (below): the panes of `sb_15_structure1` were blended, and as the tower is hollow the sky showed through the openings of its far side.
+The rule below is left for classes 1 and 6 and for parts without a class. Parts of class 3 are still cut at a fixed alpha unless their shader is known to dither.
+
 ### Soft alpha
 
 A texture counts as soft (blended in the decal pass, no depth writes) only when more than 2 % of it has real
@@ -789,6 +796,20 @@ Building, prop, kerb and road-decal materials, read from the compiled shaders (`
   sat((x - 0.51) x 2.0408). 4 layers: sat(3x), sat((x - 0.34) x 3), sat((x - 0.67333) x 3.0612).
 - Each step has its own mask, channels, invert and softness, with the two-layer formula. Normals use the level minus colour1.g.
 - `MORE_LAYERS`, `MORE_TEXTURES` in `openvi_world.py`; `LayerWeight()` in the HLSL. `TTPF_LAYERS=2` shows the old two-layer picture.
+
+### Blank layers (banners, billboards)
+
+- `1e2c9340e14a7d07` as the colour of a layer (`346394ea`, `7d4f12e2`, `7d072b80`, `694d88e2`) is plain opaque white, not a missing texture. Opaque: metro station decals have two such layers and take their
+  alpha from them. Banners, billboards and curtains use it: white layers, and the picture in the dirt slot `7485dafb` with colour0.a = 1, which covers them. About 130 such parts were drawn plain grey before.
+- A blank mask (`38ebcdb3` and those of the third and fourth layer; some 17,400 parts) is white too: the second layer then lies where colour1.r says. Read as 0 before, which hid it wherever the
+  vertices only half ask for it. Checked against the game's own far models, whose textures have the material baked in: of 16 close views that change, 12 come nearer to them with white and 4 with black
+  (mean difference 7.8 against 10.3); roof tiles and the dark patches on roofs appear only with white. The texture's name says the same (below).
+- **Its name is `blank_white`.** A texture reference in a model holds, 8 bytes before its link, the joaat of the texture's name: here `0x82079169`. Found by trying some 500,000 combinations of likely
+  words (chance hit: about 1 in 10,000). The shaders have no branch for an empty slot: they read whatever lies there. The picture itself is in no atlas; that its alpha is 1 follows from the station decals.
+- Blank dirt (some 1,140 parts) is white as well, where the material's dirt strength is not 0 (325 parts; 57 of them with colour0.a above 0.3): the blinds behind the door of `id_09b_bld4` and the
+  windows of `id_16_bld2` are white in the game's far models too. **Open:** the 16 layered decals among them (`TWO_LAYER_DECALS`, such as the road patches of `n10_w16_046_hd`) would turn plain white, and
+  the far model shows them dark, so they keep no dirt; why is not known. In the shaders (PS 4660: dirt at +0x90) a byte of the instance, when below 255, takes the place of the material's dirt strength;
+  it is not read here and may be the reason.
 
 ### Vehicle materials (props)
 
