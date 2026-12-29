@@ -44,6 +44,7 @@ inline void UpdateInstances(WorldView& w,const std::shared_ptr<NativeMeshes>& me
     Embedded().Tick(meshes,requests,now);
 }
 inline bool& ShowNative() { static bool show=true; return show; }
+inline bool& RequestInfo() { static bool v=false; return v; }
 inline int& Selected() { static int v=-1; return v; }
 inline int& AnchorIndex() { static int v=-1; return v; }
 inline editor::Vec& AnchorPoint() { static editor::Vec v{}; return v; }
@@ -61,7 +62,7 @@ inline void Controls(WorldView& w,const std::shared_ptr<NativeMeshes>& meshes) {
             w.project.collisions.push_back(std::move(c)); Selected()=(int)w.project.collisions.size()-1; Mode()=1; error.clear();
         } catch(const std::exception& e) { error=e.what(); }
     }
-    if(!ImGui::CollapsingHeader("Collision inspector")) { w.collisionPicking=Mode()!=0; return; }
+    if(!ImGui::CollapsingHeader("Collision inspector",ImGuiTreeNodeFlags_DefaultOpen)) { w.collisionPicking=Mode()!=0; return; }
     const char* modes[]={"Off","Overlay","Collision only"};
     ImGui::Combo("Collision display",&Mode(),modes,3);
     auto& bench=collision_bench::Current();

@@ -95,7 +95,23 @@ Development by suvyy.
 7. Replaced fixed nearby collision and interior counts with memory-based decoding budgets.
 8. The preliminary aerial benchmark recorded 65.82 FPS disabled and 59.45 FPS enabled. This run preceded removal of the fixed nearby counts. Results are in collision-benchmark-20261229-005003-063.csv. Close-up and dense-interior benchmark results remain unverified.
 
-## 12. Future roadmap
+## 12. Unreleased — World editor panel layout
+
+1. Moved map loading, time, weather and home controls into a full-width top toolbar.
+2. Moved entity and collision controls into dedicated side-panel tabs.
+3. Moved viewport statistics and navigation help into the Viewport tab to keep the map clear.
+4. Made the side panel width adapt to the window size.
+5. Switched to the matching inspector tab when selecting an entity or collision.
+6. Built the Windows executable and passed both regression suites.
+
+7. Added selected collision names, source paths, transforms and material IDs to Info. Clicking a collision opens Info automatically.
+
+8. Added Open in Model viewer for selected collisions, including original project geometry.
+
+9. Fixed a crash opening collision geometry before the model viewer graphics device was initialized.
+10. Verified the collision handoff with a synthetic box in the Windows executable and captured the rendered viewer.
+
+## 13. Future roadmap
 
 1. **Collision rendering** — Profile and refine GPU streaming, transparency and occlusion on the target PC.
 2. **Custom model importer** — Import original models into nondestructive project assets with validation.

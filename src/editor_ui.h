@@ -28,14 +28,16 @@ inline editor::Vec Pivot(WorldView& w) {
     for(int id:w.editSelection) { auto e=w.Entity(id); for(int a=0;a<3;a++) p[a]+=e.m[a*4+3]; }
     for(float& v:p) v/=(float)w.editSelection.size(); return p;
 }
-inline void Controls(WorldView& w) {
-    static char path[512]="world.lwproj",search[96]="";
-    static std::vector<WorldView::TransformEntry> fieldEntries;
-    static editor::Matrix fieldStart{};
+inline void Tick(WorldView& w) {
     if(w.groundReady && w.editSelected>=0) {
         w.groundReady=false; auto e=w.Entity(w.editSelected); float dz=w.groundZ-e.pz();
         auto entries=w.BeginTransform(LinkLod()); w.ApplyTransform(entries,editor::Delta({}, {0,0,1},dz,0));
     }
+}
+inline void Controls(WorldView& w) {
+    static char path[512]="world.lwproj",search[96]="";
+    static std::vector<WorldView::TransformEntry> fieldEntries;
+    static editor::Matrix fieldStart{};
     if(!ImGui::CollapsingHeader("World project editor",ImGuiTreeNodeFlags_DefaultOpen)) return;
     ImGui::SetNextItemWidth(300); ImGui::InputText("Project file",path,sizeof path);
     auto file=std::filesystem::u8path(path); bool valid=file.extension()==L".lwproj";

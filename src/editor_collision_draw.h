@@ -65,6 +65,7 @@ inline void Draw(WorldView& w,ImVec2 origin,ImVec2 size) {
                 if(slot>=0) editor::CollisionAttach(c,slot,Owner(w,slot),s.transform); }
             w.project.collisions.push_back(std::move(c)); Selected()=(int)w.project.collisions.size()-1; break;
         }
+        if(Selected()>=0) RequestInfo()=true;
         AnchorIndex()=-1;
         if(Selected()>=0 && best<1e29f) {
             auto m=World(w,w.project.collisions[Selected()]); editor::Matrix inv;

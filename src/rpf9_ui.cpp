@@ -1550,11 +1550,11 @@ void OpenTilePicker() {
 #include "editor_collision_draw.h"
 #include "collision_gpu_ui.h"
 
-void DrawWorld() {
+void DrawWorldToolbar() {
     WorldView& w = S.world;
     if (!S.worldTile[0]) snprintf(S.worldTile, sizeof S.worldTile, "%s", kDefaultTile);
     ImGui::AlignTextToFramePadding(); ImGui::TextColored(C_DIM, "Tile"); ImGui::SameLine();
-    ImGui::SetNextItemWidth(380); ImGui::InputText("##tile", S.worldTile, sizeof S.worldTile);
+    ImGui::SetNextItemWidth(std::clamp(ImGui::GetContentRegionAvail().x-260.f,100.f,380.f)); ImGui::InputText("##tile", S.worldTile, sizeof S.worldTile);
     ImGui::SameLine(); ImGui::BeginDisabled(S.worldLoading || !S.files);
     if (ImGui::Button("Tiles...")) OpenTilePicker();
     if (ImGui::IsItemHovered()) ImGui::SetTooltip("Choose the terrain tiles to load on a map");
@@ -1566,7 +1566,7 @@ void DrawWorld() {
     static bool pickerEnv = GetEnvironmentVariableW(L"TTPF_OPEN_TILES", nullptr, 0) > 0;   // testing aid
     if (pickerEnv && S.files && !w.empty()) { pickerEnv = false; OpenTilePicker(); }
     DrawTilePicker();
-    ImGui::SameLine(); ImGui::TextColored(C_DIM, "Time"); ImGui::SameLine(); ImGui::SetNextItemWidth(220);
+    ImGui::TextColored(C_DIM, "Time"); ImGui::SameLine(); ImGui::SetNextItemWidth(220);
     {
         char clock[16]; int mins = std::clamp((int)(w.hour * 60 + 0.5f), 0, 1439); snprintf(clock, sizeof clock, "%02d:%02d", mins / 60, mins % 60);
         ImGui::SliderFloat("##hour", &w.hour, 0, 23.99f, clock);
@@ -1584,7 +1584,11 @@ void DrawWorld() {
     ImGui::SameLine(); if (ImGui::Button("Home (H)")) w.Home();
     if (ImGui::IsItemHovered()) ImGui::SetTooltip("Above the middle of what is loaded, looking down at it");
 
-    if(!w.empty()) { world_editor_ui::Controls(w); collision_ui::Controls(w,S.meshes); collision_ui::Native().enabled=(collision_ui::ShowNative() || collision_ui::ShowInterior()) && collision_ui::Mode()!=0; collision_ui::Native().Tick(S.meshes,IndexPaths(),w.cam,ImGui::GetTime(),w.yaw,w.pitch,ImGui::GetIO().DisplaySize.x/std::max(1.f,ImGui::GetIO().DisplaySize.y)); }
+}
+
+void DrawWorld() {
+    WorldView& w = S.world;
+    if(!w.empty()) { world_editor_ui::Tick(w); w.collisionPicking=collision_ui::Mode()!=0; collision_ui::Native().enabled=(collision_ui::ShowNative() || collision_ui::ShowInterior()) && collision_ui::Mode()!=0; collision_ui::Native().Tick(S.meshes,IndexPaths(),w.cam,ImGui::GetTime(),w.yaw,w.pitch,ImGui::GetIO().DisplaySize.x/std::max(1.f,ImGui::GetIO().DisplaySize.y)); }
     ImVec2 p0 = ImGui::GetCursorScreenPos(), sz = ImGui::GetContentRegionAvail();
     if (sz.x < 20 || sz.y < 20) return;
     ImDrawList* dl = ImGui::GetWindowDrawList();
@@ -1612,23 +1616,7 @@ void DrawWorld() {
         bench.Tick(ImGui::GetIO().DeltaTime*1000.,stats,collision_gpu::LocalUsage());
         if(!bench.Active()) collision_ui::Mode()=bench.oldMode;
     } collision_ui::Draw(w,p0,sz); if(w.collisionPicking) { if(collision_ui::Selected()>=0) world_editor_ui::Gizmo(w,p0,sz,collision_ui::Selected(),collision_ui::AnchorIndex()==collision_ui::Selected()?&collision_ui::AnchorPoint():nullptr); } else world_editor_ui::Gizmo(w,p0,sz); static const bool film = getenv("TTPF_FILM") != nullptr; if (film) return;      // (no text in the picture)
-    char st[256];
-    snprintf(st, sizeof st, "%d visible   %d drawn   %d loading   %d draw calls   models %d / %zu loaded (%d failed)   %.0f MB",
-             w.visible, w.drawn, w.waiting, w.draws, w.loaded, w.models().size(), w.failed, w.gpuBytes / 1048576.0);
-    auto shadowText = [&](ImVec2 at, ImU32 c, const char* t) { dl->AddText(ImVec2(at.x + 1, at.y + 1), IM_COL32(0, 0, 0, 160), t); dl->AddText(at, c, t); };
-    shadowText(ImVec2(p0.x + 10, p0.y + 8), IM_COL32(235, 238, 242, 255), st);
-    {   // yaw / pitch as --world-cam takes them; compass heading clockwise from north (+y)
-        float yd = w.yaw * 57.29578f, pd = w.pitch * 57.29578f;
-        yd = fmodf(fmodf(yd, 360.0f) + 360.0f, 360.0f);
-        float hd = fmodf(450.0f - yd, 360.0f);
-        static const char* dirs[8] = {"N", "NE", "E", "SE", "S", "SW", "W", "NW"};
-        snprintf(st, sizeof st, "camera %.0f, %.0f, %.0f   heading %.0f\xC2\xB0 %s   pitch %.0f\xC2\xB0   speed %.0f m/s   LOD x%.2f   %.0f fps   (--world-cam %.0f,%.0f,%.0f,%.0f,%.0f)",
-                 w.cam[0], w.cam[1], w.cam[2], hd, dirs[(int)((hd + 22.5f) / 45.0f) % 8], pd, w.speed, w.lodScale, ImGui::GetIO().Framerate,
-                 w.cam[0], w.cam[1], w.cam[2], yd, pd);
-    }
-    shadowText(ImVec2(p0.x + 10, p0.y + 26), IM_COL32(220, 225, 232, 230), st);
-    shadowText(ImVec2(p0.x + 10, p0.y + sz.y - 24), IM_COL32(225, 230, 236, 220),
-               "Drag: look   Right click: what is this   WASD / arrows: move   E/Space, Q: up, down   Shift: fast   Ctrl: slow   Wheel: speed   H: home");
+
 }
 
 void ModelOpenPath(const std::string& path);
@@ -1757,7 +1745,16 @@ static void ModelLoad(bool reframe) {
         if (reframe) ModelFrame();
     }, "model_mesh");
 }
+static bool showingCollisionModel=false;
+static void EnsureModelViewer() {
+    if(!S.mvInit && g_dev && g_ctx) {
+        S.mv.Init(g_dev,g_ctx); S.mvInit=true;
+        S.mv.orbit=true; S.mv.allowRt=S.mv.rtShadows=false;
+        S.mv.fog=S.mv.water=S.mv.grass=false;
+    }
+}
 static void ModelOpen(const State::ModelRow& row, const std::string& sign = "") {
+    showingCollisionModel=false;
     S.mvModel = row; S.mvSign = sign; S.mvLod = 0; S.mvSample = 0; S.mvText[0] = 0;
     S.mvCamSet = false; S.mvCam[2] = 0;                    // the command line's camera was for its own model
     ModelLoad(true);
@@ -1782,6 +1779,43 @@ void ModelOpenPath(const std::string& path) {
     ModelOpen({S.mvFind, path, -1});
     S.world.pickNew = false;                // asked for by name: the world view's choice waits for its next click
     g_modelRequest = true;
+}
+// Display the selected collision geometry in the existing orbit viewer.
+static void OpenCollisionModel(const editor::Collision& c) {
+    if(!c.geometry || c.geometry->indices.empty() || !g_dev || !g_ctx) return;
+    EnsureModelViewer();
+    const auto& g=*c.geometry;
+    ++S.mvGen; // discard any outstanding model request
+    showingCollisionModel=true;
+    S.mvModel={c.name,c.nativeSource,-1};
+    S.mvParts.clear(); S.mvLods.clear(); S.mvDrawables.clear(); S.mvTexts.clear();
+    S.mvLods.push_back(0); S.mvLod=S.mvLodShown=0; S.mvHidden=0; S.mvVerts=g.vertices.size(); S.mvTris=g.indices.size()/3;
+    WorldPart p; p.idx=g.indices;
+    p.pos.reserve(g.vertices.size()*3); p.nrm.assign(g.vertices.size()*3,0);
+    for(auto v:g.vertices) for(float x:v) p.pos.push_back(x);
+    for(size_t i=0;i+2<p.idx.size();i+=3) {
+        auto a=p.idx[i],b=p.idx[i+1],d=p.idx[i+2];
+        if(a>=g.vertices.size() || b>=g.vertices.size() || d>=g.vertices.size()) continue;
+        float u[3],v[3],n[3];
+        for(int k=0;k<3;k++) { u[k]=g.vertices[b][k]-g.vertices[a][k]; v[k]=g.vertices[d][k]-g.vertices[a][k]; }
+        for(int k=0;k<3;k++) n[k]=u[(k+1)%3]*v[(k+2)%3]-u[(k+2)%3]*v[(k+1)%3];
+        for(auto j:{a,b,d}) for(int k=0;k<3;k++) p.nrm[j*3+k]+=n[k];
+    }
+    for(size_t i=0;i<p.nrm.size();i+=3) {
+        float len=sqrtf(p.nrm[i]*p.nrm[i]+p.nrm[i+1]*p.nrm[i+1]+p.nrm[i+2]*p.nrm[i+2]);
+        if(len>1e-8f) for(int k=0;k<3;k++) p.nrm[i+k]/=len;
+    }
+    std::vector<WorldPart> parts; parts.push_back(std::move(p));
+    S.mvParts.push_back({"Collision","Collision geometry","",(int)S.mvVerts,(int)S.mvTris,255});
+    memcpy(S.mvMin,g.lo.data(),12); memcpy(S.mvMax,g.hi.data(),12);
+    std::vector<WorldEntity> ents(1); std::vector<WorldEntitySrc> src(1); std::vector<WorldModel> models(1);
+    ents[0]=WorldEntity{}; ents[0].lodDist=1e9f; ents[0].model=0; ents[0].parent=-1;
+    src[0]=WorldEntitySrc{}; src[0].rot[3]=1; src[0].sxy=src[0].sz=1;
+    memcpy(src[0].bmin,S.mvMin,12); memcpy(src[0].bmax,S.mvMax,12);
+    models[0].name=c.name; models[0].path=c.nativeSource;
+    S.mv.SetWorld(std::move(ents),std::move(src),std::move(models),S.mvMin,S.mvMax);
+    S.mv.OnMesh(0,std::move(parts),0); S.mvCam[2]=0; S.mvCamSet=false; ModelFrame();
+    g_modelRequest=true;
 }
 // the object chosen in the world view, alone in the list
 static void ModelOpenPicked() {
@@ -1882,6 +1916,7 @@ static void DrawModelList() {
 }
 static void DrawModelView() {
     WorldView& w = S.mv;
+    if(!showingCollisionModel) {
     ImGui::AlignTextToFramePadding(); ImGui::TextColored(C_DIM, "LOD"); ImGui::SameLine(); ImGui::SetNextItemWidth(60);
     char b[64]; snprintf(b, sizeof b, "%d", S.mvLodShown);
     if (ImGui::BeginCombo("##mlod", b)) {
@@ -1900,13 +1935,14 @@ static void DrawModelView() {
             ImGui::EndCombo();
         }
     }
+    }
     ImGui::SameLine(); ImGui::Checkbox("Textured", &w.textured);
     ImGui::SameLine(); ImGui::Checkbox("Wireframe", &w.wire);
     ImGui::SameLine(); ImGui::Checkbox("Decals", &w.decals);
     ImGui::SameLine(); ImGui::Checkbox("Normal maps", &w.normalMaps); ImGui::SameLine(); ImGui::Checkbox("Detail", &w.detail);
     ImGui::SameLine(); WearSlider(w);
     ImGui::SameLine(); ImGui::Checkbox("Grid", &w.floorGrid);
-    ImGui::SameLine(); if (ImGui::Checkbox("Stand-ins", &S.mvStandins)) ModelLoad(false);
+    ImGui::SameLine(); if (!showingCollisionModel && ImGui::Checkbox("Stand-ins", &S.mvStandins)) ModelLoad(false);
     if (ImGui::IsItemHovered()) ImGui::SetTooltip("Also show the parts the game does not draw in the main view\n(simplified shapes for shadows, reflections and rain)");
     ImGui::SameLine(); if (ImGui::Button("Fit (F)") || (ImGui::IsWindowHovered(ImGuiHoveredFlags_ChildWindows) && !ImGui::GetIO().WantTextInput && ImGui::IsKeyPressed(ImGuiKey_F))) w.Frame(S.mvMin, S.mvMax, w.yaw * 57.29578f, w.pitch * 57.29578f);
     if (!S.mvTexts.empty()) {
@@ -2033,7 +2069,27 @@ void DrawWorldOptions() {
 // What is there: the clicked object, the light, the numbers
 void DrawWorldInfo() {
     WorldView& w = S.world;
-    if (!w.empty()) DrawPicked();
+    int selected=collision_ui::Selected();
+    if(collision_ui::Mode()!=0 && selected>=0 && (size_t)selected<w.project.collisions.size()) {
+        const auto& c=w.project.collisions[selected];
+        SectionTitle("SELECTED COLLISION");
+        ImGui::TextColored(C_ACC,"%s",c.name.empty()?"Unnamed project collision":c.name.c_str());
+        if(!c.nativeSource.empty()) { ImGui::PushTextWrapPos(0); ImGui::TextColored(C_DIM,"%s",c.nativeSource.c_str()); ImGui::PopTextWrapPos(); }
+        ImGui::BeginDisabled(!c.geometry);
+        if(ImGui::Button("Open in Model viewer")) OpenCollisionModel(c);
+        ImGui::EndDisabled(); ImGui::SameLine();
+        if(ImGui::Button("Copy collision name")) ImGui::SetClipboardText(c.name.c_str());
+        ImGui::SameLine(); if(ImGui::Button("Clear collision")) { collision_ui::Selected()=-1; collision_ui::AnchorIndex()=-1; }
+        auto m=collision_ui::World(w,c);
+        ImGui::Text("Type: %s",c.nativeSource.empty()?"Project collision":"Native collision copy");
+        ImGui::Text("Position: %.2f, %.2f, %.2f",m[3],m[7],m[11]);
+        if(c.owner>=0 && (size_t)c.owner<w.project.items.size()) ImGui::TextWrapped("Owner: %s",w.project.items[c.owner].path.c_str());
+        if(c.geometry) {
+            ImGui::Text("Triangles: %zu",c.geometry->indices.size()/3);
+            if(!c.geometry->triangleMaterials.empty()) ImGui::Text("First surface ID: %016llX",(unsigned long long)c.geometry->triangleMaterials.front());
+            else ImGui::Text("Project material: %u",c.material);
+        }
+    } else if (!w.empty()) DrawPicked();
     SectionTitle("LIGHT");
     const float* sd = w.timecycle.lightDir();
     ImGui::Text("%s %.0f deg above the horizon", w.timecycle.consts().sunDir[2] < -0.02f ? "moon" : "sun", asinf(std::clamp(sd[2], -1.0f, 1.0f)) * 57.29578f);
@@ -2141,11 +2197,44 @@ void DrawRight() {
         }
         // a right click shows what was clicked: the Info tab comes up with it
         static int picks = 0; static const bool info = getenv("TTPF_INFO") != nullptr; static bool first = info; const bool show = w.picks != picks || std::exchange(first, false); picks = w.picks;
+        static int lastEntity=-1,lastCollision=-1;
+        static std::string lastNative;
+        const int entity=w.editSelected, collision=collision_ui::Selected();
+        const std::string native=collision_ui::Native().selected;
+        const bool showCollision=(collision>=0 && collision!=lastCollision) || (!native.empty() && native!=lastNative);
+        const bool showEditor=entity>=0 && entity!=lastEntity && !showCollision;
+        lastEntity=entity; lastCollision=collision; lastNative=native;
         if (!ImGui::BeginTabBar("wtabs", ImGuiTabBarFlags_FittingPolicyResizeDown)) return;
+        if (ImGui::BeginTabItem("Editor",nullptr,showEditor ? ImGuiTabItemFlags_SetSelected : 0)) {
+            ImGui::BeginChild("weditor");
+            if(!w.empty()) world_editor_ui::Controls(w);
+            else ImGui::TextDisabled("Load a world to edit entities.");
+            ImGui::EndChild(); ImGui::EndTabItem();
+        }
+        if (ImGui::BeginTabItem("Collision",nullptr,(showCollision && !collision_ui::RequestInfo()) ? ImGuiTabItemFlags_SetSelected : 0)) {
+            ImGui::BeginChild("wcollision");
+            if(!w.empty()) collision_ui::Controls(w,S.meshes);
+            else ImGui::TextDisabled("Load a world to inspect collisions.");
+            ImGui::EndChild(); ImGui::EndTabItem();
+        }
+        if (ImGui::BeginTabItem("Viewport")) {
+            ImGui::BeginChild("wviewport");
+            ImGui::Text("FPS: %.0f", ImGui::GetIO().Framerate);
+            ImGui::Text("Camera: %.0f, %.0f, %.0f", w.cam[0],w.cam[1],w.cam[2]);
+            ImGui::Text("Yaw %.1f | Pitch %.1f", w.yaw*57.29578f,w.pitch*57.29578f);
+            ImGui::Text("Speed %.0f m/s | LOD x%.2f",w.speed,w.lodScale);
+            ImGui::Separator();
+            ImGui::Text("Visible %d | Drawn %d | Loading %d",w.visible,w.drawn,w.waiting);
+            ImGui::Text("Draw calls %d | GPU models %.0f MiB",w.draws,w.gpuBytes/1048576.);
+            ImGui::SeparatorText("Navigation");
+            ImGui::TextWrapped("Drag to look. WASD or arrows to move. E/Space and Q to rise and descend. Shift speeds up, Ctrl slows down. Wheel changes speed. H returns home.");
+            ImGui::EndChild(); ImGui::EndTabItem();
+        }
         if (ImGui::BeginTabItem("Options")) { ImGui::BeginChild("wopts"); DrawWorldOptions(); ImGui::EndChild(); ImGui::EndTabItem(); }
         static bool places = getenv("TTPF_PLACES") != nullptr;
         if (ImGui::BeginTabItem("Places", nullptr, std::exchange(places, false) ? ImGuiTabItemFlags_SetSelected : 0)) { ImGui::BeginChild("wplaces"); DrawWorldPlaces(); ImGui::EndChild(); ImGui::EndTabItem(); }
-        const bool open = ImGui::BeginTabItem("Info", nullptr, show ? ImGuiTabItemFlags_SetSelected : 0);
+        const bool collisionInfo=std::exchange(collision_ui::RequestInfo(),false);
+        const bool open = ImGui::BeginTabItem("Info", nullptr, (show || collisionInfo) ? ImGuiTabItemFlags_SetSelected : 0);
         if (open) { ImGui::BeginChild("winfo"); DrawWorldInfo(); ImGui::EndChild(); ImGui::EndTabItem(); }
         ImGui::EndTabBar(); return;
     }
@@ -2362,10 +2451,7 @@ void Rpf9ModelCommandLine(const std::wstring& name, int lod, const std::wstring&
 
 void Rpf9ModelDraw(float h) {
     S.inWorld = S.inClothes = false; S.inModel = true;
-    if (!S.mvInit) {                     // before the answers are taken: its answer may bring a mesh
-        S.mv.Init(g_dev, g_ctx); S.mvInit = true;
-        S.mv.orbit = true; S.mv.allowRt = S.mv.rtShadows = false; S.mv.fog = S.mv.water = S.mv.grass = false;
-    }
+    EnsureModelViewer();
     Rpf9Frame();
     if (S.mvAuto) { S.mvAuto = false; ModelFind(true); }
     if (S.world.pickNew && S.files) ModelOpenPicked();
@@ -2390,7 +2476,19 @@ void Rpf9WorldDraw(float h) {
     S.inModel = S.inClothes = false;
     S.inWorld = true;
     Rpf9Frame();
-    float rightW = 360, sp = ImGui::GetStyle().ItemSpacing.x;
+    // Opt-in smoke test for the collision-to-model handoff.
+    static bool testCollisionViewer=std::getenv("TTPF_TEST_COLLISION_VIEWER")!=nullptr;
+    if(testCollisionViewer) {
+        testCollisionViewer=false;
+        editor::Collision c; c.name="Synthetic collision box"; c.geometry=editor::CollisionBox(4,3,2);
+        OpenCollisionModel(c);
+    }
+    float toolbarH = ImGui::GetFrameHeightWithSpacing()*2 + ImGui::GetStyle().WindowPadding.y*2;
+    ImGui::BeginChild("worldtoolbar", ImVec2(0,toolbarH), ImGuiChildFlags_Borders, ImGuiWindowFlags_NoScrollbar);
+    DrawWorldToolbar();
+    ImGui::EndChild();
+    h = std::max(20.f, h-toolbarH-ImGui::GetStyle().ItemSpacing.y);
+    float rightW = std::min(360.f, std::max(280.f, ImGui::GetContentRegionAvail().x*0.30f)), sp = ImGui::GetStyle().ItemSpacing.x;
     float cw = ImGui::GetContentRegionAvail().x - rightW - sp;
     ImGui::BeginChild("wcenter", ImVec2(cw, h), ImGuiChildFlags_Borders, ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
     DrawWorld();
