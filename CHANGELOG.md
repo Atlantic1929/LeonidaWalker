@@ -111,11 +111,29 @@ Development by suvyy.
 9. Fixed a crash opening collision geometry before the model viewer graphics device was initialized.
 10. Verified the collision handoff with a synthetic box in the Windows executable and captured the rendered viewer.
 
-## 13. Future roadmap
+## 13. Unreleased — OBJ material export
 
-1. **Collision rendering** — Profile and refine GPU streaming, transparency and occlusion on the target PC.
-2. **Custom model importer** — Import original models into nondestructive project assets with validation.
-3. **Archetype editor** — Edit project archetypes and their resource references.
-4. **MLO editor** — Edit interior rooms, portals and collision associations.
-5. **DCC integration** — Explore Blender and 3ds Max workflows.
-6. **Native export** — Validate generated resources before offering export. Keep original archives read-only.
+1. Added MTL material definitions and OBJ material references.
+2. Added diffuse texture PNG export from available atlas textures, with a warning when textures cannot be exported.
+3. Added asynchronous texture loading before export.
+4. Verified synthetic OBJ, MTL and PNG output, including red and green pixel values, on the Windows renderer.
+
+5. Added Save OBJ to the Model viewer, preserving visible parts and available base textures.
+6. Verified the ss_20_build_03a export in Blender 4.2 with 33 UV meshes and all 27 referenced texture files loaded. Layered game shaders use a base-texture approximation in MTL.
+
+7. Baked representative game palette tints into exported paint textures to improve Blender colors.
+8. Re-exported ss_20_build_03a and verified Blender loads every material image. Per-vertex variation and layered weathering remain approximated.
+
+9. Confirmed the exported brown paint appears in Blender. For native Z-up orientation, import with Forward -Y and Up Z.
+
+## 14. Future roadmap
+
+1. ✅ **World editor** — Selection, transforms, project persistence and undo/redo.
+2. ✅ **Collision editor** — Native previews, picking, editing and project persistence.
+3. ✅ **DX12 collision pass** — Instanced rendering, culling and adaptive budgets. Further profiling remains planned.
+4. ✅ **OBJ material export** — MTL and available diffuse textures.
+5. **Custom model importer** — Import original models into nondestructive project assets with validation.
+6. **Archetype editor** — Edit project archetypes and their resource references.
+7. **MLO editor** — Edit interior rooms, portals and collision associations.
+8. **DCC integration** — Explore Blender and 3ds Max workflows.
+9. **Native export** — Validate generated resources before offering export. Keep original archives read-only.

@@ -8,6 +8,8 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
+#include <algorithm>
 
 #include "imgui.h"
 #include "mesh_view.h"
@@ -385,15 +387,28 @@ void MeshView::Draw(float w, float h) {
     }
 }
 
-bool MeshView::SaveObj(const std::wstring& path) const {
-    FILE* f = _wfopen(path.c_str(), L"wb");
-    if (!f) return false;
-    fprintf(f, "# LeonidaWalker - Z up\n");
+bool MeshView::SaveObj(const std::wstring& path, const std::vector<uint64_t>& exportedTextures) const {
+    std::filesystem::path obj(path), mtl=obj; mtl.replace_extension(L".mtl");
+    FILE* m=_wfopen(mtl.c_str(),L"wb"); if(!m) return false;
+    size_t material=0;
+    for(const auto& p:parts_) {
+        if(!p.visible) continue;
+        bool textured=p.hasUV && p.diffuse && std::find(exportedTextures.begin(),exportedTextures.end(),p.diffuse)!=exportedTextures.end();
+        fprintf(m,"newmtl material_%zu\nKd %.6f %.6f %.6f\nKa 0 0 0\nKs 0 0 0\nd 1\n",
+            material++,textured?1.f:p.color[0],textured?1.f:p.color[1],textured?1.f:p.color[2]);
+        if(textured) fprintf(m,"map_Kd %s\n",ObjTextureName(p.diffuse,p.exportTint).c_str());
+        fprintf(m,"\n");
+    }
+    bool materialOk=!ferror(m); if(fclose(m)!=0) materialOk=false;
+    if(!materialOk) return false;
+    FILE* f=_wfopen(path.c_str(),L"wb"); if(!f) return false;
+    fprintf(f,"# LeonidaWalker - Z up\nmtllib %s\n",mtl.filename().u8string().c_str());
+    material=0;
     size_t base = 1;
     for (auto& p : parts_) {
         if (!p.visible) continue;
         std::string name = p.name; for (auto& c : name) if (c == ' ') c = '_';
-        fprintf(f, "o %s\n", name.c_str());
+        fprintf(f, "o %s\nusemtl material_%zu\n", name.c_str(),material++);
         size_t n = p.pos.size() / 3;
         for (size_t v = 0; v < n; v++) fprintf(f, "v %.6f %.6f %.6f\n", p.pos[v * 3], p.pos[v * 3 + 1], p.pos[v * 3 + 2]);
         for (size_t v = 0; v < n; v++) fprintf(f, "vn %.4f %.4f %.4f\n", p.nrm[v * 3], p.nrm[v * 3 + 1], p.nrm[v * 3 + 2]);
@@ -405,6 +420,6 @@ bool MeshView::SaveObj(const std::wstring& path) const {
         }
         base += n;
     }
-    fclose(f);
-    return true;
+    bool ok=!ferror(f); if(fclose(f)!=0) ok=false;
+    return ok;
 }

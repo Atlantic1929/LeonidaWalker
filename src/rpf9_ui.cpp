@@ -142,6 +142,7 @@ struct State {
     WorldView mv; bool mvInit = false, inModel = false, inClothes = false;
     char mvFind[256] = "", mvText[256] = ""; bool mvAll = false, mvOpenFirst = false, mvFinding = false, mvMore = false; std::string mvFound;
     std::vector<ModelRow> mvRows; ModelRow mvModel{"", "", -1};
+    std::vector<MeshPart> mvExportParts;
     std::vector<ModelPart> mvParts; std::vector<int> mvLods; std::vector<std::string> mvDrawables, mvTexts;
     int mvLod = 0, mvLodShown = 0, mvSample = 0, mvBoards = 0, mvHidden = 0, mvGen = 0, mvLoading = 0; bool mvStandins = false, mvAuto = false;
     std::string mvErr; float mvMin[3] = {}, mvMax[3] = {}; size_t mvVerts = 0, mvTris = 0;
@@ -472,11 +473,119 @@ void ExtractRaw() {
         S.status = r.ok ? "Extracted: " + Utf8(out) + " (" + FmtBytes(r.head["written"].i64()) + ")" : "Extract failed: " + r.error;
     });
 }
+struct ObjExportJob {
+    std::wstring path;
+    std::vector<uint64_t> hashes, exported;
+    size_t next=0, failed=0;
+    std::unique_ptr<MeshView> model;
+    int meshKey=-1, generation=0;
+    double started=0;
+};
+static ObjExportJob objExport;
+
+// Read the top mip of an atlas texture into a portable PNG.
+static bool ExportDiffuse(ID3D11ShaderResourceView* view,const std::wstring& path,uint32_t tint=0xffffff) {
+    if(!view || !g_dev || !g_ctx) return false;
+    ID3D11Resource* res=nullptr; ID3D11Texture2D *tex=nullptr,*stage=nullptr;
+    view->GetResource(&res);
+    if(!res) return false;
+    HRESULT hr=res->QueryInterface(IID_PPV_ARGS(&tex)); res->Release();
+    if(FAILED(hr)) return false;
+    D3D11_TEXTURE2D_DESC d{}; tex->GetDesc(&d);
+    if(!d.Width || !d.Height || d.Width>8192 || d.Height>8192 || d.ArraySize!=1 || d.SampleDesc.Count!=1) { tex->Release(); return false; }
+    auto fmt=d.Format; UINT w=d.Width,h=d.Height; d.ArraySize=1;
+    d.Usage=D3D11_USAGE_STAGING; d.BindFlags=0; d.CPUAccessFlags=D3D11_CPU_ACCESS_READ; d.MiscFlags=0;
+    hr=g_dev->CreateTexture2D(&d,nullptr,&stage);
+    if(FAILED(hr)) { tex->Release(); return false; }
+    g_ctx->CopyResource(stage,tex); tex->Release();
+    D3D11_MAPPED_SUBRESOURCE map{};
+    if(FAILED(g_ctx->Map(stage,0,D3D11_MAP_READ,0,&map))) { stage->Release(); return false; }
+    std::vector<uint8_t> rgba((size_t)w*h*4);
+    ttpf::Codec codec=ttpf::Codec::Raw; int block=0;
+    switch(fmt) {
+        case DXGI_FORMAT_BC1_UNORM: case DXGI_FORMAT_BC1_UNORM_SRGB: codec=ttpf::Codec::BC1; block=8; break;
+        case DXGI_FORMAT_BC2_UNORM: case DXGI_FORMAT_BC2_UNORM_SRGB: codec=ttpf::Codec::BC2; block=16; break;
+        case DXGI_FORMAT_BC3_UNORM: case DXGI_FORMAT_BC3_UNORM_SRGB: codec=ttpf::Codec::BC3; block=16; break;
+        case DXGI_FORMAT_BC4_UNORM: codec=ttpf::Codec::BC4; block=8; break;
+        case DXGI_FORMAT_BC5_UNORM: codec=ttpf::Codec::BC5; block=16; break;
+        case DXGI_FORMAT_BC7_UNORM: case DXGI_FORMAT_BC7_UNORM_SRGB: codec=ttpf::Codec::BC7; block=16; break;
+        default: break;
+    }
+    bool ok=true;
+    if(block) {
+        size_t row=((w+3)/4)*block, rows=(h+3)/4;
+        std::vector<uint8_t> bytes(row*rows);
+        if(map.RowPitch<row) ok=false;
+        else {
+            for(size_t y=0;y<rows;y++) memcpy(bytes.data()+y*row,(const uint8_t*)map.pData+y*map.RowPitch,row);
+            ttpf::DecodeBC(codec,bytes.data(),bytes.size(),(int)w,(int)h,rgba.data(),false);
+        }
+    } else if(fmt==DXGI_FORMAT_R8G8B8A8_UNORM || fmt==DXGI_FORMAT_R8G8B8A8_UNORM_SRGB ||
+              fmt==DXGI_FORMAT_B8G8R8A8_UNORM || fmt==DXGI_FORMAT_B8G8R8A8_UNORM_SRGB) {
+        for(UINT y=0;y<h;y++) memcpy(rgba.data()+(size_t)y*w*4,(const uint8_t*)map.pData+(size_t)y*map.RowPitch,(size_t)w*4);
+        if(fmt==DXGI_FORMAT_B8G8R8A8_UNORM || fmt==DXGI_FORMAT_B8G8R8A8_UNORM_SRGB)
+            for(size_t i=0;i<rgba.size();i+=4) std::swap(rgba[i],rgba[i+2]);
+    } else ok=false;
+    g_ctx->Unmap(stage,0); stage->Release();
+    if(ok && tint!=0xffffff) {
+        const unsigned rgb[3]={(tint>>16)&255,(tint>>8)&255,tint&255};
+        for(size_t i=0;i<rgba.size();i+=4) for(int c=0;c<3;c++) rgba[i+c]=(uint8_t)((rgba[i+c]*rgb[c]+127)/255);
+    }
+    return ok && SavePNG(path,(int)w,(int)h,rgba.data());
+}
+static void TickObjExport() {
+    auto& j=objExport; if(j.path.empty()) return;
+    if(j.model ? j.generation!=S.mvGen : (j.meshKey!=S.meshFor || j.generation!=S.gen || S.mesh.empty())) {
+        j={}; S.status="OBJ export cancelled because the model changed."; return;
+    }
+    if(j.next<j.hashes.size()) {
+        uint64_t hash=j.hashes[j.next]; bool failed=false;
+        auto* view=atlas::GetWhole(hash,&failed);
+        if(!view && !failed && ImGui::GetTime()-j.started<60) { S.status="Loading textures for OBJ export..."; return; }
+        bool saved=false, all=true;
+        const auto& parts=j.model ? j.model->parts() : S.mesh.parts();
+        std::set<uint32_t> tints;
+        for(const auto& p:parts) if(p.visible && p.hasUV && p.diffuse==hash) tints.insert(p.exportTint);
+        for(uint32_t tint:tints) {
+            auto file=std::filesystem::path(j.path).parent_path()/Wide(ObjTextureName(hash,tint));
+            bool ok=view && ExportDiffuse(view,file.wstring(),tint);
+            saved|=ok; all&=ok;
+        }
+        if(saved && all) j.exported.push_back(hash); else ++j.failed;
+        ++j.next; return;
+    }
+    bool ok=(j.model ? *j.model : S.mesh).SaveObj(j.path,j.exported);
+    S.status=ok ? "Saved OBJ and MTL: "+Utf8(j.path)+(j.failed?" (some textures unavailable)":"") : "Could not save OBJ or MTL.";
+    j={};
+}
+static void QueueModelObj(const std::wstring& path) {
+    if(path.empty() || S.mvExportParts.empty()) return;
+    objExport={}; auto& j=objExport; j.path=path; j.generation=S.mvGen;
+    j.started=ImGui::GetTime(); j.model=std::make_unique<MeshView>();
+    auto& parts=j.model->parts();
+    const auto& models=S.mv.models();
+    for(size_t i=0;i<S.mvExportParts.size();++i) {
+        if(!models.empty() && i<models[0].subs.size() && models[0].subs[i].hidden) continue;
+        parts.push_back(S.mvExportParts[i]);
+        auto& p=parts.back();
+        if(p.hasUV && p.diffuse && std::find(j.hashes.begin(),j.hashes.end(),p.diffuse)==j.hashes.end()) j.hashes.push_back(p.diffuse);
+    }
+    if(parts.empty()) { j={}; S.status="No visible model parts to export."; return; }
+    S.status="Preparing model OBJ material export...";
+}
+static void SaveModelObj() {
+    if(S.mvExportParts.empty()) return;
+    auto path=SaveDialog(Wide(S.mvModel.name+"_lod"+std::to_string(S.mvLodShown)+".obj"),L"Wavefront OBJ (*.obj)\0*.obj\0",L"obj");
+    QueueModelObj(path);
+}
 void SaveObj() {
     if (S.pv.node < 0 || S.mesh.empty()) return;
     std::wstring out = SaveDialog(Wide(S.nodes[S.pv.node].label + "_lod" + std::to_string(S.lod) + ".obj"), L"Wavefront OBJ (*.obj)\0*.obj\0", L"obj");
-    if (out.empty()) return;
-    S.status = S.mesh.SaveObj(out) ? "Saved: " + Utf8(out) : "Could not save OBJ.";
+    if(out.empty()) return;
+    objExport={}; objExport.path=out; objExport.meshKey=S.meshFor; objExport.generation=S.gen; objExport.started=ImGui::GetTime();
+    for(const auto& p:S.mesh.parts()) if(p.visible && p.diffuse && p.hasUV &&
+        std::find(objExport.hashes.begin(),objExport.hashes.end(),p.diffuse)==objExport.hashes.end()) objExport.hashes.push_back(p.diffuse);
+    S.status="Preparing OBJ material export...";
 }
 void SaveTexPng() {
     if (S.texRgba.empty() || S.pv.textures.empty()) return;
@@ -1703,7 +1812,7 @@ static void ModelLoad(bool reframe) {
     Ask("model_mesh", args, [g, reframe](Reply& r) {
         S.mvLoading--;
         if (g != S.mvGen) return;
-        S.mvParts.clear(); S.mvLods.clear(); S.mvDrawables.clear(); S.mvTexts.clear(); S.mvVerts = S.mvTris = 0;
+        S.mvExportParts.clear(); S.mvParts.clear(); S.mvLods.clear(); S.mvDrawables.clear(); S.mvTexts.clear(); S.mvVerts = S.mvTris = 0;
         std::vector<WorldPart> parts;
         try { if (r.ok) parts = ParseParts(r); else S.mvErr = r.error; } catch (std::exception& e) { S.mvErr = e.what(); }
         for (auto& v : r.head["lods"].arr) S.mvLods.push_back(v.i32());
@@ -1729,6 +1838,26 @@ static void ModelLoad(bool reframe) {
             tex("overlay", p.overlay); tex("glyphs", p.sdf); tex("mask", p.maskTex); tex("metal", p.metalMap); tex("lookup", p.noise); tex("tint", p.tintTex);
             for (int l = 0; l < 4; l++) tex("normal", p.normals[l]);
             S.mvVerts += q.verts; S.mvTris += q.tris;
+            MeshPart exported; exported.name="part_"+std::to_string(i);
+            exported.pos=p.pos; exported.nrm=p.nrm; exported.uv=p.uv; exported.idx=p.idx;
+            exported.hasUV=p.hasUV && p.uv.size()>=p.pos.size()/3*2;
+            exported.diffuse=p.diffuse ? p.diffuse : p.layers[0] ? p.layers[0] : p.twoLayer ? p.mats[0] : 0;
+            // Approximate the game palette with a representative per-part tint.
+            if(p.paint && pi["palette"].boolean() && p.weights.size()>=4) {
+                double rgb[3]={}; size_t count=p.weights.size()/4;
+                for(size_t v=0;v<count;v++) for(int c=0;c<3;c++) {
+                    double value=p.weights[v*4+1+c];
+                    if(p.twoLayer && p.tint.size()>=v*4+3) {
+                        double blend=p.weights[v*4]/255.0;
+                        value=value*(1-blend)+p.tint[v*4+c]*blend;
+                    }
+                    rgb[c]+=value;
+                }
+                uint32_t tint=0;
+                for(int c=0;c<3;c++) tint=(tint<<8)|(uint32_t)std::clamp((int)(rgb[c]/count+0.5),0,255);
+                exported.exportTint=tint;
+            }
+            S.mvExportParts.push_back(std::move(exported));
             S.mvParts.push_back(std::move(q));
         }
         for (int a = 0; a < 3; a++) if (mn[a] > mx[a]) mn[a] = mx[a] = 0;
@@ -1785,7 +1914,7 @@ static void OpenCollisionModel(const editor::Collision& c) {
     if(!c.geometry || c.geometry->indices.empty() || !g_dev || !g_ctx) return;
     EnsureModelViewer();
     const auto& g=*c.geometry;
-    ++S.mvGen; // discard any outstanding model request
+    ++S.mvGen; S.mvExportParts.clear(); // discard any outstanding model request
     showingCollisionModel=true;
     S.mvModel={c.name,c.nativeSource,-1};
     S.mvParts.clear(); S.mvLods.clear(); S.mvDrawables.clear(); S.mvTexts.clear();
@@ -1944,6 +2073,9 @@ static void DrawModelView() {
     ImGui::SameLine(); ImGui::Checkbox("Grid", &w.floorGrid);
     ImGui::SameLine(); if (!showingCollisionModel && ImGui::Checkbox("Stand-ins", &S.mvStandins)) ModelLoad(false);
     if (ImGui::IsItemHovered()) ImGui::SetTooltip("Also show the parts the game does not draw in the main view\n(simplified shapes for shadows, reflections and rain)");
+    ImGui::SameLine(); ImGui::BeginDisabled(S.mvExportParts.empty());
+    if(ImGui::Button("Save OBJ")) SaveModelObj();
+    ImGui::EndDisabled();
     ImGui::SameLine(); if (ImGui::Button("Fit (F)") || (ImGui::IsWindowHovered(ImGuiHoveredFlags_ChildWindows) && !ImGui::GetIO().WantTextInput && ImGui::IsKeyPressed(ImGuiKey_F))) w.Frame(S.mvMin, S.mvMax, w.yaw * 57.29578f, w.pitch * 57.29578f);
     if (!S.mvTexts.empty()) {
         ImGui::AlignTextToFramePadding(); const bool sets = S.mvTexts[0].rfind("Colour set", 0) == 0;       // a vehicle prop's paints, not a sign
@@ -2434,6 +2566,28 @@ static void Rpf9Frame() {
     TakeNative(8);              // some 8 ms of models a frame
     PERF("panels");
     atlas::Poll();
+    // Opt-in synthetic OBJ/PNG export smoke test.
+    static bool exportTestDone=false;
+    if(!exportTestDone) if(const wchar_t* dir=_wgetenv(L"TTPF_TEST_OBJ_EXPORT")) {
+        exportTestDone=true;
+        const uint8_t pixels[]={255,0,0,255, 0,255,0,255, 0,0,255,255, 255,255,255,255};
+        D3D11_TEXTURE2D_DESC d{}; d.Width=d.Height=2; d.MipLevels=d.ArraySize=1;
+        d.Format=DXGI_FORMAT_R8G8B8A8_UNORM; d.SampleDesc.Count=1; d.BindFlags=D3D11_BIND_SHADER_RESOURCE;
+        D3D11_SUBRESOURCE_DATA data{pixels,8,0}; ID3D11Texture2D* tex=nullptr; ID3D11ShaderResourceView* srv=nullptr;
+        bool ok=SUCCEEDED(g_dev->CreateTexture2D(&d,&data,&tex));
+        if(ok) ok=SUCCEEDED(g_dev->CreateShaderResourceView(tex,nullptr,&srv));
+        std::filesystem::path folder(dir);
+        if(ok) ok=ExportDiffuse(srv,(folder/L"texture_0000000000001234.png").wstring());
+        MeshView mesh; MeshPart part; part.name="Test"; part.hasUV=true; part.diffuse=0x1234;
+        part.pos={0,0,0, 1,0,0, 0,1,0}; part.nrm={0,0,1, 0,0,1, 0,0,1};
+        part.uv={0,0, 1,0, 0,1}; part.idx={0,1,2}; mesh.parts().push_back(std::move(part));
+        if(ok) ok=mesh.SaveObj((folder/L"test.obj").wstring(),{0x1234});
+        std::ofstream(folder/L"result.txt")<<(ok?"pass":"fail");
+        if(srv) srv->Release(); if(tex) tex->Release();
+    }
+    TickObjExport();
+    static bool modelExportTest=false;
+    if(!modelExportTest && S.inModel && !S.mvExportParts.empty()) if(const wchar_t* out=_wgetenv(L"TTPF_TEST_MODEL_EXPORT")) { modelExportTest=true; QueueModelObj(out); }
     PERF("poll");
     if (S.worldAuto) { S.worldAuto = false; LoadWorld(false); }
     // testing aid: TTPF_FIND=<text> searches and opens the first member found; TTPF_EXPAND=<archive>/<folder>/... opens these in the tree
@@ -2550,7 +2704,8 @@ void Rpf9MenuItems() {
     ImGui::Separator();
     bool member = S.pv.ready;
     if (ImGui::MenuItem("Extract raw...", nullptr, false, member)) ExtractRaw();
-    if (ImGui::MenuItem("Save OBJ...", nullptr, false, !S.mesh.empty())) SaveObj();
+    if(S.inModel) { if(ImGui::MenuItem("Save OBJ...",nullptr,false,!S.mvExportParts.empty())) SaveModelObj(); }
+    else if (ImGui::MenuItem("Save OBJ...", nullptr, false, !S.mesh.empty())) SaveObj();
     if (ImGui::MenuItem("Save texture as PNG...", nullptr, false, !S.texRgba.empty())) SaveTexPng();
 }
 
@@ -2607,7 +2762,7 @@ std::wstring Rpf9Lapse() {
 bool Rpf9Busy() {
     return (S.inClothes && clothes::Busy()) || !S.started || (S.files && S.files->busy()) || S.pv.loading || S.meshLoading || S.texLoading || !S.cmdOpen.empty() ||
            (S.tab == T_3D && S.mesh.shade == SHADE_TEXTURED && !S.mesh.empty() && atlas::Busy()) || S.worldAuto || !S.fromFiles.empty() ||
-           (S.inModel && (S.mvAuto || S.mvFinding || S.mvLoading || (S.mv.textured && atlas::Busy()))) ||
+           !objExport.path.empty() || (S.inModel && (S.mvAuto || S.mvFinding || S.mvLoading || (S.mv.textured && atlas::Busy()))) ||
            (S.inWorld && (S.world.pickAt[0] >= 0 || S.worldLoading || S.worldInflight > 0 || (S.world.textured && atlas::Busy())));
 }
 
