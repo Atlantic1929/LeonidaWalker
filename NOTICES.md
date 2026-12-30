@@ -6,14 +6,14 @@ LeonidaWalker is under the [MIT licence](LICENSE). Parts of it come from others:
 
 The lists of names in `data` (`rpf9_names.tsv`, `pso_names.json`, `bone_names.tsv`, `ptfx_behaviour_members.tsv`) are OpenVI's, unchanged.
 
-The readers of the game's files (`src/rpf9.*`, `src/pres.h`, `src/pso.cpp`, `src/readers.cpp`, `src/decode.h`, `src/texdict.*`, and parts of `src/service.cpp`,
-`src/native_mesh.cpp`, `src/world_index.cpp`, `src/special.cpp`, `src/effects.cpp`) and the scripts in `tools/python_reference` are derived from or built on
+The readers of the game's files (`src/formats/rpf9.*`, `src/formats/pres.h`, `src/formats/pso.cpp`, `src/formats/readers.cpp`, `src/formats/decode.h`, `src/formats/texdict.*`, and parts of `src/ui/service.cpp`,
+`src/materials/native_mesh.cpp`, `src/world/world_index.cpp`, `src/materials/special.cpp`, `src/render/effects.cpp`) and the scripts in `tools/python_reference` are derived from or built on
 [OpenVI](https://github.com/PhialsBasement/OpenVI) by Phial. The author allowed derivations to be published, asking for a link back to OpenVI. OpenVI itself carries
 no licence: for its own code ask its author, and keep the link.
 
 ## AMD addrlib
 
-The texture layout rules in `src/texdict.cpp` come, by way of OpenVI, from AMD's addrlib:
+The texture layout rules in `src/formats/texdict.cpp` come, by way of OpenVI, from AMD's addrlib:
 
 > Copyright (c) Advanced Micro Devices, Inc. All rights reserved.
 >

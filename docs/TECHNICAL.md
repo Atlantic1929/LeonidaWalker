@@ -47,7 +47,7 @@ BC6H (HDR) textures are shown as a tone-mapped 8-bit preview.
 
 ## RPF9 archives
 
-Switch to **RPF9 archives** in the top-right corner (or start with `--rpf9`). The program reads the archives itself (`src/rpf9.cpp`, `src/service.cpp`).
+Switch to **RPF9 archives** in the top-right corner (or start with `--rpf9`). The program reads the archives itself (`src/formats/rpf9.cpp`, `src/ui/service.cpp`).
 Its readers are ports of [OpenVI](https://github.com/PhialsBasement/OpenVI)'s; the Python scripts it once ran as child processes are in `tools/python_reference`.
 Needed from outside: OpenVI's lists of names (`data` folder) and, for encrypted files, the key files.
 Paths are set in **RPF9 > Settings** and stored in `rpf9_settings.ini` next to the exe.
@@ -196,14 +196,14 @@ the whole map (`all`) and starts over the city. **Tiles...** opens a map of all 
 
 ### Reading models
 
-- `src/rpf9.cpp` (tables, zlib chunks, resources) and `src/native_mesh.cpp` (geometry, material rules) run on
+- `src/formats/rpf9.cpp` (tables, zlib chunks, resources) and `src/materials` with `src/formats/geometry.cpp` (geometry, material rules) run on
   "Load threads" threads of the program. Of what the map needs only one model is encrypted (`generic_grass/ip_slod_imposter`, plants far away); the tables of contents are read in the
   clear from `~/.cache/openvi/toc`; what is encrypted is the next section's.
-- `data/places.bin` (`tools/make_places.py`, read by `src/places.cpp`) stands in for the tables of contents: for each of the 1,255,039 files the hash of its name, place,
+- `data/places.bin` (`tools/make_places.py`, read by `src/world/places.cpp`) stands in for the tables of contents: for each of the 1,255,039 files the hash of its name, place,
   sizes, type and whether it is encrypted, 16.8 MB. An archive is known by a checksum of its first 64 bytes. At the first start it is unpacked into
-  `~/.cache/leonidawalker/toc` (51 MB), as small tables that `src/rpf9.cpp` reads like the game's. The map's index made from it is the same, byte for byte, as the one made from the real tables.
-- Sign texts, vehicle paint, far marsh water and plant pictures: `src/special.cpp`.
-- `src/hashes.h` holds the parameter names of the game's shaders.
+  `~/.cache/leonidawalker/toc` (51 MB), as small tables that `src/formats/rpf9.cpp` reads like the game's. The map's index made from it is the same, byte for byte, as the one made from the real tables.
+- Sign texts, vehicle paint, far marsh water and plant pictures: `src/materials/special.cpp`.
+- `src/core/hashes.h` holds the parameter names of the game's shaders.
 - Check: `--native-check <game folder> <list> <folder> [threads]` writes the replies for a list of models (`path TAB drawable`). 13,035 random models
   gave the same as Python, and so did 9,483 with signs, vehicle paint, plant pictures and marsh water (4,243 the same bytes, the rest within 1e-4).
 - City view: 6 s to load against 9 s with Python, whose 3 to 4 processes took 3.2-3.9 GB more; all models of 8,000 drawn at random can be read.
@@ -214,9 +214,9 @@ the whole map (`all`) and starts over the city. **Tiles...** opens a map of all 
 
 - `third_party/rpf9crypt` (a separate C++ version of OpenVI's decryption, **not in this repository**; the program builds without it) opens the tables of contents and
   the 1,398 encrypted files: it runs the cipher function of the game's own program file in Unicorn. It holds no key and no address; those are read from the
-  files named in the settings (program file, key folder, `crypt.cfg`). `src/crypt.cpp` is the only place that calls it.
+  files named in the settings (program file, key folder, `crypt.cfg`). `src/formats/crypt.cpp` is the only place that calls it.
 - A table that is missing, or whose first 64 bytes are not the archive's any more, is made again before the index: all 4,373 in 25 s.
-- `src/timecycle_files.cpp` reads weathers and timecycle modifiers (XML, not encrypted), kept in `native_timecycle.json` / `native_modifiers.json`.
+- `src/formats/timecycle_files.cpp` reads weathers and timecycle modifiers (XML, not encrypted), kept in `native_timecycle.json` / `native_modifiers.json`.
 - `unicorn.dll` lies beside the program and is loaded when first needed. Without it, or built without the folder, encrypted files stay closed and missing tables cannot be made.
 - Without it the tables come from OpenVI, called by `tools/make_tables.py` (its `rpf9_nested.py` makes the nested ones, not the archive's own), and the world lacks one model, `ip_slod_imposter`. Tried with an empty cache and only the tables there: the map is up in 45 s, the picture is the same.
 - Checked: 4,373 tables, 1,395 files, 24 weathers and 1,322 modifiers the same as Python's. From an empty cache the whole map is ready in 51 s.
@@ -224,8 +224,8 @@ the whole map (`all`) and starts over the city. **Tiles...** opens a map of all 
 
 ### Answers for the windows
 
-- `src/service.cpp` answers the archive tree, previews, search, the model viewer, the water map and the shared textures on two threads (quick and slow questions).
-  `src/readers.cpp`, `src/pso.cpp` turn some 35 kinds of files into trees for the **Decoded** tab, `src/tree.h` writes them, `src/texdict.cpp` reads texture dictionaries.
+- `src/ui/service.cpp` answers the archive tree, previews, search, the model viewer, the water map and the shared textures on two threads (quick and slow questions).
+  `src/formats/readers.cpp`, `src/formats/pso.cpp` turn some 35 kinds of files into trees for the **Decoded** tab, `src/core/tree.h` writes them, `src/formats/texdict.cpp` reads texture dictionaries.
 - Checked with `--service-check <game folder> <list> <folder> [threads]` against `tools/python_reference`: 1,349 random members of 39 resource types and plain files:
   trees, texts, meshes, types and sizes the same; textures too, but BC6H (HDR), which is shown tone mapped here and was cut at white there. Also the same: search,
   model search, 60 models of the model viewer, water map, shared textures, tile list.
@@ -234,7 +234,7 @@ the whole map (`all`) and starts over the city. **Tiles...** opens a map of all 
 
 ### Making the map's index
 
-- `src/world_index.cpp` makes the whole map's index (tile "all"), the interiors, their rooms and the lamps from one pass over the map files; `src/pres.h`
+- `src/world/world_index.cpp` makes the whole map's index (tile "all"), the interiors, their rooms and the lamps from one pass over the map files; `src/formats/pres.h`
   reads the game's typed files in place. About 37 s and 1 GB of memory on 14 threads, against some 13 minutes for the three searches in
   Python. Kept in `~/.cache/openvi/world` (`all.*`, `native_all.*`), made again when an archive of the game changes. `native_build.log` there tells how it went.
 - The files have the format of the Python scripts, to compare the two.
@@ -254,16 +254,20 @@ the whole map (`all`) and starts over the city. **Tiles...** opens a map of all 
 ### Direct3D 12 and ray traced shadows
 
 - The program draws with Direct3D 12 on the fast GPU of a laptop (the export `NvOptimusEnablement` and
-  `EnumAdapterByGpuPreference`). `src/d3d12_layer.cpp` stands between: it offers the calls of Direct3D 11 the program is written with and
+  `EnumAdapterByGpuPreference`). `src/render/d3d12_layer.cpp` stands between: it offers the calls of Direct3D 11 the program is written with and
   does the work of a driver itself (memory rooms, uploads, barriers, pipeline states, descriptors). Ray traced shadows use the same device and queue. `TTPF_DX12_DEBUG=1` writes
   a log to `%TEMP%/leonidawalker_dx12.txt`. If Direct3D 12 does not start, or with `--dx11`, the system's Direct3D 11 draws, without ray traced shadows.
 - "RT shadows" (DXR 1.1): each loaded model gets a bottom-level structure built from its positions (cut-out, decal and
   placeholder parts left out, decided from their decoded textures); the entities chosen by the LOD rule within 1.5 km
   (off screen too, small far ones left out) form the top level, rebuilt only when that set changes. A compute shader
-  (`src/rt_shadow.hlsl`, compiled by `dxc` from the Windows SDK at build time) traces one ray per pixel towards the sun
+  (`src/shaders/rt/rt_shadow.hlsl`, compiled by `dxc` from the Windows SDK at build time) traces one ray per pixel towards the sun
   from the depth buffer and removes the direct sunlight the raster pass wrote to a second target.
 - The depth a ray starts from is the first sample's, so its place in the pixel is used (`GetSamplePosition`): taken for the pixel's middle,
-  flat ground far away lay 0.1 m under itself and turned black. Blended strips and decals cast no shadow.
+  flat ground far away lay 0.1 m under itself and turned black.
+- **Shadows of what is cut out** (leaves, fences, nets, grilles; after `CS_TraceShadowRays_Full_457a0336`, where the ray tests the texture's alpha): the ray reads the alpha from masks of 256 x 256 (up to 640, 56 MB) and the
+  triangles' coordinates (96 MB). Stand-ins: the game sends rays to changing points of the sun and evens them out over its frames, here one ray takes the mean alpha over the sun's width (0.0093 rad, the real sun's; the game's cone
+  was not read) and lets the rest through; the game's threshold per part is not known. `TTPF_RT_CUTS=0`: none.
+- Blended strips and decals cast no shadow.
   Testing aid: `TTPF_RT_WHO=<file>` paints what blocks the sun: number (red + 256 green) of the line in the file, blue = metres x 10.
 - The game's own ray tracing structures (`core_bvh4/<archive>/<model>`, one per drawable) are not used: they are in the
   console's compressed form, which `XboxBvhBuilder.dll` expands on the console only. Building from the meshes gives
@@ -281,7 +285,7 @@ Test options: `--rpf9-open PATH`, `--rpf9-tab info|hex|decoded|textures|3d`, `--
 
 ### Sky, sun, haze and time of day
 
-`tools/python_reference/openvi_timecycle.py` reads the game's timecycle, `src/sky.cpp` turns it into light, the shaders in `src/world_view.cpp` use it (cbuffer A,
+`tools/python_reference/openvi_timecycle.py` reads the game's timecycle, `src/render/sky.cpp` turns it into light, the shaders in `src/shaders/world` use it (cbuffer A,
 texture t28). The toolbar has a time slider and the weathers; the other settings are in the right panel's Options tab, numbers and the clicked object in its Info tab.
 
 - **Data:** `common/data/timecycle/w_*.xml` (region GLOBAL, 13 hours a day), hours and easing from `levels/americas/time.xml`.
@@ -305,7 +309,7 @@ texture t28). The toolbar has a time slider and the weathers; the other settings
   `tools/shots/shots.sh` renders the eight test cameras.
 
 ### Clouds
-`src/clouds.cpp`, after the game's compute shaders `CS_CloudDensityField`, `CS_CloudMultiScatteringCache`, `CS_DensityShadowMap` and `CS_Gather`; numbers from its
+`src/render/clouds.cpp`, after the game's compute shaders `CS_CloudDensityField`, `CS_CloudMultiScatteringCache`, `CS_DensityShadowMap` and `CS_Gather`; numbers from its
 `sts_config.xml` (`common/#62dea639e835bf6a`), textures from `textures/textures/graphics/graphics`. None of it is encrypted.
 
 - **Shape:** each weather names two 256 x 256 maps (`weather.xml`, `CloudMapA/B`) that say over 32 km, repeated, how much nimbus, cumulus, stratus and alto there is. A profile
@@ -313,7 +317,11 @@ texture t28). The toolbar has a time slider and the weathers; the other settings
 - **Light:** a march of 4 to 8 steps towards the sun, the phase function of 5 micrometre droplets (Jendersie and d'Eon 2023), and light scattered often from a 3D cache filled in
   8 directions, a few slices a frame. The sky's light on the ground, reflections and exposure follow the clouds (a small panorama, read back).
 - **Shadow:** 1024 x 1024 over the same 32 km; strength `local_atmosphere_cloud_shadow_alpha`. Thin clouds shade little: that is the game's `LightingDensityScale`.
-- **Picture:** half resolution, joined with the frames before. About 4 ms on an RTX 4070 Laptop at 2560 x 1440. Drift by the weather's wind, stopped with `TTPF_TIME`; `TTPF_CLOUDS=0` leaves them out.
+- **Picture:** half resolution, joined with the frames before. About 4 ms on an RTX 4070 Laptop at 2560 x 1440. Drift by the weather's wind, stopped with `TTPF_TIME` (`TTPF_CLOUD_AGE`: seconds it has blown already);
+  steps grow in thin veils and after the first 160 of 400, so that a ray never ends before it is through (with 220 fixed ones, a veil near the camera hid the clouds behind it); `TTPF_CLOUDS=0` leaves them out.
+- **Thin things in front of clouds** (after `CS_ApplyCombinedDeferred_1e5750b4`): of the four half-resolution neighbours only those count whose distance fits the surface's (|z low - z| / z low < 0.25); if none does, up to four
+  of nine points around it. The game then falls back on its haze volume; here a cloud that lies behind is left out. Pixels whose samples differ by more than 10 % in distance are done sample by sample (`PsEdge`).
+  Before, a fence's wires vanished in front of a cloud.
 - **Films:** `TTPF_FILM=12` with `--shots` takes each camera of the list as the next picture of a film of 12 a second, without text; time stands still while something loads.
 - **Stand-ins:** the size of the cache (128 x 128 x 32), step lengths, the wind's speed (the middle of the weather's range) and that the planet curves away under the camera.
 - **Cirrus** (`Cirrus`, after `ps_sky_paraboloid_reflection`): one picture (`0x9c2b9948`) seen on a sphere 8 km up: red and green are two kinds of shapes, blue says which of them is
@@ -333,7 +341,7 @@ of them in rooms, and 172,233 bulbs. Without that file the map opens first and t
   variant (`0x11867b6f`) or brings its own lights. A light (`0xf54b227b`): position, direction, colour, candela, falloff, cone, tube length, hours,
   and up to 8 planes that keep its light in its room. Field names are in the script.
 - **Bulbs**: a light names its bulb model (`le_streetlight_led_corn_01` ...) with offset, turn and scale; z runs along the light's direction, x along its tangent.
-- **Lighting** (`src/lamps.cpp`, `LampLight` in `world_view.cpp`): the formula of `CS_lightAtlas_Sprite`: (1 - (d/r)^4)^2 / d^2, the spot's edge t (t - t^2 + t^4 (3 - 2 t^2)),
+- **Lighting** (`src/render/lamps.cpp`, `LampLight` in `src/shaders/world/lamps.hlsl`): the formula of `CS_lightAtlas_Sprite`: (1 - (d/r)^4)^2 / d^2, the spot's edge t (t - t^2 + t^4 (3 - 2 t^2)),
   tubes as the nearest point of their line. Up to 2,048 lamps a frame, sorted into 32 x 18 x 24 cells of the view.
 - **Shining surfaces** (`standard_emissive*`, `signs_emissive`; a shader's hash is joaat of its name): (map x colour x second vertex colour)^power x cd/m2,
   a second strength by day. The vertex colour (`COLOR1`) lights only the tubes of a neon sign, or tells the rooms behind a shop window apart; about a third of the materials use it.
@@ -368,7 +376,7 @@ written into the program), random group (6 - 11), kind of glass (12 - 14), colou
   (nearly all of them carry the number 0, no group) are always lit, in the game too: a number that is not in the table gets strength 1 and the window's own colour (`0x1df0b0`, `0x4da33f0`).
 - Light: picture^1.3 x colour x strength x 5 (`windowemissives.additiveQuadIntensityMultiplier`) x what the glass lets through. Lifted off the wall by 0.004 to 1 m, by the level of detail. 0.24 ms. Drawn from 100 m before `reach[2]` of its group on
   (about 1,000 m). A very far one grows by clamp(depth of its middle / (picture height x cot(fov / 2)), 1, 4). `TTPF_WINDOWS=0`: no lit windows, `1`: flat ones everywhere and no rooms.
-- **Rooms behind the glass** (`RoomBehind` in `src/world_view.cpp`, after `standard_interior`, `standard_2lyr_interior`, `.._pxm_interior`, `.._curved_interior`): nearer than that a window
+- **Rooms behind the glass** (`RoomBehind` in `src/shaders/world/rooms.hlsl`, after `standard_interior`, `standard_2lyr_interior`, `.._pxm_interior`, `.._curved_interior`): nearer than that a window
   shows a room with depth that is not modelled. The view ray goes on into a box whose width, height, depth and place come with the vertices (`colour2`, `texcoord2`, `texcoord3`, tangent; `mode` 0:
   from the constants) and is split into rooms side by side. What it meets is looked up in two cubes, colours (BC1) and light (BC6H), turned by quarter turns; between glass and back wall
   stands a sheet of furniture (one of four pictures and their mirrors). Then: glass that swallows light, curtains (alpha of the base picture), light x 5 x the group's light at this hour. The window
@@ -380,7 +388,7 @@ written into the program), random group (6 - 11), kind of glass (12 - 14), colou
 
 ### The finished picture
 
-`src/grade.h` and the last pass of `src/bloom.cpp`, from `PS_Composite` and the code that fills its constants. Up to there the picture is light, exposed, in 16 bit
+`src/shaders/grade.hlsl` and the last pass of `src/render/bloom.cpp`, from `PS_Composite` and the code that fills its constants. Up to there the picture is light, exposed, in 16 bit
 numbers; then come, in this order: the samples of a pixel become one, ray traced shadows, bloom, gradient, the exposure of each place, tone curve, a noise of one step of 256.
 How the game's frames join samples was not found: here a sample counts less the brighter it is (a stand-in), so that a lamp in a corner of a pixel is not all of it.
 
@@ -393,7 +401,7 @@ How the game's frames join samples was not found: here a sample counts less the 
   (`color_temperature_target`) only feeds the white balance with share 0, and the tables `Weather_LUT_T._H.` are named in the program but not in
   `lutpostfx_hdr`. The vignette is white in every weather (the default is black); how white is laid over the picture was not followed to the end, it is left out.
 - The sky is a little green about 6:30 to 7:30: the game colours the sun of the sky yellow then (`sky_scattering_sun_col` 1, 0.89, 0.57).
-- **Bloom** (`src/bloom.cpp`; `PS_DownSampleBloomFilter`, `PS_UpSampleBloomFilterBlend`): the picture is halved eight times (13 taps), then blended back up
+- **Bloom** (`src/render/bloom.cpp`; `PS_DownSampleBloomFilter`, `PS_UpSampleBloomFilterBlend`): the picture is halved eight times (13 taps), then blended back up
   (9 taps), so that the half size picture is the mean of all eight, weighted by `bloom.airy.weight2` .. `weight256` in `visualsettings.dat`. `postfx_intensity_bloom`
   (0.15) of it is added after the gradient, before the tone curve. The luminance filter is 0 in every weather and left out; so is the noise the game moves its lookup by.
   About 0.4 ms of GPU time at 2184 x 1392.
@@ -410,7 +418,7 @@ How the game's frames join samples was not found: here a sample counts less the 
   game's unit. `TTPF_LOCAL=0` leaves it out. The bilateral grid of the game (`postfx_local_exposure_enabled`) is off in every weather.
 
 ### Rain
-`src/rain.cpp` (drops), `Soak` / `Rings` / `PastMirror` in `src/world_view.cpp` (wet ground), `DrawRoofs` (what the drops land on).
+`src/render/rain.cpp` (drops), `Soak` / `Rings` / `PastMirror` in `src/shaders/world/wet_ground.hlsl` (wet ground), `DrawRoofs` in `src/render/weather_draw.cpp` (what the drops land on).
 - **Which weathers:** those with a `Rain` value in `weather.xml`, and those the game never uses without a rain modifier (the tropical storm: heavy rain). How heavy:
   `gpu_fx_heaviness`, set by the weather's own `Rain_Heaviness` (shower 0.2, rain 0.4, thunderstorm 0.6, hurricane 1). Drizzle has 0: wet ground, no drops.
 - **Drops:** numbers of `data/data/weatherparticles` (item `e947723d`), written into `rain.cpp` because the file is encrypted. Up to 30 drops a millisecond, 16384 at once, strewn
@@ -427,7 +435,7 @@ How the game's frames join samples was not found: here a sample counts less the 
 
 ### Ambient occlusion
 
-`src/ao.cpp`, after `CS_ScreenSpaceBentCones` and the part of `CS_FinalGather` that uses it. The numbers are `gi.bent_cones.*` in `visualsettings.dat`.
+`src/render/ao.cpp`, after `CS_ScreenSpaceBentCones` and the part of `CS_FinalGather` that uses it. The numbers are `gi.bent_cones.*` in `visualsettings.dat`.
 
 - For every pixel the depth is searched along two lines at right angles, two samples to each side. The reach is a part of the screen's height (`falloff` 0.03), at most
   64 pixels near by. What is much nearer or farther than the pixel counts less (`thin_occluder_compensation`). What stays open is a cone: its middle direction times its width.
@@ -517,7 +525,7 @@ There is no folder of its own for it. A map file (type 73) that only a script lo
 1,616 groups in 8,240 of the 166,070 map files, 1,590 of them with something to draw; 88 names are known. They hold ships, races, events and the states of a place (`ds_08_druglab_intact` / `_burnt`).
 - Rooms have the same in small: sets of entities, of which each placed interior names those that are on (`0x53df8649`); the rest, 1.47 million entities, waits for a script.
 - `native_all.groups` tells which entities, instances, grass batches, lamps, far lamps, windows, effects, bulbs and rooms belong to which group (spans), `native_all.sets` holds the sets that are off.
-- **What a new game starts with** (`ReadStates` in `src/world_index.cpp`): the 64 bit name of a map file's group is `0x65876a4d`. The game's layers ("gameshapes") are listed in 69 `layermanifest` files:
+- **What a new game starts with** (`ReadStates` in `src/world/world_index.cpp`): the 64 bit name of a map file's group is `0x65876a4d`. The game's layers ("gameshapes") are listed in 69 `layermanifest` files:
   name, file, and `0xb012deba`, whether the layer loads by itself (250 of 1,561). In a layer's files (PSO) lie places with states: `0x957aa8ce` is the default one, `0x4fbf409b` all of them, and a state's
   parts load and drop groups: `0x3984b82e` (`0x26995cf4` / `0xc8bd754a`), `0x568d1e9f` (`0x8105b9f3` / `0x67f6a736`), and with sets the place names in `0x3bb67467`: `0x27070e82` (`0x2072e786` / `0xdd22aea5`),
   `0x5d2e40e0` (loads one), `0xc653ed59` (only those in its list). A shop (`0x2c8f8f2`) has two: open (`0x35640cab`) and its shutters down (`0xaf91674e`). The names agree: `.._notburned`, `.._unvandalised`
@@ -542,8 +550,8 @@ are loaded at 128 texels (r and g only); lit by the vehicle props' reflection co
   give the pillow another preset (`461c3a6a`); not done.
 - Not from the game: what the metal mirrors. Outdoors a sky over grey ground, in interiors a light ceiling, walls and a dark floor.
   Without the game's probes and its shading of corners, matt dark surfaces come out a little paler than they should.
-- Left out: how much dirt dulls a surface (only its metal goes), the dimming of near-black colours, roughness from fine normal detail.
-- Not done: gloss of terrain layers and decals.
+- What dirt does to the gloss: `dirtHow`, see MATERIAL_GAPS.md. Left out: the dimming of near-black colours, roughness from fine normal detail.
+- Terrain layers and decals have their gloss too: "Gloss of the ground and of decals" in MATERIAL_GAPS.md.
 - Texture budget at most 3712 / 4480 MB; in practice less, see "Speed".
 
 ### Packed normals
@@ -579,7 +587,7 @@ The viewer:
   (`atlas::SetPriority(distance, pixels)`, four times its pixels, at most 1024). One with an alpha channel in use starts at
   512 px, as small mips blur cut-outs into half transparency. Up to 8 decode threads; uploads stop after 5 ms or 12 MB a frame.
 - A model is drawn once all its colour textures are there in some size (fail-safe: after 30 s anyway).
-- The texture budget follows what Windows grants (`Room()` in `src/atlas.cpp`), the whole card staying under 7.4 GB. Over it the
+- The texture budget follows what Windows grants (`Room()` in `src/render/atlas.cpp`), the whole card staying under 7.4 GB. Over it the
   longest unused textures go first, and those now farther away are taken again smaller.
 - Start-up: the map is put together on threads, loader processes start on threads, compiled shaders are kept in `shader_cache/`
   (named by a hash of their source; safe to delete).
@@ -618,7 +626,7 @@ Testing aids: `TTPF_PERF=<file>` ms per stage (CPU/GPU) every 60 frames, `TTPF_Q
 Byte 0x39 of a material's record says how the game draws it: 0 solid, 1 see-through, 2 decal, 3 cut out, 6 water; + 0x80 for plants (0x3C: 1 << class, 0x3D: 0xFF). In 377,000 parts it agrees with
 what the shaders' own switches say of decals and cut-outs. It is per part: the same shader comes solid and cut out. Class 0 is drawn solid and casts a shadow whatever its texture's alpha, and class 3 is
 never blended. Before, the texture's alpha alone decided (below): the panes of `sb_15_structure1` were blended, and as the tower is hollow the sky showed through the openings of its far side.
-The rule below is left for classes 1 and 6 and for parts without a class. Parts of class 3 are still cut at a fixed alpha unless their shader is known to dither.
+The rule below is left for classes 1 and 6 and for parts without a class. Parts of class 3 are dithered by their alpha ("Edges of what is cut out" in MATERIAL_GAPS.md).
 
 ### Soft alpha
 
@@ -675,7 +683,7 @@ stay soft.
   h = material map blue remapped `1bceea11`..`aed6191d`; texture alpha ignored while `8f8e1d68` is 1. Paint: `1caef69a`,
   `db26e4de`, `40d6ccd6`, `236b91ca`.
 - Dirt overlay: as before, plus its UV scale / offset. Cut-outs: dithered by alpha.
-- Not done: the roughness decals add to the ground below.
+- The roughness of decals: "Gloss of the ground and of decals" in MATERIAL_GAPS.md.
 - Finding a shader's code: match it by the constant offsets it reads. The record lists (`rec()`) point at wrong shaders for several families.
 
 ### Model viewer
@@ -691,7 +699,7 @@ stand-ins, and for signs the texts the map puts on the model or your own text. T
 
 ### Clothes
 
-`src/clothes_data.cpp` reads, `src/clothes.cpp` dresses, draws and saves. Command line: `--clothes [lucia|jason|<kit file>]`,
+`src/characters/clothes_data.cpp` reads, `src/characters/clothes.cpp` dresses, draws and saves. Command line: `--clothes [lucia|jason|<kit file>]`,
 `--clothes-outfit <n>`, `--clothes-wear <model>[#colour],...` (for hair the colour's name, e.g. `#Blonde_Golden_000`), `--clothes-cam yaw,pitch,distance,x,y,z`, `--clothes-save <file.glb>`.
 
 - **Kits** (`character_kits_streamed`, version 113, 2,715 files): a garment, head or hair with its category, cloth, palette and
@@ -703,7 +711,7 @@ stand-ins, and for signs the texts the map puts on the model or your own text. T
 - **Tints:** a colour map can be coded: green is the place in a row of 256 colours, red and blue blend between three such rows (the kit's bytes, 255:
   none): `lerp(lerp(P(g, t0), P(g, t1), r), P(g, t2), b)`, from `PS_DeferredPedTextured_*_Tint`. The tables (64 x 256, sRGB) are in the
   dictionary `textures/textures/graphics/graphics` under the kit's palette hash; a kit without one has its parent's.
-- **Bones** (`src/rig.cpp`): the skeleton of grown people is in `metaped_fragments/ambient_malebody` and `ambient_femalebody` (560 and 596 bones). A garment has
+- **Bones** (`src/characters/rig.cpp`): the skeleton of grown people is in `metaped_fragments/ambient_malebody` and `ambient_femalebody` (560 and 596 bones). A garment has
   more of its own: one skeleton at drawable +0x18, others in the list at +0xA0 (count: u16 at +0x9C). A bone's record (80 bytes) has its
   hash at +0x1C, the bone of the main skeleton it hangs on at +0x2C, its name at +0x30. The vertices point into the model's list of
   bone hashes (model +0x28, count +0x14): slots 20 and 21 (lowest 12 bits), weights in 16 and 17.
@@ -717,7 +725,7 @@ stand-ins, and for signs the texts the map puts on the model or your own text. T
   weights a vertex. Strands take the weights of the nearest vertex of the head. About 2 % of the garments name a few bones no file here
   has: their weight goes to the vertex' other bones, or to the nearest `SKEL_` bone.
 
-- **Hair** (`src/hair.cpp`; hair, beards, brows, lashes) is strands. `characters_secondary_motion_asset_map` (version 110) lists the strand
+- **Hair** (`src/characters/hair.cpp`; hair, beards, brows, lashes) is strands. `characters_secondary_motion_asset_map` (version 110) lists the strand
   files of a model (`characters_secondary_motion/#<hash>`, version 88). A file has a small mesh of the scalp, a guide line per vertex
   (up to 64 points) and what the shaders need to grow the rest; its layout was read from the game's compute shaders. Strands stand
   alone (evenly in a triangle, their guide mixed from its three) or in locks (a disc around the lock's line, narrowing to the tip). Then
@@ -782,8 +790,8 @@ Building, prop, kerb and road-decal materials, read from the compiled shaders (`
 
 - Each layer, the mask and the dirt have their own UV set: `3f4b6d62` layer 0, `7346b832` layer 1, `f50070cc` mask
   (1 = texcoord0, 2 = texcoord1); dirt is always texcoord1 with its own scale and offset.
-- Weight of layer 1: `x = sat(colour1.r * (1 + m))`, `m = dot(mask, 59eb15c5)`; sharpened by `cbc6c5b3` squared. Zero
-  where the layer 1 texture has alpha 0.
+- Weight of layer 1: `x = sat(colour1.r * (1 + m))`, `m = dot(mask, 59eb15c5)`; sharpened by `cbc6c5b3` squared, times the
+  alpha of the layer 1 texture while `d6de9e14` is 0 (see MATERIAL_GAPS.md, "Edges of what is cut out").
 - Palette: entry colour0.b or colour1.a per layer, amount `52d8a564` / `6f07eed1`, held back by the material maps' alpha.
 - Dirt by colour0.a. Colours are mixed in linear space.
 - Every `standard_2lyr*decal*` shader is blended: alpha = layer 0 alpha -> layer 1 alpha by the same weight. Drawn opaque,
@@ -882,7 +890,7 @@ Building, prop, kerb and road-decal materials, read from the compiled shaders (`
   light from there, not the scene.
   Shaders were matched by where their constant
   loads start (vertex and mesh shaders start at `0xBFA0....`).
-- **Particles** (`src/effects.cpp`, `kParticleHlsl` in `world_view.cpp`; checkbox Particles): so far `ent_amb_fountain_shower` and `ent_amb_fountain_splash`
+- **Particles** (`src/render/effects.cpp`, `src/shaders/particle.hlsl`; checkbox Particles): so far `ent_amb_fountain_shower` and `ent_amb_fountain_splash`
   (545 in the map); another effect is drawn once its name is in `kKnown` (and `kVersion` of the index raised), as long as it uses the behaviours below.
   - Where: archetypes and entities have extension `89ae90e2`, list `69dfc05e`: `d8950703` place, `52d24328` turn, `727cee59` name, `6bbceb55` the surface it comes from
     (drawable + 0xD0: triangles and the running share of their area), `6f8c8277` parameters. In `native_all.effects`.

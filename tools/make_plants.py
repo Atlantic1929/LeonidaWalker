@@ -4,7 +4,7 @@ usage: python make_plants.py TABLE OUT_FILE
 
 TABLE is the member data/data/metadata/impostertiledtextureinfo, opened with OpenVI (it is encrypted in the archives). Kept for every
 plant: the 64-bit hash of its name, centre, radius, up axis and the numbers of its three textures. No pictures, no keys.
-Run it again when the game has been updated. Layout: "LWP1", u32 count, then 52 bytes each (u64, 4 f32, u32, 3 u64); src/special.cpp.
+Run it again when the game has been updated. Layout: "LWP1", u32 count, then 52 bytes each (u64, 4 f32, u32, 3 u64); src/materials/special.cpp.
 """
 import struct
 import sys

@@ -5,7 +5,7 @@ usage: python make_places.py GAME_FOLDER OUT_FILE [TABLES_FOLDER]
 Reads the tables that OpenVI makes (tools/make_tables.py) and keeps, for every file: the 64-bit hash of its name, place, sizes and
 type. Nothing of the files themselves, no keys, and of the encrypted ones only that they are. Goes with one version of the game:
 an archive is known by a checksum of its first 64 bytes. Run it again when the game has been updated. Needs numpy.
-Layout: src/places.cpp.
+Layout: src/world/places.cpp.
 """
 import os
 import struct

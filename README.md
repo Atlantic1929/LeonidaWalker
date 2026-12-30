@@ -81,7 +81,7 @@ it is not connected to CodeWalker and uses none of its code.
 - **Light:** time of day, weather, volumetric clouds with their shadows and the light of the city on them, cirrus, rain with wet ground and puddles, haze and exposure from the game's own data, street and room lamps, the city's lights from miles away and mirrored in the water, windows that are lit and go dark by the game's own timetable, ray traced sun shadows (DXR 1.1).
 - **States of places:** the map starts as a new game does. The tab **Places** puts some 500 places into any state the game's scripts have for them: a tower standing or fallen, a shop open
   or with its shutters down, a building site at another stage.
-- **Materials:** drawn by the rules of the game's materials: terrain and road blends, layered paint, decals, metal and gloss, vehicle paint and wear, foliage.
+- **Materials:** drawn by the rules of the game's materials: terrain and road blends, relief, ground raised by its height maps, depth in paving and brick (parallax), layered paint, decals, metal and gloss, light through grass and cloth, vehicle paint and wear, foliage.
 - **Model:** one model on its own, by name or by right-clicking it in the world. OBJ export.
 - **Clothes:** the game's characters and everything there is to wear, in pictures beside them. Put it on, choose the colour from pictures, shave or dye the hair, and save a
   piece or the whole outfit as a GLB model with its textures and the game's skeleton.
@@ -143,8 +143,8 @@ If it stutters, switch off **RT shadows** and close other programs that use vide
 
 ## More
 
-[docs/TECHNICAL.md](docs/TECHNICAL.md) has the file formats, material rules, what is still a stand-in, and the testing options. Some comments in the source are
-in Turkish.
+[docs/TECHNICAL.md](docs/TECHNICAL.md) has the file formats, material rules, what is still a stand-in, and the testing options;
+[docs/CODE_MAP.md](docs/CODE_MAP.md) says where in the source what is.
 
 ## Contributing
 

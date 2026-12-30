@@ -5,7 +5,7 @@ usage: python make_weathermaps.py TABLE OUT_FILE
 TABLE is the member data/data/weathermaps, opened with OpenVI (it is encrypted in the archives; the masks themselves are not). Kept for
 every map: the hashes of its name, its texture and its four channels' names, what a channel's darkest and brightest value stand for, the
 box it covers in metres and the value outside. No pictures, no keys. Run it again when the game has been updated.
-Layout: "LWW1", u32 count, then 88 bytes each (6 u32, 4 f32 low, 4 f32 high, 2 f32 from, 2 f32 to, 4 f32 outside); src/timecycle_files.cpp.
+Layout: "LWW1", u32 count, then 88 bytes each (6 u32, 4 f32 low, 4 f32 high, 2 f32 from, 2 f32 to, 4 f32 outside); src/formats/timecycle_files.cpp.
 """
 import struct
 import sys

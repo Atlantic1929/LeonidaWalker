@@ -15,7 +15,7 @@ Found a bug, or something that does not look like it does in the game? Help is w
 The camera is the text at the top left of the world view, such as `--world-cam -744,-1165,11,355,-46`: starting the program with it brings anyone to the same place.
 
 How things look is taken from the game's own data and shaders where possible. If something is a guess, say so in the pull request;
-[docs/TECHNICAL.md](docs/TECHNICAL.md) lists what is known and what is still a stand-in.
+[docs/TECHNICAL.md](docs/TECHNICAL.md) lists what is known and what is still a stand-in; [docs/CODE_MAP.md](docs/CODE_MAP.md) says where in the source to look.
 
 GitHub builds every pull request by itself and starts the result once, without the game; the finished program lies with the run, under "Artifacts".
 

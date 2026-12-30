@@ -11,7 +11,7 @@ Layout: "LWH2", u32 colours, u32 presets, u32 materials, u32 material presets, u
 u32 hash, 4 u16 colours (of the four kinds of strand), u16 how the average is used, u16 0; a material: u32 hash, f32 thickness (m), 16 u8
 thickness, 16 u8 roughness, 16 u8 translucency; a material preset: u32 hash, 4 u16 materials, u8 fresnel, 3 u8 0; a map (how long
 strands are, or of which kind, by their place on the head): u32 hash of its preset, u32 0 length or 1 kind, u64 its texture; then the names of
-the colour presets and of the maps, each ended by a zero. src/hair.cpp reads it.
+the colour presets and of the maps, each ended by a zero. src/characters/hair.cpp reads it.
 """
 import os
 import struct

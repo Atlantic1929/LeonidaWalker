@@ -330,7 +330,7 @@ def shader_constants(res, drawable, model, geometry, names, kind='f'):
 
 
 def terrain_constants(k):
-    """The 64 floats the viewer's terrain shader takes (cbuffer T in world_view.cpp) from shader_constants()."""
+    """The 64 floats the viewer's terrain shader takes (cbuffer T in src/shaders/world/inputs.hlsl) from shader_constants()."""
     def four(name, default):
         v = k.get(name, ())
         return [float(x) if np.isfinite(x) else default for x in v] if len(v) == 4 else [default] * 4
@@ -381,7 +381,7 @@ def detail_constants(res, drawable, model, geometry, terrain, layers=2):
 
 
 def two_layer_constants(k, dirt):
-    """The 32 floats of a two-layer material (cbuffer T in world_view.cpp, struct names there) from its constants by
+    """The 32 floats of a two-layer material (cbuffer T in src/shaders/world/inputs.hlsl, struct names there) from its constants by
     hash, or None when the material lacks the ones that make the rule (vehicle paint, for one)."""
     if any(TWO_LAYER[n] not in k for n in ('set0', 'set1', 'setmask', 'channels', 'softness')):
         return None
@@ -397,7 +397,7 @@ def two_layer_constants(k, dirt):
 
 
 def layered_constants(k, first, count):
-    """32 more floats for a material of `count` (3 or 4) layers: the second half of the same cbuffer (ml* in world_view.cpp)."""
+    """32 more floats for a material of `count` (3 or 4) layers: the second half of the same cbuffer (ml* in src/shaders/world/inputs.hlsl)."""
     out = []
     for names in MORE_LAYERS:
         def get(name, *default):
