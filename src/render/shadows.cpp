@@ -1,6 +1,7 @@
 // Ray traced sun shadows (rt_shadow.cpp)
 #include "shot.h"
 #include <fstream>
+#include <unordered_map>
 #include "rt_shadow.h"
 
 // Models waiting for their structure: once their diffuse textures are decoded (or after ~4 s), parts that are
@@ -14,6 +15,12 @@ void WorldView::PrepareRt() {
         if (!m.rtPending || m.state != WorldModel::Loaded) continue;           // evicted meanwhile
         if (checked++ > 64) { rtPending_[k++] = mi; continue; }
         bool waiting = false;
+        if (m.imposter && m.subs.size() && m.subs[0].imposter) {      // a plant far away: seen by the sun as by the camera, through its pictures
+            const auto& s = m.subs[0]; static std::unordered_map<uint64_t, float> wides; bool failed = false; float wide = 1; std::vector<uint8_t> a;
+            if (rt::HasPlant(s.diffuse)) wide = wides[s.diffuse]; else if (!atlas::PlantMask(s.diffuse, &a, &wide, &failed) && !failed) { rtPending_[k++] = mi; continue; }
+            if (!failed) { wides[s.diffuse] = wide; m.rt = rt::AddPlant(s.diffuse, a.empty() ? nullptr : &a, wide, s.one, s.one[3], (int)(s.one[4] + 0.5f)); atlas::DropMask(s.diffuse); }
+            m.rtPending = false; std::vector<float>().swap(m.rtUv); m.rtPos.clear(); m.rtPos.shrink_to_fit(); m.rtIdx.clear(); m.rtIdx.shrink_to_fit(); continue;
+        }
         std::vector<uint32_t> idx; std::vector<rt::Cut> cuts; static const bool kCuts = !(getenv("TTPF_RT_CUTS") && atoi(getenv("TTPF_RT_CUTS")) == 0);      // testing aid
         for (auto& s : m.subs) {
             bool use = true; if (s.level) continue;
@@ -59,9 +66,9 @@ void WorldView::TraceShadows(Shot& shot) {
             ctx->RSSetViewports(1, &shot.viewport); ctx->RSSetState((ID3D11RasterizerState*)rsSolid_); ctx->OMSetBlendState(nullptr, blend, 0xffffffff);
             ctx->IASetInputLayout(nullptr); ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
             ctx->VSSetShader((ID3D11VertexShader*)skyVs_, nullptr, 0); ctx->PSSetShader((ID3D11PixelShader*)rtDepthPs_, nullptr, 0);
-            ctx->PSSetShaderResources(16, 1, (ID3D11ShaderResourceView**)&rtDepthSrv_);
+            ID3D11ShaderResourceView* in[2] = {(ID3D11ShaderResourceView*)rtDepthSrv_, (ID3D11ShaderResourceView*)wideSrv_[1]}; ctx->PSSetShaderResources(16, 2, in);
             ctx->Draw(3, 0);
-            ID3D11ShaderResourceView* off = nullptr; ctx->PSSetShaderResources(16, 1, &off);
+            ID3D11ShaderResourceView* off[2] = {}; ctx->PSSetShaderResources(16, 2, off);
             ctx->OMSetRenderTargets(1, &shot.oldRtv, shot.oldDsv);
         }
         std::vector<rt::Instance> ri;

@@ -58,7 +58,6 @@ void PartMaker::TwoLayers() {
         std::vector<uint64_t> a, b; for (auto& t : MORE_TEXTURES) { a.push_back(id(t[0])); a.push_back(id(t[1])); b.push_back(id(t[3])); }
         part.set("mats", Hexes(a)); part.set("matmaps", Hexes(b)); Add(two, LayeredConstants(s, own[0], own[1], count));
     }
-    if ((shader == EDGE_BLEND || shader == WET_PATCH) && minAlpha(*colour0) < 0.98f) { part.set("valpha", Yes(true)); part.set("fade", Yes(true)); two[3] = 0; }     // a strip that fades out, not dirt
     if (In(shader, TWO_LAYER_DECALS)) part.set("adecal", Yes(true));
     part.set("twolayer", Nums(two));
 }

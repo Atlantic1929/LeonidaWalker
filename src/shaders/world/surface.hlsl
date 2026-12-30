@@ -114,7 +114,7 @@ PO ps(VO i) {
         }
         if (tlHasDirt > 0.5) {
             float4 g = tex3.Sample(smp, ScaledUV(i.uv1, tlDirtScale) + tlDirtOffset);
-            float a = g.a * i.vt.a;
+            float a = g.a * (params.y > 3.5 ? i.vx.x : i.vt.a);      // a decal's colour0.a is its opacity, its dirt goes by colour1.g
             [branch] if (dirtHow.z != 0 && (f16 & 6) == 6) {
                 const float high = lerp(bnoise.Sample(smp, tl0).b, ttex.Sample(smp, tl1).b, saturate(tlw)); a *= smoothstep(0, 1, saturate((high - (dirtHow.z < 0 ? 1 : 0)) / dirtHow.z));
             }
@@ -128,7 +128,7 @@ PO ps(VO i) {
             c = lerp(c, d, k);
         }
         base = pow(max(c, 0), 1 / 2.2);
-        if (params.y > 3.5) { alpha = lerp(p0.a, p1.a, tlw) * op; clip(alpha - 0.01 * op); }        // layered decal
+        if (params.y > 3.5) { alpha = lerp(p0.a, p1.a, saturate(tlw)) * i.vt.a * op; clip(alpha - 0.01 * op); }        // layered decal
 #if !SOLID
         else if (cutout > 0 && params.y > 0.5 && params.y < 1.5) {      // cut out: as with one texture, but as hard far away as close up
             alpha = lerp(p0.a, p1.a, saturate(tlw)); float w = max(1 - shineHow.z, 1e-4), lo = saturate(0.5 - w), hi = saturate(0.5 + w);
@@ -259,6 +259,7 @@ PO ps(VO i) {
             if (shineHow.w > 1.5) g = lerp(g, gloss1.Sample(smp, i.uv1).rgb, saturate(i.wt.r));
             glancing = 2 * g.b - 1; g = float3(0, 1 - g.g, 0);
         }
+        if (leaf) { leafThin = 1 - g.r; g.r = 0; }
         g.r = saturate(g.r - dirtHow.y * dirty); dull = dirtHow.x * dirty;
         shine.colour = Lin(base); shine.metal = g.r; shine.rough = g.g; shine.shade = 1; shine.coatRough = 0.5;
         base = pow(max(shine.colour * (1 - g.r), 0), 1 / 2.2);
@@ -278,7 +279,7 @@ PO ps(VO i) {
         if (i.vx.w > 0.25) { const float2 a = normalize(i.vx.yz * 2 - 1 + 1e-5); const float h = i.vx.w < 0.75 ? -1 : 1; turn = float2x2(a.x, a.y * hand, -a.y * h, a.x * h * hand); }
         float3 m;
         if (tlw >= 0) {                            // two-layer material: blended like its colours, less colour1.g
-            float k = max(0, tlw - i.vx.x);
+            float k = params.y > 3.5 ? tlw : max(0, tlw - i.vx.x);
             m = Lying(nrm0.Sample(smp, tl0).rgb, tlSet0, turn);
             float3 dk = lerp(LyingDetail(d0, tlSet0, turn), LyingDetail(d1, tlSet1, turn), saturate(k));
             if (sun.w > 1.5) m = lerp(m, Lying(nrm1.Sample(smp, tl1).rgb, tlSet1, turn), saturate(k));
@@ -308,7 +309,7 @@ PO ps(VO i) {
             float k = saturate(alpha / max(op, 1e-3)) * relief;
             m = lerp(float3(0, 0, 1), m, k);
         }
-        n = normalize(t * m.x + b * m.y + n * m.z);
+        n = normalize(t * m.x + b * m.y + (leafAway ? -n : n) * m.z);
         if (params.w < -0.5) {                     // the light with and without it, halved: multiplied in as 2 x source x picture
             float3 S = SunDir(); float3 n1 = n0; if (!Studio() && dot(n1, cam.xyz - i.w) < 0) { n = -n; n1 = -n1; }
             float a = Studio() ? abs(dot(n, S)) : saturate(dot(n, S)), b0 = Studio() ? abs(dot(n1, S)) : saturate(dot(n1, S)), h = Hemi(n), h0 = Hemi(n1);
@@ -324,16 +325,17 @@ PO ps(VO i) {
             return o;
         }
     }
+    else if (leafAway) n = -n;
     if (params.w < -0.5) { o.c = o.d = o.a = o.n = 0.5; return o; }
     const float3 S = SunDir(), v = normalize(cam.xyz - i.w);
     bool fromBehind = false; float d, hemi = Hemi(n); float3 amb, dir;      // light of the sky and of the sun
     if (Studio()) { d = abs(dot(n, S)); amb = pow(hemi, 2.2); dir = pow(hemi + 0.8 * d, 2.2) - amb; }
     else {
         if (!leaf && dot(i.n, v) < 0) n = -n;      // seen from behind
-        d = leaf ? saturate(dot(n, S) * 0.6 + 0.4) : saturate(dot(n, S));       // leaves let light through
+        d = saturate(dot(n, S));
         float farThin = 0; [branch] if (relief < -1.5) { farThin = thinTex.Sample(smp, i.uv).g; if (shineHow.w > 1.5) farThin = lerp(farThin, matmap2.Sample(smp, i.uv1).g, saturate(i.wt.r)); }
-        const float thin = leaf ? 0 : (TERRAIN ? dot(through, tw) : relief < -1.5 ? farThin : saturate(-relief)) * (1 - shine.metal);
-        const bool ground = TERRAIN || relief < -1.5;
+        const float thin = leaf ? leafThin : (TERRAIN ? dot(through, tw) : relief < -1.5 ? farThin : saturate(-relief)) * (1 - shine.metal);
+        const bool ground = TERRAIN || relief < -1.5; if (!ground && thin > 0.001 || leaf) thinLit = thin;
         [branch] if (thin > 0.001) {
             const float back = Through(thin, n, v, S);
             // the ground has no other side: a slope away from the sun lies in its own shadow, only its relief is lit from behind
@@ -344,7 +346,7 @@ PO ps(VO i) {
     }
     float3 lin = Lin(base);
     const bool own = mirrors > 0, blended = params.y > 1.5 && params.y < 4.5;
-    if (own && dot(n, v) < 0) n = -n;
+    if (own && !leaf && dot(n, v) < 0) n = -n;
     if (own && !vehicle) shine.rough *= 1 + glancing * pow(1 - saturate(dot(n, v)), 5);      // mostly smoother at a glance
     if (own) shine.rough = saturate(shine.rough + dull);
     Film film = (Film)0; const float2 wx = ddx(i.w.xy), wy = ddy(i.w.xy); const float3 nx = ddx(n), ny = ddy(n);
@@ -369,7 +371,7 @@ PO ps(VO i) {
     if (!Studio()) { if (room) { amb += lamp.bounce * pow(Hemi(n), 2.2) * 12.5; roomLight = amb * 10; } wide = amb; amb += lamp.diffuse; }
     if (mirrors > 0) {                             // light in linear colour: the base like everything else, then what it mirrors
         float3 h = normalize(v + S), r = reflect(-v, n);
-        float nv = max(dot(n, v), 1e-3), nl = saturate(dot(n, S)), nh = saturate(dot(n, h)), vh = saturate(dot(v, h));
+        float nv = max(leaf ? abs(dot(n, v)) : dot(n, v), 1e-3), nl = saturate(dot(n, S)), nh = saturate(dot(n, h)), vh = saturate(dot(v, h));
         float3 fr = f0 + (1 - f0) * pow(1 - vh, 5);
         float cf = 0.04 + 0.96 * pow(1 - vh, 5);
         float3 lit = fr * Glint(rough, nh, nl, nv, vh) * nl, all = Around(r, rough, inside) * Fresnel(f0, rough, nv) * shine.shade;
@@ -404,7 +406,7 @@ PO ps(VO i) {
     if (gCol.w > 0 && params.y < 1.5) {            // for the decals on it: how much of this is its own light
         const float3 lw = float3(0.2125, 0.7154, 0.0721); o.c.a = 1 + saturate(1 - dot(Bright(Haze(amb + dir - glow, i.w)), lw) / max(dot(o.c.rgb, lw), 1e-6));
     }
-    o.d = float4(room ? 0 : max(o.c.rgb - Bright(Haze(amb, i.w)), 0), fromBehind && alpha > 0.999 ? 2 : KIND == 3 && i.tn.a == 0 && i.tn.g > 0 ? 4 + i.tn.g : alpha);      // 2, 4 + metres: where its shadow ray starts (rt_shadow.hlsl)
+    o.d = float4(room ? 0 : max(o.c.rgb - Bright(Haze(amb, i.w)), 0), fromBehind && (leaf || alpha > 0.999) ? 2 : KIND == 3 && i.tn.a == 0 && i.tn.g > 0 ? 4 + i.tn.g : alpha);      // 2, 4 + metres: where its shadow ray starts (rt_shadow.hlsl)
     if (laid && !Studio()) {                       // it may take light away: a dull patch on a shining floor
         o.c.rgb = clamp(Haze(amb + dir, i.w), -60000, 60000); if (!room) o.d.rgb = o.c.rgb - Haze(amb, i.w);
     }

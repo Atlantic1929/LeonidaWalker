@@ -55,9 +55,9 @@ float2 On(float3 p, float4 a, float4 b) { return float2(dot(p, a.xyz), dot(p, b.
 float2 Cell(float2 uv, float4 a, float4 b) { return (saturate(uv) + float2(a.w, b.w)) / 8; }
 // one picture in full: colour (linear light) and coverage, normal. Each is made into a colour before they are mixed: the weights may add
 // up to more than 1, which would shift the zero of the two colour differences.
-void Picture(float2 uv, float w, float3 up, inout float4 col, inout float3 nrm) {
+void Picture(float2 uv, float w, float3 up, inout float4 col, inout float3 nrm, inout float2 mat2) {      // mat2: gloss, what comes through
     float3 a = tex.Sample(smp, uv).rgb, n = nrm0.Sample(smp, uv).rgb * 2 - 1;
-    float2 b = tex1.Sample(smp, uv).rg - 0.501961;
+    const float4 c = tex1.Sample(smp, uv); float2 b = c.rg - 0.501961; mat2 += w * c.ba;
     col += w * float4(saturate(float3(a.b + 1.4 * b.g, a.b - 0.343 * b.r - 0.711 * b.g, a.b + 1.765 * b.r)), a.g);
     nrm += w * (dot(abs(n), 1) < 1e-4 ? up : normalize(n));
 }
@@ -82,15 +82,19 @@ PI ips(IO i) {
     clip(all - 1e-4);
     float t = clamp(2 * dot(cover, 0.5 - float3(s0.r, s1.r, s2.r)) / (all + 1e-4), -1, 1);
     u0 = Cell(u0 + e0 * t, i.a0, i.b0); u1 = Cell(u1 + e1 * t, i.a1, i.b1); u2 = Cell(u2 + e2 * t, i.a2, i.b2);
-    float4 a = 0; float3 n = 0;
-    Picture(u0, i.wt.x, float3(0, 0, 1), a, n); Picture(u1, i.wt.y, float3(0, 0, 1), a, n); Picture(u2, i.wt.z, float3(0, 0, 1), a, n);
-    float3 lin = lerp(1, float3(0.6, 0.8, 0.8), saturate((length(i.eye.xyz - i.c) - 100) / 1000)) * a.rgb;
+    float4 a = 0; float3 n = 0; float2 g = 0;
+    Picture(u0, i.wt.x, float3(0, 0, 1), a, n, g); Picture(u1, i.wt.y, float3(0, 0, 1), a, n, g); Picture(u2, i.wt.z, float3(0, 0, 1), a, n, g);
+    const float far = saturate((length(i.eye.xyz - i.c) - 100) / 1000), thin = saturate(g.y + 0.7 * far), rough = saturate(1 - g.x);      // (gbuffTranslucencyOffset)
+    float3 lin = lerp(1, float3(0.6, 0.8, 0.8), far) * a.rgb;
     n = dot(abs(n), 1) < 1e-4 ? i.Z : normalize(i.X * n.x + i.Y * n.y + i.Z * n.z);
     PI o; o.a = o.n = o.s = 0;
     float3 at = i.w - ray * t;
     float4 h = mul(float4(at, 1), viewProj);
     o.z = saturate(h.z / h.w);
-    UnderClouds(at); float3 S = SunDir(), amb = lin * Amb(n), dir = lin * SunL() * saturate(dot(n, S) * 0.6 + 0.4);
+    UnderClouds(at); const float3 S = SunDir(), v = normalize(cam.xyz - at), half0 = normalize(v + S);
+    const float back = Through(thin, n, v, S), nl = saturate(dot(n, S)), nv = max(dot(n, v), 1e-3), vh = saturate(dot(v, half0));
+    float3 amb = lin * Amb(n) + Around(reflect(-v, n), rough, 0) * Fresnel(0.04, rough, nv);
+    float3 dir = SunL() * (lin * (nl * front * (1 - 0.5 * pow(1 - nl, 5)) + back) + (0.04 + 0.96 * pow(1 - vh, 5)) * Glint(rough, saturate(dot(n, half0)), nl, nv, vh) * nl);
     o.c = float4(Bright(Haze(amb + dir, at)), 1);
     o.d = float4(max(o.c.rgb - Bright(Haze(amb, at)), 0), 1); o.a = float4(Thinned(amb, at), 1); o.n = float4(n * 0.5 + 0.5, 1);
     float r = frac(52.9829189 * frac(dot(i.p.xy, float2(0.0671106, 0.00583715))));

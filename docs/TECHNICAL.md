@@ -143,11 +143,7 @@ the whole map (`all`) and starts over the city. **Tiles...** opens a map of all 
   blocks take their shape from the first bits of the pattern. A8 masks (fence screens) carry no colour and are
   drawn metal grey. Sign shaders keep their only texture in `0xC19F6B45`.
 - colour0.a of decals is their opacity; other plain-diffuse parts use it for dirt. See "One-texture materials and decals".
-- Transition strips between two surfaces (grass verges, kerb edges: shader `0x4F0B809B`) fade out by colour0.a
-  towards the surface they blend into; drawn opaque they showed as streaky bands. They are drawn blended, with
-  colour0.a in the grime slot (they have no grime).
-  Their colour layers are trim sheets (horizontal bands) laid along the strip by texcoord0 (U along the edge, V a
-  narrow band); texcoord1 there is a flat world projection (1 per metre) that turned the bands into combs.
+- Transition strips between two surfaces (grass verges, kerb edges: shader `0x4F0B809B`) are two-layer decals like the others, see "Two-layer materials".
 - Layered parts other than terrain use texcoord1 unless it is stretched into streaks (more than 6:1 in one direction) over much of the
   part while texcoord0 tiles cleanly at a similar scale (kerb paint, trim sheets).
 - Testing aids: an 8th `--world-cam` value of 0 turns decals off; `TTPF_SKIP_SHADER=<hex>[,<hex>]` leaves out the
@@ -189,6 +185,12 @@ the whole map (`all`) and starts over the city. **Tiles...** opens a map of all 
   the rest load when the camera turns to them (the parent covers them meanwhile).
 - Occlusion data: the districts' `*_occl` / `*_occl_metadata` folders hold power-line cable drawables and map
   headers (pres.v73, extents only), not occluder geometry; no baked visibility data was found to use.
+- How the game leaves out what is hidden (read 2026-12-30, **not in the program yet**): a pyramid of depths, `CS_InitDepthPyramidWithCpuOcclusion*` and `CS_DepthPyramidWithCpuOcclusion*`. Each texel
+  keeps the farthest depth under it, once from the scene's depth and once from a coarse picture of occluders the processor draws; the nearer of the two counts. Every next level is the farthest of 2 x 2.
+  `CS_{Prop,Tree,Grass,Slod,Simple}_BatchCull` put the bounds of each instance on the screen, take the level ceil(log2(longer side in texels)), read the four corners there, and leave the instance out when its
+  nearest point is behind the farthest of the four. Meshlets go through the same test (`CS_BatchCullMeshlets`; its `_Prev` twin is the same code on other inputs, by its name the pyramid of the frame before).
+  What the processor's occluders are made of was not found in the map files.
+  Tried on one still picture each: hidden were 90 % of the placed things in a city street, 95 % beside a house, 74 % at the race track's net, 77 % at the cliff; without them a frame takes 1 to 2.6 ms less.
 - `--screen 2` (3, ..), or `screen=2` in `rpf9_settings.ini`, opens the window on another screen than the main one.
 - The window opens maximized; with `--size` it opens centred, or maximized if the screen cannot hold that size.
 - Not drawn yet: masks of the blend shaders (cracks, AO).
@@ -267,6 +269,11 @@ the whole map (`all`) and starts over the city. **Tiles...** opens a map of all 
 - **Shadows of what is cut out** (leaves, fences, nets, grilles; after `CS_TraceShadowRays_Full_457a0336`, where the ray tests the texture's alpha): the ray reads the alpha from masks of 256 x 256 (up to 640, 56 MB) and the
   triangles' coordinates (96 MB). Stand-ins: the game sends rays to changing points of the sun and evens them out over its frames, here one ray takes the mean alpha over the sun's width (0.0093 rad, the real sun's; the game's cone
   was not read) and lets the rest through; the game's threshold per part is not known. `TTPF_RT_CUTS=0`: none.
+- **Shadows of plants far away** (after `PS_OctaOrtho`, which draws them for the sun): one box per plant in the top level; a ray that enters it looks at the three pictures nearest to
+  the sun's direction, first for the depth, then shifted by it for coverage and depth, and is dimmed by the coverage. 512 x 512 per plant, room for 200 kinds (140 MB; the one
+  unused for longest makes way). Ours: what lies less than 8 % of the plant's radius ahead does not count (its own near side); the game's factor on the coverage
+  (perhaps `imposter.trees.shadowAlphaScale`) is left out. About 0.8 ms in a view over a wood.
+- The first sample's normal goes to the rays with its depth: they start along it where light comes through a surface (see "Leaves" in MATERIAL_GAPS.md).
 - Blended strips and decals cast no shadow.
   Testing aid: `TTPF_RT_WHO=<file>` paints what blocks the sun: number (red + 256 green) of the line in the file, blue = metres x 10.
 - The game's own ray tracing structures (`core_bvh4/<archive>/<model>`, one per drawable) are not used: they are in the
@@ -466,7 +473,7 @@ Distant plants (`x_imposter`) are one card each that always faces the camera. Th
   `props/octa_imposters.ttpf`. The table is encrypted: `data/plants.bin` (`tools/make_plants.py`) holds the same rows for builds that do not decrypt; a plant in neither is
   drawn as its own coarsest model. `TTPF_CLOSED=<file>` lists the encrypted files that were asked for. 796 of the map's 797 imposters are in it.
 - Textures: 8 x 8 pictures of the plant from directions over the upper half sphere (hemi-octahedron). First: r depth, g coverage,
-  b brightness; second: normal in the plant's axes; third (half size): two colour differences, roughness, leafiness. Colour is
+  b brightness; second: normal in the plant's axes; third (half size): two colour differences, gloss, what comes through. Colour is
   linear light. A texture narrower than high means a narrower card.
 - Which picture (`VS_Octa`): the direction to the camera in the plant's axes, folded onto the 8 x 8 square, falls between three
   pictures; all three are mixed, the nearest one strongest (stronger still towards the rim and from 300 to 2000 m:
@@ -477,7 +484,7 @@ Distant plants (`x_imposter`) are one card each that always faces the camera. Th
   up to more than 1. Coverage is dithered.
 - The files' own small versions of these textures are used (`atlas::KeepMips`): they are padded with colour around the plant.
 - Left out: the plant's tint, the gain of the coverage and an offset of the depth (set while the game runs, not found), wind.
-  Our light on them is the foliage light of the other plants, without the roughness and leafiness.
+  Their light is that of the other plants, see "Leaves" in MATERIAL_GAPS.md.
   Ray tracing does not see them (no shadows). `ip_slod_imposter` cards are made at run time by the game: still not drawn.
 - Testing aids: `TTPF_LOD=<x>` sets the detail distance (2.6 shows the real plants where the imposters stand),
   `TTPF_OWN_MIPS=0`, `TTPF_MIP=<n>` for `--export-png`.
@@ -794,7 +801,10 @@ Building, prop, kerb and road-decal materials, read from the compiled shaders (`
   alpha of the layer 1 texture while `d6de9e14` is 0 (see MATERIAL_GAPS.md, "Edges of what is cut out").
 - Palette: entry colour0.b or colour1.a per layer, amount `52d8a564` / `6f07eed1`, held back by the material maps' alpha.
 - Dirt by colour0.a. Colours are mixed in linear space.
-- Every `standard_2lyr*decal*` shader is blended: alpha = layer 0 alpha -> layer 1 alpha by the same weight. Drawn opaque,
+- **Decals use the vertex colours in another way** (PS 4997, 5005, 5011, 5024, 5143, 5149, 5178, 5185, all of `PS_DeferredTextured_0c91b99b`): opacity = colour0.a x (layer 0 alpha -> layer 1 alpha by the same weight),
+  and the **dirt goes by colour1.g**, not by colour0.a; the layers' normals are mixed without taking colour1.g off. Until 2026-12-30 colour0.a was read as dirt here too: fully opaque patches of asphalt
+  were covered with sand-coloured dirt, road paint looked worn. 13 shaders, `TWO_LAYER_DECALS` in `src/core/hashes.h`.
+- Every `standard_2lyr*decal*` shader is blended. Drawn opaque,
   asphalt seams and cracks look like white stripes on the road.
 - `terrain_decal_ground` / `standard_pxm_decal_ground` parts without a colour texture only add relief.
 
@@ -815,9 +825,8 @@ Building, prop, kerb and road-decal materials, read from the compiled shaders (`
 - **Its name is `blank_white`.** A texture reference in a model holds, 8 bytes before its link, the joaat of the texture's name: here `0x82079169`. Found by trying some 500,000 combinations of likely
   words (chance hit: about 1 in 10,000). The shaders have no branch for an empty slot: they read whatever lies there. The picture itself is in no atlas; that its alpha is 1 follows from the station decals.
 - Blank dirt (some 1,140 parts) is white as well, where the material's dirt strength is not 0 (325 parts; 57 of them with colour0.a above 0.3): the blinds behind the door of `id_09b_bld4` and the
-  windows of `id_16_bld2` are white in the game's far models too. **Open:** the 16 layered decals among them (`TWO_LAYER_DECALS`, such as the road patches of `n10_w16_046_hd`) would turn plain white, and
-  the far model shows them dark, so they keep no dirt; why is not known. In the shaders (PS 4660: dirt at +0x90) a byte of the instance, when below 255, takes the place of the material's dirt strength;
-  it is not read here and may be the reason.
+  windows of `id_16_bld2` are white in the game's far models too. Layered decals too: their
+  dirt goes by colour1.g, which is 0 on the road patches of `n10_w16_046_hd`. (With colour0.a, their opacity, they turned plain white, and had been left out.)
 
 ### Vehicle materials (props)
 

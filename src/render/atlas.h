@@ -39,6 +39,8 @@ ID3D11ShaderResourceView* Get(uint64_t hash, bool* failed = nullptr, int* alpha 
 ID3D11ShaderResourceView* Metal(uint64_t hash, bool* failed, bool* none);
 // the alpha of a texture, 256 x 256 whatever its shape, for the shadow rays. Asks for it; true once it is there (failed: there is none)
 bool Mask(uint64_t hash, std::vector<uint8_t>* out, bool* failed);
+// the 8 x 8 pictures of a plant far away for the shadow rays: coverage and coverage x depth, 512 x 512 x 2 bytes; wide: width by height. As Mask
+bool PlantMask(uint64_t hash, std::vector<uint8_t>* out, float* wide, bool* failed);
 void DropMask(uint64_t hash);        // taken: need not be kept
 // What the next Get calls are for: its distance (m) and its size on the screen (pixels). As in the game, a texture comes small
 // first (its last mips, stored together in front of it), all of those before any large one, nearest first; then again at the size

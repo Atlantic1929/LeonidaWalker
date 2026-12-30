@@ -91,7 +91,7 @@ ttpf::Archive& Opened(int file) {
     if (!ar) ar = ttpf::Archive::Open(files[file]);
     return *ar;
 }
-struct MaskOf { bool done = false; std::vector<uint8_t> a; };
+struct MaskOf { bool done = false, plant = false; float wide = 1; std::vector<uint8_t> a; };
 std::unordered_map<uint64_t, MaskOf> masks; std::vector<uint64_t> maskJobs; std::thread maskThread; std::condition_variable maskCv;
 int pending = 0;
 std::unordered_set<uint64_t> missingSet;      // asked for, but in no atlas
@@ -197,19 +197,22 @@ std::unordered_set<uint64_t> normals;             // AsNormal
 void MaskLoop() {
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST);
     for (;;) {
-        uint64_t hash; Entry e;
+        uint64_t hash; Entry e; bool plant = false; float wide = 1;
         {
             std::unique_lock<std::mutex> l(mu); maskCv.wait(l, [] { return quit || (st == Ready && !maskJobs.empty()); }); if (quit) return;
-            hash = maskJobs.back(); maskJobs.pop_back(); auto it = index.find(hash); if (it == index.end()) { masks[hash].done = true; continue; } e = it->second;
+            hash = maskJobs.back(); maskJobs.pop_back(); auto it = index.find(hash); if (it == index.end()) { masks[hash].done = true; continue; } e = it->second; plant = masks[hash].plant;
         }
         std::vector<uint8_t> a;
         try {
-            ttpf::Archive& ar = Opened(e.file); const ttpf::Decoded d = ar.Thumbnail(ar.textures.at(e.index), 256);
-            if (d.width > 0 && d.height > 0 && d.rgba.size() == (size_t)d.width * d.height * 4) {
+            ttpf::Archive& ar = Opened(e.file); const ttpf::Texture& tx = ar.textures.at(e.index); const ttpf::Decoded d = ar.Thumbnail(tx, plant ? 512 : 256);
+            if (plant && d.width > 0 && d.height > 0 && d.rgba.size() == (size_t)d.width * d.height * 4) {
+                wide = (float)tx.width / tx.height; a.resize(512 * 512 * 2);
+                for (int y = 0; y < 512; y++) for (int x = 0; x < 512; x++) { const uint8_t* p = &d.rgba[((size_t)(y * d.height / 512) * d.width + x * d.width / 512) * 4]; uint8_t* q = &a[(y * 512 + x) * 2]; q[0] = p[1]; q[1] = (uint8_t)((p[0] * p[1] + 127) / 255); }
+            } else if (d.width > 0 && d.height > 0 && d.rgba.size() == (size_t)d.width * d.height * 4) {
                 a.resize(256 * 256); for (int y = 0; y < 256; y++) for (int x = 0; x < 256; x++) a[y * 256 + x] = d.rgba[((size_t)(y * d.height / 256) * d.width + x * d.width / 256) * 4 + 3];
             }
         } catch (...) { a.clear(); }
-        std::lock_guard<std::mutex> l(mu); auto& m = masks[hash]; m.a = std::move(a); m.done = true;
+        std::lock_guard<std::mutex> l(mu); auto& m = masks[hash]; m.a = std::move(a); m.wide = wide; m.done = true;
     }
 }
 
@@ -590,6 +593,14 @@ bool Mask(uint64_t hash, std::vector<uint8_t>* out, bool* failed) {
     const MaskOf& m = r.first->second; if (!m.done) return false;
     if (m.a.empty()) { *failed = true; return false; }
     if (out) *out = m.a; return true;
+}
+bool PlantMask(uint64_t hash, std::vector<uint8_t>* out, float* wide, bool* failed) {
+    *failed = false; if (!hash || st != Ready) return false;
+    std::lock_guard<std::mutex> l(mu); hash = Kept(hash); auto r = masks.try_emplace(hash);
+    if (r.second) { r.first->second.plant = true; maskJobs.push_back(hash); maskCv.notify_one(); return false; }
+    const MaskOf& m = r.first->second; if (!m.done) return false;
+    if (m.a.empty() || !m.plant) { *failed = true; return false; }
+    *wide = m.wide; if (out) *out = m.a; return true;
 }
 void DropMask(uint64_t hash) { std::lock_guard<std::mutex> l(mu); auto it = masks.find(Kept(hash)); if (it != masks.end() && it->second.done && !it->second.a.empty()) masks.erase(it); }
 

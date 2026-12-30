@@ -53,6 +53,7 @@ struct Model {
     uint32_t solid = 0;                                   // so many of idx have no holes
     std::vector<uint32_t> tris; Piece cut; bool cuts = false;      // of the others four numbers each: three texture coordinates, mask + how dense it lies; where they are on the card
     std::vector<int> masks;
+    int plant = -1; uint32_t look = 0; float ball[4] = {};      // a plant far away: its pictures, what the shader needs to know, middle and radius
 };
 // what has holes: the numbers of its triangles in one buffer, the alphas in one array of pictures
 const uint64_t kTris = 96ull << 20; const int kMasks = 640, kMaskSide = 256, kMaskMips = 9;
@@ -60,8 +61,12 @@ ID3D12Resource *trisBuf = nullptr, *maskTex = nullptr; std::map<uint64_t, uint64
 struct MaskSlot { uint64_t skin = 0; int users = 0; uint64_t after = 0; };
 std::vector<MaskSlot> maskSlots; std::unordered_map<uint64_t, int> maskAt; struct NewMask { int slot; std::vector<uint8_t> a; }; std::vector<NewMask> newMasks;
 ID3D12Resource* maskUp[2] = {}; const int kMasksAFrame = 16; const uint64_t kMaskBytes = 256 * 512;
+// plants far away: one box for all, their pictures in one array
+const int kPlants = 200, kPlantMips = 4; const uint64_t kPlantBytes = 1024 * 512 + 512 * 256 + 256 * 128 + 256 * 64;
+struct PlantSlot { uint64_t skin = 0; int users = 0; uint64_t after = 0; };
+std::vector<PlantSlot> plantSlots; std::unordered_map<uint64_t, int> plantAt; std::vector<NewMask> newPlants; ID3D12Resource *plantTex = nullptr, *plantUp[2] = {}, *box = nullptr, *boxWork = nullptr, *boxFrom = nullptr;
 std::vector<Model> models(1);          // by handle (0 unused); removed ones are empty
-Model* Find(uint64_t h) { return h && h < models.size() && (models[h].blas || !models[h].idx.empty()) ? &models[h] : nullptr; }
+Model* Find(uint64_t h) { return h && h < models.size() && (models[h].blas || models[h].plant >= 0 || !models[h].idx.empty()) ? &models[h] : nullptr; }
 std::vector<uint64_t> pending;
 size_t blasBytes = 0;
 ID3D12Resource *tlas = nullptr, *tlasScratch = nullptr, *instBuf[2] = {};
@@ -157,9 +162,9 @@ bool Init(ID3D11Device* d11, const wchar_t* adapterName) {
     if (FAILED(dev->CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, &fs, sizeof fs)) || !(fs.Support2 & D3D12_FORMAT_SUPPORT2_UAV_TYPED_LOAD)) {
         status = std::string("no typed UAV loads on ") + name; return false;
     }
-    // root: 28 constants (b0), the top level (t0), a table of depth + direct (t1, t2), colour (u0) and the alphas (t4), the triangles with holes (t3)
+    // root: 28 constants (b0), the top level (t0), a table of depth + direct (t1, t2), colour (u0) and the alphas (t4) and plants (t5), the triangles with holes (t3)
     D3D12_DESCRIPTOR_RANGE ranges[3] = {};
-    ranges[2].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV; ranges[2].NumDescriptors = 1; ranges[2].BaseShaderRegister = 4; ranges[2].OffsetInDescriptorsFromTableStart = 3;
+    ranges[2].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV; ranges[2].NumDescriptors = 2; ranges[2].BaseShaderRegister = 4; ranges[2].OffsetInDescriptorsFromTableStart = 3;
     ranges[0].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV; ranges[0].NumDescriptors = 2; ranges[0].BaseShaderRegister = 1;
     ranges[1].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_UAV; ranges[1].NumDescriptors = 1; ranges[1].OffsetInDescriptorsFromTableStart = 2;
     D3D12_ROOT_PARAMETER rp[4] = {}; rp[3].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV; rp[3].Descriptor.ShaderRegister = 3;
@@ -182,7 +187,7 @@ bool Init(ID3D11Device* d11, const wchar_t* adapterName) {
     list->Close();
     dev->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence));
     fenceEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
-    D3D12_DESCRIPTOR_HEAP_DESC hd = {D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 4, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0};
+    D3D12_DESCRIPTOR_HEAP_DESC hd = {D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 5, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0};
     if (FAILED(dev->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&heap)))) { status = "descriptor heap failed"; return false; }
     descSize = dev->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
     D3D12_QUERY_HEAP_DESC qd = {D3D12_QUERY_HEAP_TYPE_TIMESTAMP, 6, 0};
@@ -196,6 +201,9 @@ bool Init(ID3D11Device* d11, const wchar_t* adapterName) {
         if (!trisBuf || !maskTex) { status = "no memory for the shadows of what has holes"; return false; }
         D3D12_SHADER_RESOURCE_VIEW_DESC v = {}; v.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING; v.Format = t.Format; v.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DARRAY; v.Texture2DArray.MipLevels = kMaskMips; v.Texture2DArray.ArraySize = kMasks;
         D3D12_CPU_DESCRIPTOR_HANDLE hc = heap->GetCPUDescriptorHandleForHeapStart(); hc.ptr += descSize * 3; dev->CreateShaderResourceView(maskTex, &v, hc);
+        t.Width = t.Height = kPlantSide; t.DepthOrArraySize = kPlants; t.MipLevels = kPlantMips; t.Format = DXGI_FORMAT_R8G8_UNORM; plantSlots.assign(kPlants, PlantSlot());
+        dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &t, D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&plantTex)); if (!plantTex) { status = "no memory for the shadows of plants"; return false; }
+        v.Format = t.Format; v.Texture2DArray.MipLevels = kPlantMips; v.Texture2DArray.ArraySize = kPlants; hc.ptr += descSize; dev->CreateShaderResourceView(plantTex, &v, hc);
     }
     status = std::string("DXR 1.1 on ") + name;
     ok = true;
@@ -225,12 +233,12 @@ bool CreateTargets(int w, int h, Targets& t) {
         const bool good = SUCCEEDED(dev11->CreateTexture2D(&d, nullptr, &a)); b = good ? dx12::Of(a) : nullptr; return good;
     };
     if (!make(DXGI_FORMAT_R16G16B16A16_FLOAT, D3D11_BIND_UNORDERED_ACCESS | D3D11_BIND_RENDER_TARGET, color11, color12) ||
-        !make(DXGI_FORMAT_R32_FLOAT, D3D11_BIND_RENDER_TARGET, depth11, depth12) ||
+        !make(DXGI_FORMAT_R32G32_FLOAT, D3D11_BIND_RENDER_TARGET, depth11, depth12) ||
         !make(DXGI_FORMAT_R16G16B16A16_FLOAT, D3D11_BIND_RENDER_TARGET, direct11, direct12)) { ReleaseTargets(); return false; }
     // shader views: depth, direct, colour (UAV)
     D3D12_CPU_DESCRIPTOR_HANDLE hc = heap->GetCPUDescriptorHandleForHeapStart();
     D3D12_SHADER_RESOURCE_VIEW_DESC sv = {}; sv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-    sv.Format = DXGI_FORMAT_R32_FLOAT; sv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D; sv.Texture2D.MipLevels = 1;
+    sv.Format = DXGI_FORMAT_R32G32_FLOAT; sv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D; sv.Texture2D.MipLevels = 1;
     dev->CreateShaderResourceView(depth12, &sv, hc); hc.ptr += descSize;
     sv.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
     dev->CreateShaderResourceView(direct12, &sv, hc); hc.ptr += descSize;
@@ -278,9 +286,26 @@ uint64_t AddModel(const float* pos, uint32_t nv, const uint32_t* idx, uint32_t n
     return h;
 }
 
+bool HasPlant(uint64_t skin) { return plantAt.count(skin) != 0; }
+uint64_t AddPlant(uint64_t skin, const std::vector<uint8_t>* pictures, float wide, const float middle[3], float radius, int up) {
+    if (!ok || radius <= 0) return 0;
+    auto it = plantAt.find(skin); int at = it != plantAt.end() ? it->second : -1;
+    if (at < 0) {
+        if (!pictures || pictures->size() != (size_t)kPlantSide * kPlantSide * 2) return 0;
+        for (int k = 0; k < kPlants && at < 0; k++) if (!plantSlots[k].skin) at = k;      // a free one, else the one unused for longest
+        if (at < 0) { for (int k = 0; k < kPlants; k++) if (!plantSlots[k].users && fence->GetCompletedValue() >= plantSlots[k].after && (at < 0 || plantSlots[k].after < plantSlots[at].after)) at = k; if (at < 0) return 0; plantAt.erase(plantSlots[at].skin); }
+        plantSlots[at] = {skin, 0, 0}; plantAt[skin] = at; for (size_t k = 0; k < newPlants.size(); k++) if (newPlants[k].slot == at) { newPlants[k] = std::move(newPlants.back()); newPlants.pop_back(); break; }
+        newPlants.push_back({at, *pictures});
+    }
+    const uint64_t h = models.size(); models.emplace_back(); Model& m = models[h]; plantSlots[at].users++; m.plant = at;
+    m.look = (uint32_t)at | (uint32_t)up << 9 | (uint32_t)std::clamp((int)(wide * 128 + 0.5f), 1, 255) << 11; memcpy(m.ball, middle, 12); m.ball[3] = radius;
+    return h;
+}
+
 void RemoveModel(uint64_t h) {
     Model* m = Find(h);
     if (!m) return;
+    if (m->plant >= 0) { plantSlots[m->plant].users--; plantSlots[m->plant].after = fenceValue + 1; *m = Model(); return; }
     for (int k : m->masks) { maskSlots[k].users--; maskSlots[k].after = fenceValue + 1; }
     if (m->cuts) freed.push_back({fenceValue, m->cut});
     if (m->blas) { blasBytes -= m->bytes; freed.push_back({fenceValue, m->place}); }
@@ -298,6 +323,7 @@ void Shutdown() {
     for (int i = 0; i < 2; i++) { Rel(up[i]); Rel(work[i]); Rel(sizes[i]); Rel(sizesRead[i]); sized[i].clear(); upAt[i] = nullptr; upCap[i] = workCap[i] = 0; }
     models.assign(1, Model()); pending.clear(); blasBytes = 0;
     Rel(trisBuf); Rel(maskTex); Rel(maskUp[0]); Rel(maskUp[1]); trisFree.clear(); maskSlots.clear(); maskAt.clear(); newMasks.clear();
+    Rel(plantTex); Rel(plantUp[0]); Rel(plantUp[1]); Rel(box); Rel(boxWork); Rel(boxFrom); plantSlots.clear(); plantAt.clear(); newPlants.clear();
     Rel(tlas); Rel(tlasScratch); Rel(instBuf[0]); Rel(instBuf[1]);
     Collect();
     for (auto& g : garbage) g.r->Release();
@@ -440,6 +466,37 @@ void Trace(const std::vector<Instance>& inst, const float ivp[16], const float s
             D3D12_RESOURCE_BARRIER b = {}; b.Transition = {maskTex, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE}; list->ResourceBarrier(1, &b);
         }
     }
+    if (!newPlants.empty()) {      // two a frame
+        if (!plantUp[slot]) plantUp[slot] = Buffer(kPlantBytes * 2, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_GENERIC_READ);
+        uint8_t* to = nullptr; const int most = std::min((int)newPlants.size(), 2);
+        if (plantUp[slot] && SUCCEEDED(plantUp[slot]->Map(0, nullptr, (void**)&to))) {
+            for (int k = 0; k < most; k++) {
+                std::vector<uint8_t> a = std::move(newPlants[k].a); uint64_t at = k * kPlantBytes;
+                for (int l = 0, side = kPlantSide; l < kPlantMips; l++, side /= 2) {
+                    const int row = std::max(side * 2, 256); for (int y = 0; y < side; y++) memcpy(to + at + (size_t)y * row, &a[(size_t)y * side * 2], side * 2);
+                    D3D12_TEXTURE_COPY_LOCATION s = {plantUp[slot], D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT}, d = {plantTex, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX};
+                    s.PlacedFootprint = {at, {DXGI_FORMAT_R8G8_UNORM, (UINT)side, (UINT)side, 1, (UINT)row}}; d.SubresourceIndex = l + newPlants[k].slot * kPlantMips; list->CopyTextureRegion(&d, 0, 0, 0, &s, nullptr);
+                    at += (uint64_t)row * side; const int h2 = side / 2; std::vector<uint8_t> half((size_t)h2 * h2 * 2);
+                    for (int y = 0; y < h2; y++) for (int x = 0; x < h2; x++) for (int c = 0; c < 2; c++) { const uint8_t *p = &a[((size_t)y * 2 * side + x * 2) * 2 + c], *q = p + side * 2; half[((size_t)y * h2 + x) * 2 + c] = (uint8_t)((p[0] + p[2] + q[0] + q[2] + 2) / 4); }
+                    a.swap(half);
+                }
+            }
+            plantUp[slot]->Unmap(0, nullptr); newPlants.erase(newPlants.begin(), newPlants.begin() + most);
+            D3D12_RESOURCE_BARRIER b = {}; b.Transition = {plantTex, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE}; list->ResourceBarrier(1, &b);
+        }
+    }
+    if (!box && !plantAt.empty()) {      // the box all plants share: -1 to 1
+        const D3D12_RAYTRACING_AABB one = {-1, -1, -1, 1, 1, 1}; void* to = nullptr; boxFrom = Buffer(sizeof one, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_GENERIC_READ);
+        if (boxFrom && SUCCEEDED(boxFrom->Map(0, nullptr, &to))) {
+            memcpy(to, &one, sizeof one); boxFrom->Unmap(0, nullptr);
+            D3D12_RAYTRACING_GEOMETRY_DESC g = {}; g.Type = D3D12_RAYTRACING_GEOMETRY_TYPE_PROCEDURAL_PRIMITIVE_AABBS; g.Flags = D3D12_RAYTRACING_GEOMETRY_FLAG_NO_DUPLICATE_ANYHIT_INVOCATION; g.AABBs.AABBCount = 1; g.AABBs.AABBs = {boxFrom->GetGPUVirtualAddress(), sizeof one};
+            D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC bd = {}; bd.Inputs.Type = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL; bd.Inputs.Flags = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE; bd.Inputs.NumDescs = 1; bd.Inputs.DescsLayout = D3D12_ELEMENTS_LAYOUT_ARRAY; bd.Inputs.pGeometryDescs = &g;
+            D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO pi = {}; dev->GetRaytracingAccelerationStructurePrebuildInfo(&bd.Inputs, &pi);
+            box = Buffer(pi.ResultDataMaxSizeInBytes, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE); boxWork = Buffer(pi.ScratchDataSizeInBytes, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON);
+            if (box && boxWork) { bd.DestAccelerationStructureData = box->GetGPUVirtualAddress(); bd.ScratchAccelerationStructureData = boxWork->GetGPUVirtualAddress(); list->BuildRaytracingAccelerationStructure(&bd, 0, nullptr); moved = true; }
+        }
+    }
+    if (box) for (Model& m : models) if (m.plant >= 0) m.blas = box->GetGPUVirtualAddress();
     Perf::Get().Mark("rt-build", false);
     pending.erase(pending.begin(), pending.begin() + done);
     if (done || moved) {
@@ -494,6 +551,10 @@ void Trace(const std::vector<Instance>& inst, const float ivp[16], const float s
         d.InstanceID = (UINT)(&i - inst.data()) & 0xFFFFFF; d.InstanceMask = 0xFF; d.InstanceContributionToHitGroupIndex = m->cuts ? (UINT)(m->cut.at / 16) : 0;      // (where its triangles with holes are)
         d.Flags = D3D12_RAYTRACING_INSTANCE_FLAG_TRIANGLE_CULL_DISABLE;
         d.AccelerationStructure = m->blas;
+        if (m->plant >= 0) {      // the box around it: middle and radius
+            const float* b = m->ball; d.InstanceContributionToHitGroupIndex = m->look;
+            for (int r = 0; r < 3; r++) { const float* w = i.m + r * 4; d.Transform[r][3] = w[0] * b[0] + w[1] * b[1] + w[2] * b[2] + w[3]; for (int c = 0; c < 3; c++) d.Transform[r][c] = w[c] * b[3]; }
+        }
     }
     instBuf[slot]->Unmap(0, nullptr);
     }

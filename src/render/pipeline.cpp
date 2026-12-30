@@ -96,7 +96,9 @@ bool WorldView::CreatePipeline() {
         dev_->CreatePixelShader(psb->GetBufferPointer(), psb->GetBufferSize(), nullptr, (ID3D11PixelShader**)&skyPs_);
         psb->Release();
     }
-    if (CompileShader("Texture2DMS<float> depth : register(t16); float main(float4 p : SV_Position) : SV_Target { return depth.Load(int2(p.xy), 0); }", "main", "ps_4_1", &psb)) {
+    if (CompileShader("Texture2DMS<float> depth : register(t16); Texture2DMS<float4> normal : register(t17); float2 main(float4 p : SV_Position) : SV_Target {"
+                      " float3 n = normal.Load(int2(p.xy), 0).xyz * 2 - 1; if (dot(n, n) < 0.01) return float2(depth.Load(int2(p.xy), 0), -1); n /= abs(n.x) + abs(n.y) + abs(n.z);"
+                      " float2 e = n.z >= 0 ? n.xy : (1 - abs(n.yx)) * float2(n.x < 0 ? -1 : 1, n.y < 0 ? -1 : 1); uint2 q = uint2(saturate(e * 0.5 + 0.5) * 2047 + 0.5); return float2(depth.Load(int2(p.xy), 0), q.x + q.y * 2048); }", "main", "ps_4_1", &psb)) {
         dev_->CreatePixelShader(psb->GetBufferPointer(), psb->GetBufferSize(), nullptr, (ID3D11PixelShader**)&rtDepthPs_);
         psb->Release();
     }

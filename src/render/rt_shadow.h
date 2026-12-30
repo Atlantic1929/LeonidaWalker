@@ -30,6 +30,10 @@ struct Cut { uint64_t skin; uint32_t first, count; };
 bool HasMask(uint64_t skin);
 void AddMask(uint64_t skin, const std::vector<uint8_t>& alpha);
 uint64_t AddModel(const float* pos, uint32_t vertexCount, const uint32_t* idx, uint32_t indexCount, const float* uv, const uint32_t* all, const std::vector<Cut>& cuts);
+// a plant far away: no triangles but a box, in which the ray looks at its 8 x 8 pictures (coverage, coverage x depth: kPlantSide x kPlantSide x 2 bytes)
+const int kPlantSide = 512;
+bool HasPlant(uint64_t skin);
+uint64_t AddPlant(uint64_t skin, const std::vector<uint8_t>* pictures, float wide, const float middle[3], float radius, int up);      // wide: width by height; pictures: if not there yet. 0: no room
 void RemoveModel(uint64_t handle);
 bool Built(uint64_t handle);
 size_t Bytes();                   // GPU memory of the built structures

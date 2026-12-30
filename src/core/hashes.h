@@ -47,7 +47,8 @@ constexpr uint32_t OVERLAY_LEVEL = 0x3EECFE54;
 constexpr uint32_t OVERLAY_OPACITY = 0x3BB5EB4C;
 constexpr uint32_t OVERLAY_MODE = 0x458013DC;
 constexpr uint32_t LAYERED_DECAL = 0x0B3CA885;
-constexpr uint32_t TWO_LAYER_DECALS[] = {0x0B3CA885, 0x42C64B5E, 0xB637D50D, 0x4431C5C3, 0x274D56CE, 0x3A6B37E3};
+// every standard_2lyr*decal* but the lettering: plain, _blend, _ground, _hbb, pxm, road paint. Their opacity is colour0.a, their dirt goes by colour1.g
+constexpr uint32_t TWO_LAYER_DECALS[] = {0x0B3CA885, 0x42C64B5E, 0xB637D50D, 0x4431C5C3, 0x274D56CE, 0x3A6B37E3, 0x4F0B809B, 0x617B869F, 0xCB3EA093, 0x1D2B3396, 0xDE6B843D, 0xCAAE2E10, 0x1FE85521};
 constexpr uint32_t WET_PATCH = 0x617B869F;
 constexpr uint32_t BLEND_NOISE = 0xC075F9B6;
 constexpr uint32_t EDGE_BLEND = 0x4F0B809B;

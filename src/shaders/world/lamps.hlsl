@@ -24,7 +24,7 @@ Lit LampLight(float3 w, float2 px, float3 n, float3 v, float3 f0, float rough, f
         float t = saturate(dot(d.xyz, -l) * d.w + e.w), t2 = t * t;
         light *= t * (t - t2 + t2 * t2 * (3 - 2 * t2)) / max(d2, 0.01);
         float nl = dot(n, l);
-        o.diffuse += light * (leaf ? saturate(nl * 0.6 + 0.4) : saturate(nl) * front);
+        o.diffuse += light * (thinLit >= 0 ? saturate(nl) * front * (1 - 0.5 * pow(1 - saturate(nl), 5)) + Through(thinLit, n, v, l) : leaf ? saturate(nl * 0.6 + 0.4) : saturate(nl) * front);
         if (shiny > 0 && nl > 0) {
             float3 hv = normalize(v + l); float vh = saturate(dot(v, hv));
             o.mirror += light * nl * (f0 + (1 - f0) * pow(1 - vh, 5)) * Glint(rough, saturate(dot(n, hv)), nl, max(dot(n, v), 1e-3), vh);

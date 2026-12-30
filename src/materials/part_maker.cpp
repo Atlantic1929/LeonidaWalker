@@ -65,7 +65,7 @@ void PartMaker::Start() {
     // others have dirt)
     std::set<uint32_t> white;
     if (tex.count(PAINT_BASE) && g.get(COLOUR0) && g.get(COLOUR1) && !In(shader, VEHICLE_SHADERS) && !TwoLayerConstants(s, false).empty()) { white = {PAINT_LAYERS[0], PAINT_LAYERS[1], PAINT_LAYERS[2]}; for (auto& t : MORE_TEXTURES) { white.insert(t[0]); white.insert(t[1]); }
-        if (!In(shader, TWO_LAYER_DECALS) && s.like(TWO_LAYER_dirt, {1})[0] * s.like(TWO_LAYER_dirtmix, {1})[0] > 0) white.insert(PAINT_GRIME); }
+        if (s.like(TWO_LAYER_dirt, {1})[0] * s.like(TWO_LAYER_dirtmix, {1})[0] > 0) white.insert(PAINT_GRIME); }
     for (auto it = tex.begin(); it != tex.end();) it = it->second == NO_TEXTURE && !white.count(it->first) ? tex.erase(it) : std::next(it);
     colour0 = g.get(COLOUR0); colour1 = g.get(COLOUR1);
 }
@@ -74,7 +74,7 @@ void PartMaker::Start() {
 bool PartMaker::Kind() {
     decal = isOne(DECAL_MARK) || isOne(COLOUR_OPACITY); opacity = value(COLOUR_OPACITY, 1);
     if (In(shader, RELIEF_DECALS) || In(shader, TERRAIN_DECALS)) decal = true;
-    if (decal || In(shader, TWO_LAYER_DECALS) || shader == EDGE_BLEND || shader == WET_PATCH) relief = Clamp(value(RELIEF_OPACITY, 1), 0, 1);
+    if (decal || In(shader, TWO_LAYER_DECALS)) relief = Clamp(value(RELIEF_OPACITY, 1), 0, 1);
     if (decal && has(METAL_MAP)) { gloss = Clamp(value(DECAL_ROUGH, 1), 0, 1); if (gloss > 0) opacity = std::max(opacity, 0.004); }      // (without colour, only gloss: next to none, or the blend drops both)
     if (decal && std::max(opacity, relief) <= 0) return false;                   // only wetness
     return true;

@@ -26,6 +26,32 @@ Large settings without a name yet: `8f296ec1` (nearly every part), `30f8392c`, `
 
 Not gaps: decals that are not drawn because their opacity or texture is empty, and water settings replaced by our own water (see TECHNICAL.md).
 
+## By shader: what has no rule of its own
+
+Counted on 2026-12-30: the map's models (263 shaders; "placed" counts every copy) and 79,284 other models (rooms, vehicles, weapons, loose props;
+48 more shaders). Not counted: characters and clothes, 3D grass, particles. "No rule" means the part is drawn by the general way for one, two or
+more textures, and the shader's own part is missing. Most of these shaders have not been read yet, so what they do is taken from their names.
+
+| Shaders | On the map: parts / placed | Elsewhere: parts | What is missing |
+|---|---|---|---|
+| `trees_*`, `trunk*` | 3,639 / 25.7 million | 174 | light on and through leaves done 2026-12-30, see "Leaves"; open: the wind, the trunks' own shader |
+| `standard_*retroreflection*`, `standard_2lyr_roadsign` | 25,200 / 209,000 | 76 | shining back at lamps (2,594 parts have the picture for it) |
+| `water_micro_geom` | 16,833 / 18,000 | - | 12 pictures not read (flow, foam, detail); drawn as our own water |
+| `*secmo*` | 8,018 / 30,600 | 3,078 | hanging things that swing; they stand still |
+| `standard_*decal_hbb*` with `heighttexture` | 15,083 parts | 1,300 | blending by height with what lies under them |
+| `standard_vehicle*` other than the three props' | 118 / 8,350 | 108,500 | paint, lamps, glass, tyres, number plates, far models |
+| `standard_*fabric*` | 1,167 / 14,600 | 3,818 | the sheen of cloth |
+| `standard_*anisotropy*` | 4,501 / 7,300 | 2,404 | brushed metal |
+| `standard_glass_breakable*` | 341 / 7,000 | 193 | own settings; drawn as plain glass |
+| `standard_*interior` | 52,474 / 55,100 | 40 | drawn by the game's rule, but picture `9c362b2c` (6,268 parts) is not read |
+| `standard_blur_transmission` | 50 / 2,700 | 34 | glass that blurs |
+| `weapon*` | 22 / 2,400 | 2,700 | all of it |
+| `*iridescence*`, `*diffraction*`, `*clearcoat*` | 440 / 1,200 | 413 | colours that change with the view, lacquer |
+| `standard_*terrain_decal*` with two layers | 451 / 455 | - | opacity and blend of their own, not read |
+| `*fur*`, `*alpha_liquid*`, `*emissive_lightmap*`, `standard_haze`, `*looking_glass*`, `*distortion*`, `standard_wrinkle` | 281 / 975 | 372 | all of it |
+
+Sharing the general way does not prove that a variant is drawn right: the two-layer decals did, and were wrong until 2026-12-30.
+
 ## Light that comes through (`translucency`)
 
 680,000 parts of the ground (0.5 in layers of grass, 0 in the others) and about 1,000 parts of cloth, nets, tarpaulins and awnings (0.03 to 1).
@@ -39,9 +65,22 @@ Not gaps: decals that are not drawn because their opacity or texture is empty, a
 - Our own: the ground is lit from behind only where its shape faces the sun (the game's shadow maps do that; we may run without shadows). The
   shadow ray of cloth lit from behind starts 0.3 m further, or it would hit the cloth itself (alpha 2 in the picture of direct light).
 - Taken, not seen: the sun's light in front and behind comes from a table (N.L, 1) in the game, here sat(N.L) and sat(-N.L).
-- Left out: lamps behind a thin surface (each lamp has a factor for it, not looked up), close-up detail that changes the value (a scene setting),
+- Left out: lamps behind the ground's thin layers, close-up detail that changes the value (a scene setting),
   the rounding to 15 steps of material 27, and whatever the light from all around does with it.
 - `PS_ResolveDeferred_*` holds a second version with other constants; it belongs to water foam.
+
+## Leaves (`trees_*`, `grass_batch*`)
+
+Seen in `PS_PropFoliageDeferred_*` (trees), `PS_DeferredTexturedStd*` (grass, bushes) and `PS_Octa` (plants far away). They write a G-buffer of two pictures: colour and
+gloss; normal and 1 - red of the material map. `CS_2GBufFixupAndClearTemp` turns that into the usual one: where 1 - red is above 0 the pixel becomes
+material 5, translucency, with that value, otherwise the standard material. So:
+- Red of a plant's material map is not metalness. 1 - red is how much light comes through, green the roughness. Until now it was read as metal, which made leaves dark and bluish.
+- The light is that of "Light that comes through" above, lamps included (`PS_MIRROR_PBR_MATERIAL_TRANSLUCENCY` has no factor of its own for them); cloth and nets now get it too.
+- Seen from its back, a leaf turns only the part of the normal that comes from the model, not the part along the tangents. Its front is counter-clockwise.
+- Far plants: the third picture's blue is gloss, its alpha what comes through; from 100 m to 1100 m 0.7 is added to that (`imposter.trees.gbuffTranslucencyOffset`).
+- Shadows (`CS_RTShadowTrace32HQ`): where light comes through and the sun is behind the surface, the ray starts 0.1 m through it, against its normal (0.03 m for one
+  kind of surface, not told apart here: probably people). Cloth and nets too. Far plants cast shadows, see "Imposters" in TECHNICAL.md.
+- Left out: roughness from fine normal detail, lower reflectance of near-black colours, wind.
 
 ## Raised ground (`usetessellation`)
 

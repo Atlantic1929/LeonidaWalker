@@ -3,13 +3,16 @@
 // s: what it mirrors (reflectance, as a square root) and how rough it is (0: we give it no gloss), for the decals on it
 struct PO { float4 c : SV_Target0; float4 d : SV_Target1; float4 a : SV_Target2; float4 n : SV_Target3; float4 s : SV_Target4; };
 static bool leaf = false;
+// a plant's material map: 1 - red comes through, green is its roughness. leafAway: the side of the leaf one sees is its back; thinLit: what lamps shine through (below 0: nothing said)
+static float leafThin = 0.5, thinLit = -1;
+static bool leafAway = false;
 // Thin surfaces (grass on the ground, cloth, nets), after PS_*_PBR_MATERIAL_TRANSLUCENCY: t how much comes through (the material's
 // "translucency"). front: what is left of the light on the side one sees. Through: what the light behind gives, seen from here;
 // above 0.5 it gathers around the sun
 static float front = 1;
 float Through(float t, float3 n, float3 v, float3 s) {
     const float much = saturate(2 * t), ahead = saturate(2 * t - 1), g = 0.9 * ahead;
-    const float e = exp2((0.0913707 * much * much - 0.0961797) / max(0.2 * t, 1e-4)), edge = 1 - 0.5 * pow(1 - saturate(dot(n, v)), 5);
+    const float e = exp2((0.0913707 * much * much - 0.0961797) / max(0.2 * t, 1e-4)), edge = 1 - 0.5 * pow(1 - saturate(abs(dot(n, v))), 5);
     front = (1 - 0.6 * much) * edge;
     return 0.25 * e * (e * e + 3) * (1 - 0.82838 * ahead) * ((1 - g * g) * pow(max(1 + g * g + 2 * g * dot(v, s), 1e-4), -1.5) + 2) * 0.5 * edge * saturate(-dot(n, s));
 }

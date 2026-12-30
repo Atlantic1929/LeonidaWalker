@@ -160,14 +160,15 @@ void WorldView::DrawSky(Shot& shot) {
     if (shot.cornersOn) {
         const float zero[4] = {}; for (void* t : wideRtv_) ctx->ClearRenderTargetView((ID3D11RenderTargetView*)t, zero);
     }
+    else if (rtActive && wideRtv_[1]) { const float zero[4] = {}; ctx->ClearRenderTargetView((ID3D11RenderTargetView*)wideRtv_[1], zero); }      // (the shadow rays start along the normals)
     shot.glossOn = decals && !orbit && textured && !wire && glossRtv_ && glossSrv_;
     if (shot.glossOn) { const float zero[4] = {}; ctx->ClearRenderTargetView((ID3D11RenderTargetView*)glossRtv_, zero); }
-    if (shot.cornersOn || shot.glossOn) BindTargets(shot);
+    if (shot.cornersOn || shot.glossOn || rtActive) BindTargets(shot);
 }
 
 void WorldView::BindTargets(Shot& shot) {
-    if (!shot.cornersOn && !shot.glossOn) { ctx_->OMSetRenderTargets(shot.nTargets, shot.targets, (ID3D11DepthStencilView*)dsv_); return; }
-    ID3D11RenderTargetView* t[5] = {shot.targets[0], shot.nTargets > 1 ? shot.targets[1] : nullptr, shot.cornersOn ? (ID3D11RenderTargetView*)wideRtv_[0] : nullptr, shot.cornersOn ? (ID3D11RenderTargetView*)wideRtv_[1] : nullptr,
+    if (!shot.cornersOn && !shot.glossOn && !rtActive) { ctx_->OMSetRenderTargets(shot.nTargets, shot.targets, (ID3D11DepthStencilView*)dsv_); return; }
+    ID3D11RenderTargetView* t[5] = {shot.targets[0], shot.nTargets > 1 ? shot.targets[1] : nullptr, shot.cornersOn ? (ID3D11RenderTargetView*)wideRtv_[0] : nullptr, shot.cornersOn || rtActive ? (ID3D11RenderTargetView*)wideRtv_[1] : nullptr,
         shot.glossOn ? (ID3D11RenderTargetView*)glossRtv_ : nullptr};
     ctx_->OMSetRenderTargets(shot.glossOn ? 5 : 4, t, (ID3D11DepthStencilView*)dsv_);
 }
