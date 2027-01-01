@@ -146,6 +146,11 @@ If it stutters, switch off **RT shadows** and close other programs that use vide
 [docs/TECHNICAL.md](docs/TECHNICAL.md) has the file formats, material rules, what is still a stand-in, and the testing options;
 [docs/CODE_MAP.md](docs/CODE_MAP.md) says where in the source what is.
 
+## Reverse engineering
+
+The game keeps numbers instead of names for most of what its materials and records hold. [Names of the numbers](docs/reverse-engineering/NAMES.md)
+is my table of what they are: the name, where it could be found, and in a few words what each one does.
+
 ## Contributing
 
 Found a bug, or something that does not look right? **Pull requests are welcome.** If you cannot fix it yourself,
