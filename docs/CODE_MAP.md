@@ -16,9 +16,15 @@ Where to look for what. Every file starts with a line that says what it holds.
 | decals, tyre marks, dirt on roads | `src/render/decals.cpp`, `src/shaders/world/surface.hlsl` |
 | ground raised by its height maps | `src/shaders/raised.hlsl`, `Raise` in `src/render/bind.cpp` |
 | depth in flat surfaces (parallax) | `src/shaders/world/deep.hlsl`, `Depth` in `src/materials/part_maker.cpp` |
+| the sea's waves | `src/render/ocean.cpp` (spectrum, transform, maps), `Sea` in `src/shaders/water.hlsl` |
+| rivers and canals that flow | `PartMaker::Water` in `src/materials/water_parts.cpp` (pictures of a tile), `River` in `src/shaders/water.hlsl` |
+| waves that break on the shore | `src/render/shore.cpp` (files, maps, the raised grid), `src/shaders/shore.hlsl`; which map tile lies where: `src/render/shore_tiles.h` |
+| algae and dirt on the water | `PartMaker::Scum` in `src/materials/water_parts.cpp`, `src/shaders/scum.hlsl` |
 | water | `src/render/water.cpp`, `src/shaders/water.hlsl` (still), `flow.hlsl` (running); from the file: `src/materials/water_parts.cpp` |
 | sun, sky, exposure, colours of the hour | `src/render/light.cpp`, `sky.cpp`; the game's settings: `src/formats/timecycle_files.cpp` |
 | clouds | `src/render/clouds.cpp`, `src/shaders/clouds.hlsl` |
+| wind in trees | `src/render/wind.cpp` (its speed, the plants' files), `src/shaders/wind.hlsl` (how they bend) |
+| hanging cloth, ropes | `src/world/cloth.cpp` (the game's sheets and our solver), `src/render/cloths.cpp` (who moves), `src/shaders/cloth.hlsl` |
 | rain, puddles | `src/render/rain.cpp` (drops), `weather_draw.cpp`, `src/shaders/world/wet_ground.hlsl` |
 | lamps near, city lights and lit windows far | `src/render/lamps.cpp`, `src/shaders/world/lamps.hlsl`; `src/render/far_lamps.cpp`, `src/shaders/far_lights.hlsl` |
 | glowing signs, screens | `src/materials/glow.cpp`, `src/shaders/world/glow.hlsl` |
@@ -29,6 +35,7 @@ Where to look for what. Every file starts with a line that says what it holds.
 | where things stand on the map, interiors, lamps, what scripts load | `src/world/world_index.cpp` (makes the index), `src/ui/world_load.cpp` (loads it) |
 | batch LODs | `src/ui/batch_lods.cpp` |
 | clothes, hair, bones, the GLB file | `src/characters` |
+| vehicles: looks, parts, paint, where wheels go, what is written on them | `src/vehicles/garage_data.cpp`; stickers and liveries `stickers.cpp`; the tab `src/ui/vehicle_tab.cpp`, its GLB `src/ui/garage_glb.cpp` |
 | reading the game's archives | `src/formats/rpf9.cpp`; `.ttpf`: `src/formats/ttpf.cpp` |
 | a tab, a panel, a setting | `src/ui` (table below) |
 | what the program is started with | `src/ui/command_line.cpp` |
@@ -45,8 +52,11 @@ Where to look for what. Every file starts with a line that says what it holds.
 - **`materials`**: `native_mesh` opens a model, `part_maker` makes each of its parts
 - **`render`**: everything drawn
 - **`shaders`**: `world.hlsl` puts the files of `shaders/world` together; the build puts all of it into the program (`tools/embed_shaders.cpp`)
+- **`vehicles`**: `garage_data` (the game's records: which models make a vehicle, where they go, its 256 paint rows), `stickers`; drawn by `shaders/world/vehicle.hlsl`, `dirt.hlsl` and `shaders/lens.hlsl` (lamps, glass)
 - **`characters`**: `clothes` (the tab), `clothes_data`, `hair`, `rig`
 - **`ui`**: windows and tabs
+
+What the numbers in the code stand for: `docs/reverse-engineering/NAMES.md`.
 
 ### Materials: `PartMaker::Make` in `src/materials/part_maker.cpp` is the list of steps
 

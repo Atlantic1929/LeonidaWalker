@@ -10,7 +10,7 @@ I have met so far a name that can be read, and says what each of them does.
 - **mine**: I read the meaning from the shaders or the data and made the name up, after the game's way of naming (small letters, no
   spaces, `_layer0`, `tex`, `uvset`). Do not take it for the real one.
 
-235 names are the game's, 141 are made up. There are names only, nothing of the game's files. Found a real one? Open a pull request.
+236 names are the game's, 177 are made up. There are names only, nothing of the game's files. Found a real one? Open a pull request.
 How the formats and materials work is in the [technical notes](../TECHNICAL.md).
 
 ## Pictures a material names
@@ -47,6 +47,8 @@ How the formats and materials work is in the [technical notes](../TECHNICAL.md).
 | `8fc59620` | `flowtexture` | game | Which way a river or canal runs, by map tile |
 | `e0548ad3` | `watersurfacemaptexture` | game | How rough and how foamy it is there |
 | `8adb8480` | `materialid` | game | Cloth: which fabric each thread belongs to |
+| `0cd27763` | `vehicledetailbumparray` | mine | Relief and shade of the small pictures on vehicles, 64 layers; set by the engine |
+| `7c0055b9` | `vehicledetailarray` | mine | Relief and shade of the small pictures on vehicles, 64 layers; set by the engine |
 
 ## Pictures of ground and two-layer materials
 
@@ -262,6 +264,7 @@ How the formats and materials work is in the [technical notes](../TECHNICAL.md).
 
 | Number | Name | | What it is |
 |---|---|---|---|
+| `e4df46d5` | `default` | game | Hanging cloth: the mask that says how free each point is, 0 where it is fixed |
 | `e6e17f14` | `name` | game | Name of a record |
 | `01166164` | `position` | game | Where something is, how it is turned |
 | `77dd4010` | `rotation` | game | Where something is, how it is turned |
@@ -291,6 +294,15 @@ How the formats and materials work is in the [technical notes](../TECHNICAL.md).
 | `89ae90e2` | `particleeffectextension` | mine | Smoke, steam, falling water fixed to an object |
 | `69dfc05e` | `particleeffects` | mine | Smoke, steam, falling water fixed to an object |
 | `b0199551` | `distantlights` | mine | Lamps of the far city |
+| `4855cde5` | `sourceradius` | mine | Radius of the disc a lamp shines from, a half float |
+| `0f2b5a97` | `sourceoffset` | mine | How far before its place that disc lies, metres |
+| `ce7e06a1` | `sourcetexture` | mine | Picture on that disc, seen in mirrors |
+| `3593c602` | `projectedtexture` | mine | Picture a lamp throws |
+| `2dcc9acc` | `vehicleadverts` | mine | What a taxi shows on its roof, one advert or several |
+| `bf99f5ba` | `advertpictures` | mine | Pictures of those adverts |
+| `38e6c28a` | `coronasize` | mine | Size of the halo around a lamp |
+| `88a2b1fb` | `coronaintensity` | mine | Strength of that halo, 0: none |
+| `9639a173` | `coronazbias` | mine | How far the halo is pulled towards the camera, metres |
 
 ## Vehicles: records (packs/packs/base/data/vehicles/vehicle_metadata)
 
@@ -337,6 +349,11 @@ How the formats and materials work is in the [technical notes](../TECHNICAL.md).
 | `47cb0e95` | `platestyle` | mine | A kind of plate; its letters; which characters are drawn by lot |
 | `085e175b` | `platepattern` | mine | A kind of plate; its letters; which characters are drawn by lot |
 | `52cb3c20` | `effect_dirt` | mine | How dirty a look is |
+| `41f487cd` | `effect_tyretextures` | mine | Swaps the pictures of a tyre |
+| `08b2439a` | `effect_wearstate` | mine | How worn a group of materials is: one of six states |
+| `6c7b873d` | `effect_signtext` | mine | Writes a name or a number on a board of the body |
+| `476dd145` | `effect_signcolour` | mine | Another colour for that writing |
+| `51aab7c1` | `effect_requires` | mine | Names a slot; seen on parts that take something away. What for is not known |
 
 ## Vehicles: fields
 
@@ -384,6 +401,26 @@ How the formats and materials work is in the [technical notes](../TECHNICAL.md).
 | `e4d5f535` | `dirtwetheightmax` | mine | How high up it is wet (sea planes) |
 | `25aeac08` | `mudmin` | mine | Mud |
 | `c43ee072` | `mudmax` | mine | Mud |
+| `5f89e0d0` | `wearstate` | mine | One of six, from hardly to badly worn |
+| `f3b8348a` | `tyretextures` | mine | The pictures of a tyre |
+| `fa5a80cc` | `tyreramptexture` | mine | Colour and material, gloss, relief |
+| `73702d04` | `tyreglosstexture` | mine | Colour and material, gloss, relief |
+| `ad349a5b` | `tyrebumptexture` | mine | Colour and material, gloss, relief |
+| `892f1b11` | `slot_tyretread` | mine | Slots for the pictures of tyres |
+| `17937b6a` | `slot_tyrewall` | mine | Slots for the pictures of tyres |
+| `fb87b9b9` | `slot_tyretreadrear` | mine | Slots for the pictures of tyres |
+| `e8cb93ed` | `slot_tyrewallrear` | mine | Slots for the pictures of tyres |
+| `7f3b51ab` | `signtext` | mine | The writing; what stands before and behind a number drawn by lot |
+| `964a087f` | `signprefix` | mine | The writing; what stands before and behind a number drawn by lot |
+| `100c1a48` | `signsuffix` | mine | The writing; what stands before and behind a number drawn by lot |
+| `8a820c77` | `signdigits` | mine | How many digits are drawn by lot |
+| `21461ec6` | `signfont` | mine | Font of the writing |
+| `7e4aa646` | `signsize` | mine | Size; distance from the top edge |
+| `b367e962` | `signtop` | mine | Size; distance from the top edge |
+| `f432a338` | `signboard` | mine | Which board: in the record, in the material |
+| `edaa0f86` | `signboardindex` | mine | Which board: in the record, in the material |
+| `fd6a4671` | `signcolour` | mine | Red in the lowest byte |
+| `4796e03f` | `hidesbones` | mine | Set on records that hide |
 
 ## Clothes
 

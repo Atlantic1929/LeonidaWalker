@@ -56,6 +56,9 @@ void Poll();                                  // main thread: uploads decoded te
 bool Busy();                                  // still decoding requested textures
 ID3D11ShaderResourceView* Ramps();            // the vehicles' colour ramps: 8 layers of 256 rows (sRGB), null until decoded
 ID3D11ShaderResourceView* Cube(uint64_t hash);      // six pictures around a point (colours come linear), null until decoded or where there is none
+// The pictures lamps throw, one layer each of 256 x 256 in this order, linear and brighter than 1 where the file is; null until decoded. One list at a time
+ID3D11ShaderResourceView* Beams(const std::vector<uint64_t>& which);
+ID3D11ShaderResourceView* Grain();            // the vehicles' own (64 layers): dust, mud, leather
 ID3D11ShaderResourceView* Detail();           // the game's close-up detail array (32 layers), null until decoded
 void Clear();                                 // drops every uploaded texture
 size_t GpuBytes();

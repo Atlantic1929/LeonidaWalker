@@ -60,7 +60,7 @@ float3 LayerPaint(float3 d, float3 v, float3 t, float a, float keepV, float va, 
 // close-up detail of colour layer l: relief (xy) and brightness around 0 (z), times its mask (m: the material map)
 float3 Detail(int l, float2 uv, float4 m, float sc, float2 dx, float2 dy) {
     float4 s = dtShape[l], h = dtHow[l];
-    if (s.x == 0 && s.w == 0) return 0;
+    if (s.x == 0 && s.w == 0 && dtTable[l].w == 0) return 0;
     float layer = h.y;
     if (layer < 0) {                               // the map's green in 16 steps, through the material's table
         uint q = 2 * ((uint)(m.g * 16) & 15); uint3 b = dtTable[l].xyz >> q & 3;
@@ -83,6 +83,8 @@ float3 Detail(int l, float2 uv, float4 m, float sc, float2 dx, float2 dy) {
     return float3((d.xy * 2 - 1) * s.x, d.z - 0.5) * (h.x < 0 ? m.r : h.x);
 }
 float DetailLight(int l, float3 d) { return max(1 + dtShape[l].w * 2 * clamp(d.z, -0.5, 0.5), 0); }      // colour factor (linear)
+// roughness it adds: one share where it is dark, half another where it is bright
+float DetailDull(int l, float3 d) { const float2 k = float2(int2(dtTable[l].w, dtTable[l].w << 16) >> 16) / 16384; return k.x * saturate(-2 * d.z) + 0.5 * k.y * saturate(2 * d.z); }
 // a stored normal t with detail d on it, scaled by the material's strength
 float3 Fine(float3 t, float3 d, float s) {
     float2 n = t.xy * 2 - 1;

@@ -87,7 +87,7 @@ void LoadWorld(bool rebuild) {
         });
     }
     };
-    if (S.world.timecycle.names().empty()) FromFiles("timecycle", "regions 9", [](rpf9::Archives& a, const world_index::Paths& p) { return timecycle_files::Weathers(a, p.names); }, [](Reply& r) {
+    if (S.world.timecycle.names().empty()) FromFiles("timecycle", "regions 11", [](rpf9::Archives& a, const world_index::Paths& p) { return timecycle_files::Weathers(a, p.names); }, [](Reply& r) {
         if (!r.ok) return;
         auto& w = S.world; w.timecycle.Load(r.head);
         char want[64] = "Sunny", t[16] = "";
@@ -96,6 +96,21 @@ void LoadWorld(bool rebuild) {
         if (GetEnvironmentVariableA("TTPF_LOD", t, sizeof t)) w.lodScale = (float)atof(t);
         for (size_t i = 0; i < w.timecycle.names().size(); i++) if (!_stricmp(w.timecycle.names()[i].c_str(), want)) w.weather = (int)i;
     });
+    if (!S.world.wind.Ready()) {
+        auto data = std::make_shared<std::shared_ptr<Wind::Data>>();
+        S.fromFiles.push_back({std::async(std::launch::async, [p = IndexPaths(), data] { Reply r; try { rpf9::Archives a; a.Open(p.game, p.toc); a.Refresh(); *data = Wind::Read(a); r.ok = true; } catch (std::exception& e) { r.ok = false; r.error = e.what(); } return r; }),
+            [data](Reply& r) { StartLog(r.ok ? "wind read" : r.error.c_str()); if (r.ok) S.world.wind.Set(*data); else S.status = "Could not read the wind: " + r.error; }});
+    }
+    if (!S.world.ocean.Ready()) {
+        auto data = std::make_shared<std::shared_ptr<Ocean::Data>>();
+        S.fromFiles.push_back({std::async(std::launch::async, [p = IndexPaths(), data] { Reply r; try { rpf9::Archives a; a.Open(p.game, p.toc); a.Refresh(); *data = Ocean::Read(a); r.ok = true; } catch (std::exception& e) { r.ok = false; r.error = e.what(); } return r; }),
+            [data](Reply& r) { StartLog(r.ok ? "sea read" : r.error.c_str()); if (r.ok) S.world.ocean.Set(*data); else S.status = "Could not read the sea: " + r.error; }});
+    }
+    if (!S.world.shore.Ready()) {
+        auto data = std::make_shared<std::shared_ptr<Shore::Data>>();
+        S.fromFiles.push_back({std::async(std::launch::async, [p = IndexPaths(), data] { Reply r; try { rpf9::Archives a; a.Open(p.game, p.toc); a.Refresh(); *data = Shore::Read(a); r.ok = true; } catch (std::exception& e) { r.ok = false; r.error = e.what(); } return r; }),
+            [data](Reply& r) { StartLog(r.ok ? "shore read" : r.error.c_str()); if (r.ok) S.world.shore.Set(*data); else S.status = "Could not read the shore: " + r.error; }});
+    }
     if (!S.world.clouds.Ready()) {
         auto data = std::make_shared<std::shared_ptr<Clouds::Data>>();
         S.fromFiles.push_back({std::async(std::launch::async, [p = IndexPaths(), data] { Reply r; try { rpf9::Archives a; a.Open(p.game, p.toc); a.Refresh(); *data = Clouds::Read(a); r.ok = true; } catch (std::exception& e) { r.ok = false; r.error = e.what(); } return r; }),

@@ -50,9 +50,27 @@ bool Fine(HRESULT hr, const char* what) {
 }
 void Unused(const char* what) { Lock one; static std::map<std::string, int> once; if (!once[what]++) Note(what); }
 template <class T> void Drop(T*& p) { if (p) { p->Release(); p = nullptr; } }
+struct Span { const char* what; uint64_t at, size; }; std::vector<Span> spans;      // (testing aid: where buffers lie)
+// testing aid (TTPF_DX12_DRED): what the card was at when it gave up, and what memory it asked for
+void LastWords() {
+    ID3D12DeviceRemovedExtendedData1* x = nullptr; if (!getenv("TTPF_DX12_DRED") || FAILED(dev->QueryInterface(IID_PPV_ARGS(&x)))) return;
+    char b[300]; D3D12_DRED_AUTO_BREADCRUMBS_OUTPUT1 c = {}; D3D12_DRED_PAGE_FAULT_OUTPUT1 f = {};
+    if (SUCCEEDED(x->GetAutoBreadcrumbsOutput1(&c))) for (auto* n = c.pHeadAutoBreadcrumbNode; n; n = n->pNext) {
+        const UINT at = n->pLastBreadcrumbValue ? *n->pLastBreadcrumbValue : 0; if (at >= n->BreadcrumbCount) continue;
+        snprintf(b, sizeof b, "list %s: %u of %u done", n->pCommandListDebugNameA ? n->pCommandListDebugNameA : "?", at, n->BreadcrumbCount); Note(b);
+        for (UINT i = at > 12 ? at - 12 : 0; i < n->BreadcrumbCount && i < at + 6; i++) { snprintf(b, sizeof b, "  %s%u op %d", i == at ? "> " : "", i, (int)n->pCommandHistory[i]); Note(b); }
+    }
+    if (SUCCEEDED(x->GetPageFaultAllocationOutput1(&f))) {
+        snprintf(b, sizeof b, "address %llx", (unsigned long long)f.PageFaultVA); Note(b); int k = 0;
+        for (auto& s : spans) if (f.PageFaultVA + (64 << 20) >= s.at && f.PageFaultVA < s.at + s.size + (64 << 20)) { snprintf(b, sizeof b, "  %s %llx to %llx", s.what, (unsigned long long)s.at, (unsigned long long)(s.at + s.size)); Note(b); }
+        for (auto* n = f.pHeadExistingAllocationNode; n && k++ < 12; n = n->pNext) { snprintf(b, sizeof b, "  there: type %d %s", (int)n->AllocationType, n->ObjectNameA ? n->ObjectNameA : ""); Note(b); }
+        k = 0; for (auto* n = f.pHeadRecentFreedAllocationNode; n && k++ < 12; n = n->pNext) { snprintf(b, sizeof b, "  freed: type %d %s", (int)n->AllocationType, n->ObjectNameA ? n->ObjectNameA : ""); Note(b); }
+    }
+    x->Release();
+}
 uint64_t Done() {
     Lock one;    const uint64_t v = fence->GetCompletedValue(); if (v != UINT64_MAX) return seen = std::max(seen, v);
-    static bool said = false; if (!said) { said = true; Note("the card gave up", dev->GetDeviceRemovedReason()); } return seen = now;      // nothing runs any more
+    static bool said = false; if (!said) { said = true; Note("the card gave up", dev->GetDeviceRemovedReason()); LastWords(); } return seen = now;      // nothing runs any more
 }
 void WaitFor(uint64_t v) {
     if (seen >= v || Done() >= v) return;
@@ -64,6 +82,9 @@ void WaitFor(uint64_t v) {
 // ------------------------------------------------------------ memory: pieces of large blocks, given back when the card is done with them
 struct Mem { int kind = -1, block = 0; uint64_t at = 0, size = 0, gpu = 0; uint8_t* cpu = nullptr; ID3D12Resource* buffer = nullptr; ID3D12Heap* heap = nullptr; };
 enum { Local, Shared, Pictures, Large, Small };    // the card's, the computer's (both seen as buffers), the card's for textures (up to 64 KB; larger); constants (see below)
+// A constant buffer is given to the card by its address alone: a shader that declares a larger one than is bound (vehicles: 53 KB, mostly 320 bytes
+// bound) lets the card read on behind it. At the end of a block there was nothing, and the card gave up. Hence this much more after each block
+constexpr uint64_t kBehind = 65536;                  // (no constant buffer is larger)
 struct Room {
     D3D12_HEAP_TYPE type; bool pictures; uint64_t step, blockSize, alone;      // alone: from this size on a block of its own, so that what comes and goes leaves no holes
     struct Block { ID3D12Resource* buffer = nullptr; ID3D12Heap* heap = nullptr; uint8_t* cpu = nullptr; uint64_t gpu = 0, size = 0, most = 0; bool own = false; std::map<uint64_t, uint64_t> free; };
@@ -83,9 +104,9 @@ struct Room {
             D3D12_HEAP_DESC d = {}; d.SizeInBytes = b.size; d.Properties = hp; d.Flags = D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES;
             if (!Fine(dev->CreateHeap(&d, IID_PPV_ARGS(&b.heap)), "a block for textures")) return false;
         } else {
-            D3D12_RESOURCE_DESC d = {}; d.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER; d.Width = b.size; d.Height = d.DepthOrArraySize = d.MipLevels = 1; d.SampleDesc.Count = 1; d.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+            D3D12_RESOURCE_DESC d = {}; d.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER; d.Width = b.size + kBehind; d.Height = d.DepthOrArraySize = d.MipLevels = 1; d.SampleDesc.Count = 1; d.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
             if (!Fine(dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &d, type == D3D12_HEAP_TYPE_UPLOAD ? D3D12_RESOURCE_STATE_GENERIC_READ : D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&b.buffer)), "a block for buffers")) return false;
-            b.gpu = b.buffer->GetGPUVirtualAddress(); if (type == D3D12_HEAP_TYPE_UPLOAD) { D3D12_RANGE none = {}; b.buffer->Map(0, &none, (void**)&b.cpu); }
+            b.gpu = b.buffer->GetGPUVirtualAddress(); spans.push_back({type == D3D12_HEAP_TYPE_UPLOAD ? "shared" : "local", b.gpu, b.size}); if (type == D3D12_HEAP_TYPE_UPLOAD) { D3D12_RANGE none = {}; b.buffer->Map(0, &none, (void**)&b.cpu); }
         }
         if (b.size > size) b.free[size] = b.size - size; b.most = b.size - size;
         int i = 0; while (i < (int)blocks.size() && blocks[i].size) i++; if (i == (int)blocks.size()) blocks.emplace_back(); blocks[i] = std::move(b);
@@ -794,6 +815,7 @@ bool MakeAll(std::string& why) {
 
 bool On() { return device != nullptr; }
 ID3D12Device* Device() { return dev; }
+void Lies(const char* what, ID3D12Resource* r) { if (!r) return; Lock one; spans.push_back({what, r->GetGPUVirtualAddress(), r->GetDesc().Width}); }
 ID3D12CommandQueue* Queue() { return queue; }
 ID3D12Resource* Of(ID3D11Texture2D* t) { return t ? static_cast<Tex2*>(t)->img.res : nullptr; }
 void HandOver(ID3D11Texture2D* const* t, int n) { for (int i = 0; i < n; i++) Need(static_cast<Tex2*>(t[i])->img, D3D12_RESOURCE_STATE_COMMON); Submit(); }
@@ -808,6 +830,7 @@ LONG WINAPI Broke(EXCEPTION_POINTERS* e) {
 bool Create(HWND w, IDXGIAdapter* card, ID3D11Device** d, ID3D11DeviceContext** c, IDXGISwapChain** s, std::string& why) {
     if (getenv("TTPF_DX12_DEBUG")) { ID3D12Debug* g = nullptr; const HRESULT hr = D3D12GetDebugInterface(IID_PPV_ARGS(&g)); if (SUCCEEDED(hr)) { g->EnableDebugLayer(); g->Release(); } else { Note("no debug layer on this computer", hr); char p[MAX_PATH] = "none"; GetModuleFileNameA(GetModuleHandleA("D3D12Core.dll"), p, MAX_PATH); Note(p); } }      // testing aid
     if (getenv("TTPF_DX12_DEBUG")) SetUnhandledExceptionFilter(Broke);
+    if (getenv("TTPF_DX12_DRED")) { ID3D12DeviceRemovedExtendedDataSettings* x = nullptr; if (SUCCEEDED(D3D12GetDebugInterface(IID_PPV_ARGS(&x)))) { x->SetAutoBreadcrumbsEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON); x->SetPageFaultEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON); x->Release(); } }
     IDXGIFactory4* f = nullptr; if (FAILED(CreateDXGIFactory2(0, IID_PPV_ARGS(&f)))) { why = "no DXGI"; return false; }
     if (card) { adapter = card; adapter->AddRef(); } else f->EnumWarpAdapter(IID_PPV_ARGS(&adapter));
     bool ok = adapter && Fine(D3D12CreateDevice(adapter, D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&dev)), "Direct3D 12"); if (!ok) why = "no Direct3D 12 on this card";

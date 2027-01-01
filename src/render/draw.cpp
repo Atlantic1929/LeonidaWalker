@@ -29,11 +29,11 @@ void WorldView::Draw(float w, float h) {
     if (kWear) wear = (float)atof(kWear);
     draws = 0;
     shot.waterPass = textured && !wire && waterPs_ && depthSrv_ && sceneSrv_ && (waterMap_[3] || orbit);      // (the model viewer has no water map)
-    UploadInstances(shot); PERF("upload");
+    UploadInstances(shot); MoveCloths(shot); PERF("upload");
     if (!shot.inst.empty() && instVb_) {
         Parts parts;
         DrawSolid(shot, parts); PERF("solid");
-        DrawDecals(shot, parts);
+        DrawStickers(shot, parts); DrawDecals(shot, parts);
     }
     PERF("decals");
     DrawCorners(shot); PERF("corners");
@@ -58,6 +58,11 @@ void WorldView::Draw(float w, float h) {
 
 // the targets, cleared
 void WorldView::BeginPicture(Shot& shot) {
+    if (wind.Ready()) {
+        static const bool still = getenv("TTPF_TIME") != nullptr; auto v = [&](const char* n) { return timecycle.Var(weather, n, 0); };
+        const Wind::Weather w = {v("wind.least"), v("wind.most"), v("rain.angle"), v("gust.chance"), {v("gust.speed0"), v("gust.speed1")}, {v("gust.time0"), v("gust.time1")}, {v("gust.up0"), v("gust.up1")}, {v("gust.down0"), v("gust.down1")}};
+        wind.NewFrame(); wind.Step(ImGui::GetIO().DeltaTime, w, still);
+    }
     ID3D11DeviceContext* ctx = ctx_;
     ctx->OMGetRenderTargets(1, &shot.oldRtv, &shot.oldDsv);
     ctx->RSGetViewports(&shot.nvp, &shot.oldVp);
@@ -83,11 +88,11 @@ void WorldView::BeginPicture(Shot& shot) {
 // the constants of a draw: a buffer for each combination, written once a frame
 void WorldView::Constants(Shot& shot, float textured, float wirePass, float waterPass, float alphaMode, float layered, float normalMode, float masked, float sharpen) {
     ID3D11DeviceContext* ctx = ctx_;
-    float key[37] = {textured, wirePass, waterPass, alphaMode, layered, normalMode, masked, sharpen};
-    memcpy(key + 8, shot.one, 112); key[36] = shot.fine;
+    float key[41] = {textured, wirePass, waterPass, alphaMode, layered, normalMode, masked, sharpen};
+    memcpy(key + 8, shot.one, 128); key[40] = shot.fine;
     CbSlot* slot = nullptr;
     uint64_t hash = 14695981039346656037ull;
-    for (int a = 0; a < 37; a++) { uint32_t u; memcpy(&u, key + a, 4); hash = (hash ^ u) * 1099511628211ull; hash ^= hash >> 29; }
+    for (int a = 0; a < 41; a++) { uint32_t u; memcpy(&u, key + a, 4); hash = (hash ^ u) * 1099511628211ull; hash ^= hash >> 29; }
     for (auto [at, to] = cbAt_.equal_range(hash); at != to; ++at) if (!memcmp(cbs_[at->second].key, key, sizeof key)) { slot = &cbs_[at->second]; break; }
     if (!slot) {
         D3D11_BUFFER_DESC bd = {}; bd.ByteWidth = sizeof(CB); bd.Usage = D3D11_USAGE_DYNAMIC; bd.BindFlags = D3D11_BIND_CONSTANT_BUFFER; bd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;

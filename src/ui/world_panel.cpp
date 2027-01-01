@@ -106,6 +106,7 @@ void DrawWorldOptions() {
     box("Fog", &w.fog, "The haze of this weather and hour");
     box("Clouds", &w.cloudsOn, "The game's clouds for this weather, with their shadows");
     box("Rain", &w.rainOn, "Falling drops, wet ground and puddles in the weathers that have rain");
+    box("Wind", &w.windOn, "Trees, plants and hanging cloth move in the wind of this weather, with its gusts");
     box("Occlusion", &w.aoOn, "Corners and what lies under things get less of the sky's light");
     const std::string rays = std::string("Ray traced sun shadows (Direct3D 12, DXR 1.1): ") + rt::Status();
     ImGui::BeginDisabled(!rt::Available()); box("RT shadows", &w.rtShadows, rays.c_str()); ImGui::EndDisabled();

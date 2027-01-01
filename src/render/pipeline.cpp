@@ -78,6 +78,12 @@ bool WorldView::CreatePipeline() {
             dev_->CreateVertexShader(made[3]->GetBufferPointer(), made[3]->GetBufferSize(), nullptr, (ID3D11VertexShader**)&roomVs_); dev_->CreateInputLayout(rl.data(), (UINT)rl.size(), made[3]->GetBufferPointer(), made[3]->GetBufferSize(), (ID3D11InputLayout**)&roomLayout_); made[3]->Release();
         }
     }
+    {   // plants in the wind
+        ID3DBlob* b = nullptr; if (CompileShader((std::string(shaders::world) + shaders::wind).c_str(), "windvs", "vs_5_0", &b)) { dev_->CreateVertexShader(b->GetBufferPointer(), b->GetBufferSize(), nullptr, (ID3D11VertexShader**)&windVs_); b->Release(); }
+    }
+    {   // cloth
+        ID3DBlob* b = nullptr; if (CompileShader((std::string(shaders::world) + shaders::cloth).c_str(), "clothvs", "vs_5_0", &b)) { dev_->CreateVertexShader(b->GetBufferPointer(), b->GetBufferSize(), nullptr, (ID3D11VertexShader**)&clothVs_); b->Release(); }
+    }
     {   // ground raised near the camera
         const std::string t = std::string("#define KIND 3\n") + "#define SOLID 0\n" + shaders::world + shaders::raised; ID3DBlob* b = nullptr;
         if (CompileShader(t.c_str(), "raisedvs", "vs_5_0", &b)) { dev_->CreateVertexShader(b->GetBufferPointer(), b->GetBufferSize(), nullptr, (ID3D11VertexShader**)&raisedVs_); b->Release(); }
@@ -123,15 +129,18 @@ bool WorldView::CreatePipeline() {
         psb->Release();
     }
     if (samples_ > 1) {
-        std::string ws = std::string(shaders::world) + shaders::water;
-        if (CompileShader(ws.c_str(), "wps", "ps_4_1", &psb)) {
+        std::string ws = std::string(shaders::world) + shaders::shore + shaders::water;
+        if (CompileShader((std::string(shaders::world) + shaders::shore).c_str(), "shvs", "vs_5_0", &vsb)) { dev_->CreateVertexShader(vsb->GetBufferPointer(), vsb->GetBufferSize(), nullptr, (ID3D11VertexShader**)&shoreVs_); vsb->Release(); }
+        if (CompileShader(ws.c_str(), "wps", "ps_5_0", &psb)) {
             dev_->CreatePixelShader(psb->GetBufferPointer(), psb->GetBufferSize(), nullptr, (ID3D11PixelShader**)&waterPs_);
             psb->Release();
         }
-        if (CompileShader((ws + shaders::flow).c_str(), "fps", "ps_4_1", &psb)) {
+        if (CompileShader((ws + shaders::flow).c_str(), "fps", "ps_5_0", &psb)) {
             dev_->CreatePixelShader(psb->GetBufferPointer(), psb->GetBufferSize(), nullptr, (ID3D11PixelShader**)&flowPs_);
             psb->Release();
         }
+        if (CompileShader((ws + shaders::lens).c_str(), "gps", "ps_5_0", &psb)) { dev_->CreatePixelShader(psb->GetBufferPointer(), psb->GetBufferSize(), nullptr, (ID3D11PixelShader**)&lensPs_); psb->Release(); }
+        if (CompileShader((ws + shaders::scum).c_str(), "sps", "ps_5_0", &psb)) { dev_->CreatePixelShader(psb->GetBufferPointer(), psb->GetBufferSize(), nullptr, (ID3D11PixelShader**)&scumPs_); psb->Release(); }
         if (CompileShader((ws + shaders::particle).c_str(), "pps", "ps_5_0", &psb)) { dev_->CreatePixelShader(psb->GetBufferPointer(), psb->GetBufferSize(), nullptr, (ID3D11PixelShader**)&partPs_); psb->Release(); }
         if (CompileShader((ws + shaders::particle).c_str(), "pvs", "vs_5_0", &psb)) { dev_->CreateVertexShader(psb->GetBufferPointer(), psb->GetBufferSize(), nullptr, (ID3D11VertexShader**)&partVs_); psb->Release(); }
         if (CompileShader((std::string(shaders::world) + shaders::rain).c_str(), "rps", "ps_5_0", &psb)) { dev_->CreatePixelShader(psb->GetBufferPointer(), psb->GetBufferSize(), nullptr, (ID3D11PixelShader**)&rainPs_); psb->Release(); }
@@ -194,6 +203,9 @@ bool WorldView::CreatePipeline() {
     bl.RenderTarget[0].SrcBlendAlpha = D3D11_BLEND_ZERO; bl.RenderTarget[0].DestBlendAlpha = D3D11_BLEND_ONE; bl.RenderTarget[0].BlendOpAlpha = D3D11_BLEND_OP_ADD;
     bl.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL;
     dev_->CreateBlendState(&bl, (ID3D11BlendState**)&blendAlpha_);
+    {   // lenses: what the shader adds, and how much of each colour it lets through
+        D3D11_BLEND_DESC g = bl; g.IndependentBlendEnable = TRUE; g.RenderTarget[0].SrcBlend = D3D11_BLEND_ONE; g.RenderTarget[0].DestBlend = D3D11_BLEND_SRC1_COLOR; dev_->CreateBlendState(&g, (ID3D11BlendState**)&blendLens_);
+    }
     {   // glass: what is behind it keeps its corners (ao.cpp), its own light has none
         D3D11_BLEND_DESC g = bl; g.IndependentBlendEnable = TRUE; g.RenderTarget[1] = g.RenderTarget[2] = g.RenderTarget[3] = bl.RenderTarget[0];
         g.RenderTarget[2].SrcBlend = D3D11_BLEND_ZERO; g.RenderTarget[3].RenderTargetWriteMask = 0; dev_->CreateBlendState(&g, (ID3D11BlendState**)&blendGlass_);
@@ -282,7 +294,7 @@ void WorldView::Release() {
 }
 
 void WorldView::Shutdown() {
-    Clear(); Release(); clouds.Release(true); rain.Clear();
+    Clear(); Release(); clouds.Release(true); rain.Clear(); wind.Release(); ocean.Release(); shore.Release(); REL(ID3D11VertexShader, shoreVs_); REL(ID3D11VertexShader, windVs_); REL(ID3D11VertexShader, clothVs_);
     for (int k = 0; k < 2; k++) { REL(ID3D11DepthStencilView, roofDsv_[k]); REL(ID3D11ShaderResourceView, roofSrv_[k]); REL(ID3D11Texture2D, roofTex_[k]); }
     REL(ID3D11Texture2D, roofRead_); REL(ID3D11VertexShader, roofVs_); REL(ID3D11Buffer, roofCb_); REL(ID3D11Buffer, roofInst_); roofInstCap_ = 0; REL(ID3D11VertexShader, farVs_); REL(ID3D11PixelShader, farPs_); REL(ID3D11PixelShader, farJoinPs_); REL(ID3D11ShaderResourceView, farSrv_); REL(ID3D11Buffer, farBuf_); REL(ID3D11Buffer, farCb_); REL(ID3D11ShaderResourceView, farTexSrv_); REL(ID3D11RenderTargetView, farRtv_); REL(ID3D11Texture2D, farTex_); REL(ID3D11BlendState, farAdd_); farCount_ = 0;
     for (void*& p : roomPs_) REL(ID3D11PixelShader, p); REL(ID3D11VertexShader, roomVs_); REL(ID3D11InputLayout, roomLayout_);
@@ -290,7 +302,7 @@ void WorldView::Shutdown() {
     bloom.Shutdown(); ao.Shutdown(); lamps.Release(); REL(ID3D11PixelShader, meterPs_); REL(ID3D11PixelShader, rtDepthPs_);
     REL(ID3D11VertexShader, raisedVs_); REL(ID3D11HullShader, raisedHs_); REL(ID3D11DomainShader, raisedDs_); REL(ID3D11Buffer, raisedCb_);
     REL(ID3D11PixelShader, imposterPs_); REL(ID3D11VertexShader, imposterVs_);
-    REL(ID3D11PixelShader, waterPs_); REL(ID3D11PixelShader, flowPs_); REL(ID3D11PixelShader, partPs_); REL(ID3D11VertexShader, partVs_); REL(ID3D11Buffer, partCb_); REL(ID3D11ShaderResourceView, partSrv_); REL(ID3D11Buffer, partBuf_); partCap_ = 0; REL(ID3D11VertexShader, flowVs_); REL(ID3D11PixelShader, cablePs_); REL(ID3D11VertexShader, cableVs_); REL(ID3D11VertexShader, skyVs_); REL(ID3D11PixelShader, skyPs_); REL(ID3D11Buffer, skyCb_); REL(ID3D11Buffer, gradeCb_); REL(ID3D11ShaderResourceView, skySrv_); REL(ID3D11Texture2D, skyTex_); for (auto& n : noise_) REL(ID3D11ShaderResourceView, n); REL(ID3D11PixelShader, foliagePs_); for (auto& k : kindPs_) REL(ID3D11PixelShader, k); for (auto& w : waterMap_) REL(ID3D11ShaderResourceView, w);
+    REL(ID3D11PixelShader, waterPs_); REL(ID3D11PixelShader, flowPs_); REL(ID3D11PixelShader, lensPs_); REL(ID3D11BlendState, blendLens_); REL(ID3D11PixelShader, scumPs_); REL(ID3D11PixelShader, partPs_); REL(ID3D11VertexShader, partVs_); REL(ID3D11Buffer, partCb_); REL(ID3D11ShaderResourceView, partSrv_); REL(ID3D11Buffer, partBuf_); partCap_ = 0; REL(ID3D11VertexShader, flowVs_); REL(ID3D11PixelShader, cablePs_); REL(ID3D11VertexShader, cableVs_); REL(ID3D11VertexShader, skyVs_); REL(ID3D11PixelShader, skyPs_); REL(ID3D11Buffer, skyCb_); REL(ID3D11Buffer, gradeCb_); REL(ID3D11ShaderResourceView, skySrv_); REL(ID3D11Texture2D, skyTex_); for (auto& n : noise_) REL(ID3D11ShaderResourceView, n); REL(ID3D11PixelShader, foliagePs_); for (auto& k : kindPs_) REL(ID3D11PixelShader, k); for (auto& w : waterMap_) REL(ID3D11ShaderResourceView, w);
     REL(ID3D11VertexShader, vs_); REL(ID3D11PixelShader, ps_); REL(ID3D11InputLayout, layout_); REL(ID3D11Buffer, cb_); REL(ID3D11Buffer, instVb_);
     REL(ID3D11Buffer, waterVb_); REL(ID3D11Buffer, waterIb_); REL(ID3D11Buffer, waterInst_);
     REL(ID3D11VertexShader, lineVs_); REL(ID3D11PixelShader, linePs_); REL(ID3D11InputLayout, lineLayout_); REL(ID3D11Buffer, lineVb_);

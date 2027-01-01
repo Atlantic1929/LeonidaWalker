@@ -29,7 +29,7 @@ add_custom_command(
 add_custom_target(shader_text DEPENDS ${CMAKE_BINARY_DIR}/shaders.stamp)
 
 # the program's own files, by module (docs/CODE_MAP.md); crypt.cpp is a small library of its own, below
-set(MODULES core formats world materials render characters ui)
+set(MODULES core formats world materials render characters vehicles ui)
 set(FILES)
 set(FOLDERS)
 foreach(m ${MODULES})

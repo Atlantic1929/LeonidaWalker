@@ -85,7 +85,7 @@ void WorldView::Pick(const float* dir, const std::vector<std::pair<int, int>>& i
             const WorldSubmesh& s = mo.subs[si]; if (s.level) continue;
             if (s.sdf || (size_t)s.first + s.count > q.idx.size()) continue;
             bool soft = c.entity < 0 || s.fade || s.adecal;
-            if (!soft && !s.blend && s.diffuse) { int alpha = 0; bool bad = false; if (atlas::Get(s.diffuse, &bad, &alpha)) soft = alpha == 2 && s.bucket != 0 && s.bucket != 3; }
+            if (!soft && !s.blend && s.diffuse) { int alpha = 0; bool bad = false; if (atlas::Get(s.diffuse, &bad, &alpha)) soft = (alpha == 2 && s.bucket != 0 && s.bucket != 3) || (alpha == 1 && s.bucket == 2); }
             if (soft && c.entity >= 0 && !decals) continue;
             for (uint32_t j = s.first; j + 2 < s.first + s.count; j += 3) {
                 const float *A = &q.pos[(size_t)q.idx[j] * 3], *B = &q.pos[(size_t)q.idx[j + 1] * 3], *C = &q.pos[(size_t)q.idx[j + 2] * 3];

@@ -32,7 +32,7 @@ static const char* const kWanted =
     "local_atmosphere_light_pollution_intensity local_atmosphere_light_pollution_color_r local_atmosphere_light_pollution_color_g local_atmosphere_light_pollution_color_b local_atmosphere_light_pollution_height_bottom local_atmosphere_light_pollution_height_top local_atmosphere_light_pollution_falloff local_atmosphere_light_pollution_cone "
     "postfx_grad_top_col_r postfx_grad_top_col_g postfx_grad_top_col_b postfx_grad_top_col_mult postfx_grad_middle_col_r postfx_grad_middle_col_g postfx_grad_middle_col_b postfx_grad_middle_col_mult "
     "postfx_grad_bottom_col_r postfx_grad_bottom_col_g postfx_grad_bottom_col_b postfx_grad_bottom_col_mult postfx_grad_midpoint postfx_intensity_bloom sky_scattering_sun_disk_intensity_multiplier "
-    "postfx_scotopic_col_r postfx_scotopic_col_g postfx_scotopic_col_b postfx_scotopic_blue_shift_intensity postfx_scotopic_weight_scale postfx_scotopic_weight_bias";
+    "postfx_scotopic_col_r postfx_scotopic_col_g postfx_scotopic_col_b postfx_scotopic_blue_shift_intensity postfx_scotopic_weight_scale postfx_scotopic_weight_bias water_ocean_beaufort_scale water_ocean_fetch";
 
 static Value Num(double n) { Value v; v.type = Value::Number; v.n = n; return v; }
 static Value Str(std::string s) { Value v; v.type = Value::String; v.s = std::move(s); return v; }
@@ -119,7 +119,9 @@ static std::vector<std::pair<std::string, double>> Rain(const std::string& list,
         const std::string use = list.substr(p, list.find("</item>", p) - p); const size_t m = use.find("<modprecipitation>w_mod_precip_"); if (m == std::string::npos) continue;
         const std::string mod = use.substr(m + 18, use.find('<', m + 18) - m - 18); any = true; least = std::min(least, mod.find("heavyrain") != std::string::npos ? 1.0 : mod.find("rain") != std::string::npos ? 0.5 : 0.0);
     }
-    const bool added = !own && any && least > 0; out = {{"rain.on", own || added ? 1.0 : 0.0}, {"rain.added", added ? least : -1.0}, {"rain.wind", (value("windmin") + value("windmax")) / 2}, {"rain.angle", value("windangle")}}; return out;
+    const bool added = !own && any && least > 0; out = {{"rain.on", own || added ? 1.0 : 0.0}, {"rain.added", added ? least : -1.0}, {"rain.wind", (value("windmin") + value("windmax")) / 2}, {"rain.angle", value("windangle")}, {"wind.least", value("windmin")}, {"wind.most", value("windmax")}, {"gust.chance", value("windgustschance")},
+        {"gust.speed0", value("windgustsspeedmin")}, {"gust.speed1", value("windgustsspeedmax")}, {"gust.time0", value("windgustsdurationmin")}, {"gust.time1", value("windgustsdurationmax")},
+        {"gust.up0", value("windgustsfadeinratiomin")}, {"gust.up1", value("windgustsfadeinratiomax")}, {"gust.down0", value("windgustsfadeoutratiomin")}, {"gust.down1", value("windgustsfadeoutratiomax")}}; return out;
 }
 
 Value Weathers(rpf9::Archives& files, const std::wstring& namesFile) {

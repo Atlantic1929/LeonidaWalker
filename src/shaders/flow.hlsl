@@ -97,7 +97,7 @@ PO fps(VO i) {
     // light through the sheet: its medium, and what lies behind it, seen bent
     float3 ext = max(sg + ab, 1e-6), Tr = exp(-ext * thick);
     float3 body = lerp(sg / ext * (1 - Tr) * lit, col * lit, foam);
-    float3 mir = foam < 1 ? Mirror(i.w, n, toCam, dist) : Amb(n);
+    float3 mir = foam < 1 ? Mirror(i.w, n, toCam, dist, 0) : Amb(n);
     float3 gl = SunL() * pow(saturate(dot(n, normalize(toCam + SunDir()))), 220) * 9 * (1 - foam);
     float3 S = body * (1 - F) + (mir + gl) * F, th = Tr * (1 - foam) * (1 - F);
     if (params.w < 2.5) {

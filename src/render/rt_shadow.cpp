@@ -98,6 +98,7 @@ ID3D12Resource* Buffer(uint64_t size, D3D12_HEAP_TYPE type, D3D12_RESOURCE_FLAGS
     d.Height = 1; d.DepthOrArraySize = 1; d.MipLevels = 1; d.SampleDesc.Count = 1; d.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR; d.Flags = flags;
     ID3D12Resource* r = nullptr;
     if (FAILED(dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &d, state, nullptr, IID_PPV_ARGS(&r)))) return nullptr;
+    dx12::Lies(type == D3D12_HEAP_TYPE_UPLOAD ? "rt upload" : type == D3D12_HEAP_TYPE_READBACK ? "rt readback" : state == D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE ? "rt structure" : "rt buffer", r);
     return r;
 }
 Piece Take(uint64_t size) {

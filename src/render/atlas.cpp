@@ -5,6 +5,7 @@
 #include <chrono>
 #include <future>
 #include <dxgi1_4.h>
+#include <DirectXPackedVector.h>
 #include <pdh.h>
 #include <algorithm>
 #include <cfloat>
@@ -329,8 +330,9 @@ void DecodeLoop() {
 
 // the global detail texture array (relief in rg, brightness in b) the materials pick a layer of by number
 struct DetailArray { std::vector<uint8_t> px; int w = 0, h = 0, n = 0; };
-struct GlobalArray { uint64_t hash; bool mips; std::future<DetailArray> job; ID3D11ShaderResourceView* srv = nullptr; bool asked = false; };
-GlobalArray detailArray{0x682239aa6044d0faull, true}, rampArray{0xfbc2b8d31c2f4684ull, false};     // (rows of a ramp must not mix)
+
+struct GlobalArray { uint64_t hash; bool mips; uint64_t shade = 0; std::future<DetailArray> job; ID3D11ShaderResourceView* srv = nullptr; bool asked = false; };
+GlobalArray detailArray{0x682239aa6044d0faull, true}, rampArray{0xfbc2b8d31c2f4684ull, false}, grainArray{0xce746971acfc8033ull, true, 0xee7b867d853bfca7ull};     // (rows of a ramp must not mix)
 
 DetailArray DecodeDetail(std::wstring file, int idx) {
     DetailArray d;
@@ -471,13 +473,15 @@ void Start(const std::wstring& gameDir) {
     for (int k = std::clamp((int)std::thread::hardware_concurrency() / 2, 2, 8); k > 0; k--) decodeThreads.emplace_back(DecodeLoop);
 }
 
+static void DropBeams();
 void Shutdown() {
     quit = true; cv.notify_all(); maskCv.notify_all(); if (maskThread.joinable()) maskThread.join(); masks.clear(); maskJobs.clear();
     if (scanThread.joinable()) scanThread.join();
     committed.Stop();
     for (auto& d : decodeThreads) d.join();
     decodeThreads.clear();
-    for (GlobalArray* g : {&detailArray, &rampArray}) {
+    DropBeams();
+    for (GlobalArray* g : {&detailArray, &rampArray, &grainArray}) {
         if (g->job.valid()) g->job.wait();
         g->job = {}; g->asked = false;
         if (g->srv) { g->srv->Release(); g->srv = nullptr; }
@@ -733,7 +737,10 @@ static ID3D11ShaderResourceView* Array(GlobalArray& g) {
         std::lock_guard<std::mutex> l(mu);
         g.asked = true;
         auto it = index.find(g.hash);
-        if (it != index.end()) g.job = std::async(std::launch::async, DecodeDetail, files[it->second.file], it->second.index);
+        if (auto b = index.find(g.shade); g.shade && it != index.end() && b != index.end())          // relief and shade are two files there: one here, as in the other
+            g.job = std::async(std::launch::async, [](std::wstring f, int i, std::wstring f2, int i2) { DetailArray d = DecodeDetail(f, i); const DetailArray c = DecodeDetail(f2, i2); if (c.px.size() != d.px.size()) return DetailArray(); for (size_t k = 2; k < d.px.size(); k += 4) d.px[k] = c.px[k]; return d; },
+                files[it->second.file], it->second.index, files[b->second.file], b->second.index);
+        else if (!g.shade && it != index.end()) g.job = std::async(std::launch::async, DecodeDetail, files[it->second.file], it->second.index);
     }
     if (!g.job.valid() || g.job.wait_for(std::chrono::seconds(0)) != std::future_status::ready) return nullptr;
     DetailArray d = g.job.get();
@@ -793,12 +800,48 @@ ID3D11ShaderResourceView* Cube(uint64_t hash) {
     return c.srv;
 }
 
+// --- pictures of lamps
+static struct { std::vector<uint64_t> which; std::future<std::vector<uint16_t>> job; ID3D11ShaderResourceView* srv = nullptr; } beams;
+static void DropBeams() { if (beams.job.valid()) beams.job.wait(); beams.job = {}; beams.which.clear(); if (beams.srv) { beams.srv->Release(); beams.srv = nullptr; } }
+static std::vector<uint16_t> DecodeBeams(std::vector<Entry> list) {
+    const int N = 256; std::vector<uint16_t> out(list.size() * N * N * 4, 0);
+    for (size_t k = 0; k < list.size(); k++) if (list[k].file >= 0) try {
+        ttpf::Archive& ar = Opened(list[k].file); const ttpf::Texture& t = ar.textures.at(list[k].index);
+        int l = 0; while (l + 1 < t.mipCount && (t.width >> l) > N * 2) l++;
+        ttpf::DecodeOptions o; o.normalZ = false; const ttpf::Decoded m = ar.DecodeMip(t, l, o); const bool high = m.codec == ttpf::Codec::BC6H;
+        float lin[256]; for (int v = 0; v < 256; v++) { const float s = v / 255.0f; if (high) { const float y = powf(std::min(s, 254.5f / 255), 2.2f); lin[v] = y / (1 - y); } else lin[v] = s <= 0.04045f ? s / 12.92f : powf((s + 0.055f) / 1.055f, 2.4f); }   // (HDR: back from the tone curve of the decoder)
+        for (int y = 0; y < N; y++) for (int x = 0; x < N; x++) {
+            const int x0 = x * m.width / N, x1 = std::max((x + 1) * m.width / N, x0 + 1), y0 = y * m.height / N, y1 = std::max((y + 1) * m.height / N, y0 + 1); float c[3] = {};
+            for (int j = y0; j < y1; j++) for (int i = x0; i < x1; i++) for (int a = 0; a < 3; a++) c[a] += lin[m.rgba[((size_t)j * m.width + i) * 4 + a]];
+            uint16_t* p = &out[((k * N + y) * N + x) * 4]; for (int a = 0; a < 3; a++) p[a] = DirectX::PackedVector::XMConvertFloatToHalf(c[a] / ((x1 - x0) * (y1 - y0)));
+        }
+    } catch (std::exception& ex) { std::lock_guard<std::mutex> g(mu); LogFail(0, list[k], ex.what()); }
+    return out;
+}
+ID3D11ShaderResourceView* Beams(const std::vector<uint64_t>& which) {
+    if (st != Ready || which.empty()) return nullptr;
+    if (beams.which != which) {
+        DropBeams(); beams.which = which; std::vector<Entry> list; std::lock_guard<std::mutex> l(mu);
+        for (uint64_t h : which) { auto i = index.find(Kept(h)); list.push_back(i == index.end() ? Entry{-1} : i->second); }
+        beams.job = std::async(std::launch::async, DecodeBeams, std::move(list));
+    }
+    if (beams.job.valid() && beams.job.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
+        const std::vector<uint16_t> px = beams.job.get(); D3D11_TEXTURE2D_DESC d = {}; d.Width = d.Height = 256; d.MipLevels = 1; d.ArraySize = (UINT)which.size(); d.Format = DXGI_FORMAT_R16G16B16A16_FLOAT; d.SampleDesc.Count = 1; d.Usage = D3D11_USAGE_IMMUTABLE; d.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+        std::vector<D3D11_SUBRESOURCE_DATA> in; for (size_t k = 0; k < which.size(); k++) in.push_back({&px[k * 256 * 256 * 4], 256 * 8, 0});
+        ID3D11Texture2D* t = nullptr; if (SUCCEEDED(g_dev->CreateTexture2D(&d, in.data(), &t))) {
+            D3D11_SHADER_RESOURCE_VIEW_DESC v = {}; v.Format = d.Format; v.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2DARRAY; v.Texture2DArray.MipLevels = 1; v.Texture2DArray.ArraySize = d.ArraySize;
+            g_dev->CreateShaderResourceView(t, &v, &beams.srv); t->Release(); }
+    }
+    return beams.srv;
+}
+
 ID3D11ShaderResourceView* Detail() { return Array(detailArray); }
+ID3D11ShaderResourceView* Grain() { return Array(grainArray); }
 ID3D11ShaderResourceView* Ramps() { return Array(rampArray); }
 
 bool Busy() {
     std::lock_guard<std::mutex> l(mu);
-    if (st == Scanning) return true;
+    if (st == Scanning || grainArray.job.valid() || beams.job.valid()) return true;
     if (pending > 0 || !jobs.empty()) return true;
     for (auto& [hash, s] : slots) if (s.busy) return true;
     for (auto& [hash, c] : cubes) if (!c.done) return true;

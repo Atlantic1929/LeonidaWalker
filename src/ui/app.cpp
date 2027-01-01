@@ -72,7 +72,7 @@ void Rpf9ModelCommandLine(const std::wstring& name, int lod, const std::wstring&
 }
 
 void Rpf9ModelDraw(float h) {
-    S.inWorld = S.inClothes = false; S.inModel = true;
+    S.inWorld = S.inClothes = S.inVehicles = false; S.inModel = true;
     if (!S.mvInit) {                     // before the answers are taken: its answer may bring a mesh
         S.mv.Init(g_dev, g_ctx); S.mvInit = true;
         S.mv.orbit = true; S.mv.allowRt = S.mv.rtShadows = false; S.mv.fog = S.mv.water = S.mv.grass = false;
@@ -91,14 +91,21 @@ void Rpf9ModelDraw(float h) {
 }
 
 void Rpf9ClothesDraw(float h) {
-    S.inWorld = S.inModel = false; S.inClothes = true;
+    S.inWorld = S.inModel = S.inVehicles = false; S.inClothes = true;
     Rpf9Frame();
     clothes::Draw(h, S.meshes, IndexPaths());
     DrawSettings();
 }
 
+void Rpf9VehiclesDraw(float h) {
+    S.inWorld = S.inModel = S.inClothes = false; S.inVehicles = true;
+    Rpf9Frame();
+    VehiclesDraw(h);
+    DrawSettings();
+}
+
 void Rpf9WorldDraw(float h) {
-    S.inModel = S.inClothes = false;
+    S.inModel = S.inClothes = S.inVehicles = false;
     S.inWorld = true;
     Rpf9Frame();
     float rightW = 360, sp = ImGui::GetStyle().ItemSpacing.x;
@@ -117,7 +124,7 @@ void Rpf9WorldDraw(float h) {
 }
 
 void Rpf9Draw(float h) {
-    S.inWorld = S.inModel = S.inClothes = false;
+    S.inWorld = S.inModel = S.inClothes = S.inVehicles = false;
     Rpf9Frame();
     float leftW = 400, rightW = 300, sp = ImGui::GetStyle().ItemSpacing.x;
     ImGui::BeginChild("r9left", ImVec2(leftW, h), ImGuiChildFlags_Borders);
@@ -218,14 +225,14 @@ std::wstring Rpf9Lapse() {
 }
 
 bool Rpf9Busy() {
-    return (S.inClothes && clothes::Busy()) || !S.started || (S.files && S.files->busy()) || S.pv.loading || S.meshLoading || S.texLoading || !S.cmdOpen.empty() ||
+    return (S.inClothes && clothes::Busy()) || (S.inVehicles && VehiclesBusy()) || !S.started || (S.files && S.files->busy()) || S.pv.loading || S.meshLoading || S.texLoading || !S.cmdOpen.empty() ||
            (S.tab == T_3D && S.mesh.shade == SHADE_TEXTURED && !S.mesh.empty() && atlas::Busy()) || S.worldAuto || !S.fromFiles.empty() ||
            (S.inModel && (S.mvAuto || S.mvFinding || S.mvLoading || (S.mv.textured && atlas::Busy()))) ||
            (S.inWorld && (S.world.pickAt[0] >= 0 || S.worldLoading || S.worldInflight > 0 || (S.world.textured && atlas::Busy())));
 }
 
 void Rpf9Shutdown() {
-    clothes::Shutdown();
+    clothes::Shutdown(); VehiclesShutdown();
     S.worldSteps.stop = true; for (auto& x : S.fromFiles) x.f.wait();
     if (S.worldIndex.valid()) S.worldIndex.wait();
     if (S.worldBuild.valid()) S.worldBuild.wait();

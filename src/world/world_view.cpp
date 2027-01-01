@@ -61,8 +61,8 @@ void WorldView::Adopt(WorldView& b) {
 
 void WorldView::Clear() {
     hits.clear(); hitSel = -1; pickNew = false;
-    for (auto& m : models_) { REL(ID3D11Buffer, m.vb); REL(ID3D11Buffer, m.ib); REL(ID3D11Buffer, m.roomVb); if (m.rt) rt::RemoveModel(m.rt); }
-    rtPending_.clear();
+    for (auto& m : models_) { REL(ID3D11Buffer, m.vb); REL(ID3D11Buffer, m.ib); REL(ID3D11Buffer, m.roomVb); REL(ID3D11ShaderResourceView, m.bones); if (m.rt) rt::RemoveModel(m.rt); }
+    rtPending_.clear(); DropCloths();
     models_.clear(); want_.clear();
     // swapped out, not cleared: a whole-map world holds a few GB here, and clear() keeps the capacity
     bulbs.clear(); std::vector<WorldEntity>().swap(ents_); std::vector<WorldEntitySrc>().swap(src_); std::vector<WorldInstance>().swap(insts_); file_ = {};

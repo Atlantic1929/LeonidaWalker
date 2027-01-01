@@ -47,6 +47,8 @@ void Rpf9WorldMoveTo(const std::wstring& cam);
 void Rpf9WorldCommandLine(const std::wstring& tile, const std::wstring& cam);
 void Rpf9ModelDraw(float height);         // Model mode: one model with the world's materials
 void Rpf9ModelCommandLine(const std::wstring& name, int lod, const std::wstring& cam, const std::wstring& sign, bool standins);
+void Rpf9VehiclesDraw(float height);      // Vehicles mode: one vehicle, its looks and parts
+void Rpf9VehicleCommandLine(const std::wstring& name, const std::wstring& parts, const std::wstring& cam, const std::wstring& save, const std::wstring& lamps, const std::wstring& dirt, bool turning, float studio);
 void Rpf9ClothesDraw(float height);       // Clothes mode: a character and what there is to wear
 std::wstring SaveFileDialog(const std::wstring& def, const wchar_t* filter, const wchar_t* ext);
 extern bool g_modelRequest;               // the archive browser asked for the Model mode

@@ -13,7 +13,8 @@ class NativeMeshes {
 public:
     // sign: the texts of its boards (JSON, special::Special::Write) or the number of a vehicle prop's colour set; detail: adds what the
     // parts are made of; standins: keeps the models the main view does not draw (both for the model viewer)
-    struct Want { std::string path; int drawable = -1, lod = 0; std::string sign; bool detail = false, standins = false; };
+    struct Want { std::string path; int drawable = -1, lod = 0; std::string sign; bool detail = false, standins = false;
+        bool vehicle = false, turning = false; std::vector<uint16_t> without; float wheel[4] = {}; };      // turning: its rotors and propellers blurred, not still; vehicle: a part of a vehicle, its corners keep their material numbers; without: bones whose share of it is left out; wheel: radius of its rim, its own, how its model is scaled across, how much wider it was made (0: no wheel)
     explicit NativeMeshes(const world_index::Paths& paths);
     ~NativeMeshes();
     Reply Mesh(const Want& w);                                        // any thread; throws

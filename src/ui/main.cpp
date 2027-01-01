@@ -24,6 +24,7 @@ using namespace textures;
 bool g_rpf9 = false;     // RPF9 archive browser mode
 bool g_world = false;    // world (map) viewer mode
 bool g_model = false;    // single model viewer mode (g_world is off)
+bool g_vehicles = false; // the vehicles (the others are off)
 bool g_clothes = false;  // the clothes (g_world and g_model are off)
 bool g_modelRequest = false;
 std::vector<std::wstring> g_dropped;
@@ -51,10 +52,11 @@ static void DrawFrame() {
             ImGui::EndMenu();
         }
         if (ImGui::BeginMenu("RPF9")) {
-            if (ImGui::MenuItem("RPF9 archive browser", nullptr, g_rpf9 && !g_world && !g_model && !g_clothes)) { g_rpf9 = true; g_world = g_model = g_clothes = false; }
-            if (ImGui::MenuItem("World viewer", nullptr, g_world)) { g_rpf9 = true; g_world = true; g_model = g_clothes = false; }
-            if (ImGui::MenuItem("Model viewer", nullptr, g_model)) { g_rpf9 = g_model = true; g_world = g_clothes = false; }
-            if (ImGui::MenuItem("Clothes", nullptr, g_clothes)) { g_rpf9 = g_clothes = true; g_world = g_model = false; }
+            if (ImGui::MenuItem("RPF9 archive browser", nullptr, g_rpf9 && !g_world && !g_model && !g_clothes && !g_vehicles)) { g_rpf9 = true; g_world = g_model = g_clothes = g_vehicles = false; }
+            if (ImGui::MenuItem("World viewer", nullptr, g_world)) { g_rpf9 = true; g_world = true; g_model = g_clothes = g_vehicles = false; }
+            if (ImGui::MenuItem("Model viewer", nullptr, g_model)) { g_rpf9 = g_model = true; g_world = g_clothes = g_vehicles = false; }
+            if (ImGui::MenuItem("Clothes", nullptr, g_clothes)) { g_rpf9 = g_clothes = true; g_world = g_model = g_vehicles = false; }
+            if (ImGui::MenuItem("Vehicles", nullptr, g_vehicles)) { g_rpf9 = g_vehicles = true; g_world = g_model = g_clothes = false; }
             ImGui::Separator();
             Rpf9MenuItems();
             ImGui::EndMenu();
@@ -73,12 +75,13 @@ static void DrawFrame() {
             ImGui::EndMenu();
         }
         // the modes
-        ImGui::SameLine(ImGui::GetWindowWidth() - 550);
-        if (ImGui::MenuItem("TTPF textures", nullptr, !g_rpf9)) { g_rpf9 = g_world = g_model = g_clothes = false; }
-        if (ImGui::MenuItem("RPF9 archives", nullptr, g_rpf9 && !g_world && !g_model && !g_clothes)) { g_rpf9 = true; g_world = g_model = g_clothes = false; }
-        if (ImGui::MenuItem("World", nullptr, g_world)) { g_rpf9 = true; g_world = true; g_model = g_clothes = false; }
-        if (ImGui::MenuItem("Model", nullptr, g_model)) { g_rpf9 = g_model = true; g_world = g_clothes = false; }
-        if (ImGui::MenuItem("Clothes", nullptr, g_clothes)) { g_rpf9 = g_clothes = true; g_world = g_model = false; }
+        ImGui::SameLine(ImGui::GetWindowWidth() - 630);
+        if (ImGui::MenuItem("TTPF textures", nullptr, !g_rpf9)) { g_rpf9 = g_world = g_model = g_clothes = g_vehicles = false; }
+        if (ImGui::MenuItem("RPF9 archives", nullptr, g_rpf9 && !g_world && !g_model && !g_clothes && !g_vehicles)) { g_rpf9 = true; g_world = g_model = g_clothes = g_vehicles = false; }
+        if (ImGui::MenuItem("World", nullptr, g_world)) { g_rpf9 = true; g_world = true; g_model = g_clothes = g_vehicles = false; }
+        if (ImGui::MenuItem("Model", nullptr, g_model)) { g_rpf9 = g_model = true; g_world = g_clothes = g_vehicles = false; }
+        if (ImGui::MenuItem("Clothes", nullptr, g_clothes)) { g_rpf9 = g_clothes = true; g_world = g_model = g_vehicles = false; }
+        if (ImGui::MenuItem("Vehicles", nullptr, g_vehicles)) { g_rpf9 = g_vehicles = true; g_world = g_model = g_clothes = false; }
         ImGui::EndMenuBar();
     }
 
@@ -87,8 +90,8 @@ static void DrawFrame() {
     float h = ImGui::GetContentRegionAvail().y - statusH - 4;
 
     if (g_rpf9) {
-        if (g_modelRequest) { g_modelRequest = false; g_model = true; g_world = g_clothes = false; }
-        if (g_world) Rpf9WorldDraw(h); else if (g_model) Rpf9ModelDraw(h); else if (g_clothes) Rpf9ClothesDraw(h); else Rpf9Draw(h);
+        if (g_modelRequest) { g_modelRequest = false; g_model = true; g_world = g_clothes = g_vehicles = false; }
+        if (g_world) Rpf9WorldDraw(h); else if (g_model) Rpf9ModelDraw(h); else if (g_clothes) Rpf9ClothesDraw(h); else if (g_vehicles) Rpf9VehiclesDraw(h); else Rpf9Draw(h);
         ImGui::Separator();
         Rpf9StatusBar();
         ImGui::End();
@@ -211,6 +214,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
     if (!opt.rpf9Open.empty() || !opt.rpf9Tab.empty()) Rpf9CommandLine(opt.rpf9Open, opt.rpf9Tab, opt.rpf9Lod);
     if (opt.world) { g_model = false; Rpf9WorldCommandLine(opt.worldTile, opt.worldCam); }
     if (g_clothes) clothes::CommandLine(opt.clothesOf, opt.clothesOutfit, opt.clothesWear, opt.clothesCam, opt.clothesSave);
+    if (g_vehicles) Rpf9VehicleCommandLine(opt.vehicle, opt.vehicleParts, opt.vehicleCam, opt.vehicleSave, opt.vehicleLamps, opt.vehicleDirt, opt.vehicleTurning, opt.vehicleStudio);
     if (g_model) Rpf9ModelCommandLine(opt.modelName, opt.modelLod, opt.modelCam, opt.modelSign, opt.modelStandins);
 
     WNDCLASSEXW wc = {sizeof wc, CS_CLASSDC, WndProc, 0, 0, hInst, LoadIconW(hInst, L"IDI_APP"), LoadCursor(nullptr, IDC_ARROW), nullptr, nullptr, L"LeonidaWalker", nullptr};

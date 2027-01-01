@@ -27,7 +27,22 @@ void PartMaker::Lettering() {
 // masks everywhere, the colour slot too: the kit has its colours
 void PartMaker::Vehicle() {
     static const uint32_t MAPS[] = {0x346394EA, 0x4D56D7FE, 0xD37026CB, 0xB9F4BDAC}; std::vector<uint64_t> maps; for (uint32_t t : MAPS) maps.push_back(id(t));
+    if (extra.vehicle) maps[1] = id(PAINT_GLOSS0);
     for (uint32_t t : PAINT_LAYERS) tex.erase(t); tex.erase(DIFFUSE);
+    if (extra.vehicle && colour0 && g.triangles()) {                          // whose materials they are is not in the model: the Vehicles tab knows
+        Wide(colour0, 4); weights.assign(n * 4, 255); tint.assign(n * 4, 0);
+        for (size_t i = 0; i < n; i++) { for (int c = 0; c < 3; c++) weights[i * 4 + 1 + c] = Byte(colour0->at(i, c)); tint[i * 4 + 3] = Byte(colour0->at(i, 3)); }
+        if (colour1) {      // dirt: how much of it stays at this corner; streaks of rain: which way the surface looks (and whether it is a wheel: 64 on, others 128 on)
+            Wide(colour1, 4); const bool wheel = In(shader, WHEEL_SHADERS);
+            for (size_t i = 0; i < n; i++) { weights[i * 4] = Byte(colour1->at(i, 0)); const int up = Byte(colour1->at(i, 1)); tint[i * 4 + 2] = (uint8_t)(wheel ? 64 + up / 4 : 128 + up / 2); }
+            part.set("dirt", Hexes({id(DIRT_MASK), id(DIRT_RAIN)}));
+        }
+        if (const Stream* side = shader == TYRE ? Wide(g.get(COLOUR2), 4) : nullptr) {        // a tyre: its tread, and its wall (100 on) with pictures of its own
+            for (size_t i = 0; i < n; i++) tint[i * 4] = Byte(side->at(i, 2)) < 100 ? 0 : 255;
+            part.set("wall", Hexes({id(0x7D4F12E2), id(PAINT_GLOSS1), id(PAINT_NORMAL1)}));
+        }
+        part.set("vehiclemaps", Hexes(maps)); part.set("plain", Yes(true)); if (shader == NUMBER_PLATE) part.set("plate", Yes(true)); if (shader == VEHICLE_FAINT) part.set("faint", Yes(true)); if (has(PAINT_NORMAL)) tex[NORMAL_MAP] = id(PAINT_NORMAL); return;
+    }
     const special::Kit* kit = specials.Vehicle(path);
     if (kit && colour0 && g.triangles()) {
         Wide(colour0, 4); const auto& set = kit->sets[Clamp(extra.set, 0, (double)kit->sets.size() - 1)]; std::vector<int> of(n), used;

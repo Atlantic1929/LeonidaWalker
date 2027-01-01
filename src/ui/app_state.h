@@ -132,7 +132,7 @@ struct State {
     // model viewer: one model with the world's materials
     struct ModelRow { std::string name, path; int drawable; };
     struct ModelPart { std::string shader, what, textures; int verts, tris, mask; };
-    WorldView mv; bool mvInit = false, inModel = false, inClothes = false;
+    WorldView mv; bool mvInit = false, inModel = false, inClothes = false, inVehicles = false;
     char mvFind[256] = "", mvText[256] = ""; bool mvAll = false, mvOpenFirst = false, mvFinding = false, mvMore = false; std::string mvFound;
     std::vector<ModelRow> mvRows; ModelRow mvModel{"", "", -1};
     std::vector<ModelPart> mvParts; std::vector<int> mvLods; std::vector<std::string> mvDrawables, mvTexts;
@@ -244,6 +244,11 @@ void ModelOpenPicked();
 void DrawModelList();
 void DrawModelView();
 void DrawModelParts();
+
+// vehicle_tab.cpp
+void VehiclesDraw(float h);
+bool VehiclesBusy();
+void VehiclesShutdown();
 
 // widgets.cpp
 void PushMono();

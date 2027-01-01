@@ -7,6 +7,7 @@
 using namespace hash;
 
 void PartMaker::Glow() {
+    if (shader == VEHICLE_ADVERTS) part.set("advert", Yes(true));
     const bool glowPlain = In(shader, GLOW_IS_PLAIN), glowSign = In(shader, GLOW_IS_SIGN);
     if (!part.has("layers") && !part.has("water") && !part.has("flow") && hasUV && (has(GLOW_MAP) || glowPlain || glowSign)) {
         json::Value map;

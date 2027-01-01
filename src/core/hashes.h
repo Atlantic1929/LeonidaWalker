@@ -6,6 +6,8 @@ constexpr uint32_t TERRAIN_LAYERS[] = {0xCE7B968E, 0xD883AA9E, 0x32B9DF09, 0x3D1
 constexpr uint32_t PAINT_BASE = 0x346394EA;
 constexpr uint32_t PAINT_LAYERS[] = {0x346394EA, 0x7D4F12E2, 0x38EBCDB3};
 constexpr uint32_t VEHICLE_SHADERS[] = {0xF25D4644, 0x4F1964CC, 0x570FCACE};
+// the same rule on whole vehicles (Vehicles tab): body, reflector, rim, tyre, decal, cut out, number plate, far body, swinging cloth, brake disc
+constexpr uint32_t VEHICLE_BODIES[] = {0x4AA38282, 0x03B27476, 0xC5CDBDD2, 0x99AD6FC9, 0x469EBE36, 0x4D2B05E7, 0x0B11A70E, 0x476AC73A, 0xE0166A30, 0xF3AD0561, 0x4DC0AC6A}, VEHICLE_FAINT = 0x4DC0AC6A;      // the last, blades at speed: as see-through as the alpha of its paint picture says
 constexpr uint32_t PAINT_GRIME = 0x7485DAFB;
 constexpr uint64_t NO_TEXTURE = 0x1E2C9340E14A7D07ULL;
 constexpr uint32_t SIGN_MASK = 0xC19F6B45;
@@ -41,6 +43,9 @@ constexpr uint32_t DETAIL_TABLES[] = {0xA6B9E97A, 0x62083ADC, 0xAA5B8B4F, 0x51E4
 constexpr uint32_t TERRAIN_DETAIL[] = {0x26CC8F94, 0x18827300, 0x0750D09D, 0xF92D3456};
 constexpr uint32_t TERRAIN_DETAIL_LAYER = 0xF3EC7EC9;
 constexpr uint32_t TERRAIN_DETAIL_COLOUR[] = {0xC21F39D4, 0x6133483C, 0xC35E27AF, 0x30BF5BED};
+// roughness the detail adds where its blue is dark, and where it is bright (halved), one pair per layer
+constexpr uint32_t DETAIL_ROUGH[][2] = {{0xC5101D8D, 0x7068D742}, {0x8DBB3797, 0x587DB4AD}, {0x00615C64, 0x88A7E8B6}, {0x9A4A3781, 0x19635FAA}};
+constexpr uint32_t REFLECTANCE = 0xB5FE3ACB;      // what is no metal mirrors 4 % x (1 + it)
 constexpr uint32_t OVERLAY_SCALE = 0xDC50E20B;
 constexpr uint32_t OVERLAY_OFFSET = 0x90F20D1D;
 constexpr uint32_t OVERLAY_LEVEL = 0x3EECFE54;
@@ -60,6 +65,11 @@ constexpr uint32_t WATER_SCATTER = 0x2C64469D;
 constexpr uint32_t WATER_EXTINCT = 0x701C8911;
 constexpr uint32_t WATER_TINTS[] = {0xA479A1ED, 0xCFF4E67E};
 constexpr uint32_t WATER_COLOUR = 0x27DBEFE1;
+// algae, oil and dirt that float: "surfacedetailtexture0" to 2, "surfacedetailnormal0" to 2; how opaque each is and how much the mask tints; scale and turn of each; where it fades
+constexpr uint32_t SCUM_COLOURS[] = {0xED176BA9, 0xDEE5CF46, 0x1F7B506C}, SCUM_NORMALS[] = {0x4983EDEF, 0x5BCB1279, 0x6DF1B6C6}, SCUM_OPAQUE = 0x222E38DB, SCUM_PLACE[] = {0xB0EAB593, 0xACB63435, 0xF82B61CE}, SCUM_NEAR = 0x75D66C81, SCUM_FAR = 0xF359FB2D;
+constexpr uint64_t NO_SCUM = 0x21001FD7F5160D3D;      // the mask of water without any
+constexpr uint32_t RIVER_FLOW = 0x8FC59620, RIVER_SURFACE = 0xE0548AD3;            // "flowtexture", "watersurfacemaptexture": of a tile of a river or canal
+constexpr uint64_t NO_FLOW[] = {0x4EB7CDF3A0150432, 0x425031C07D5E4EA8, 0x3FB347DACE547EF9};      // the empty pictures of tiles that do not flow
 constexpr uint32_t CABLE = 0x01605013;
 struct Sized { uint32_t name; int size; };
 constexpr Sized CABLE_CONSTANTS[] = {{0x5DF8ECDE, 3}, {0x6B1C4332, 1}, {0xF46B1C9C, 3}, {0x42C685DD, 1}, {0x25990C39, 1}, {0x7CBF8479, 1}, {0x81AFCC17, 1}};
@@ -76,6 +86,15 @@ constexpr Sized FLOW_CONSTANTS_FALL[] = {{0x084F0C1B, 2}, {0x67BA80E5, 2}, {0x7C
     {0x775B9030, 1}, {0xF6BF0AC4, 1}, {0x6BE51F18, 1}, {0xB1B16AAF, 3}, {0xB35AB437, 1}, {0x7B7C23C8, 2}};
 constexpr uint32_t FLOW_SWAY[] = {0x084B2443, 0x6908CCDD, 0xDFB14632};
 constexpr uint32_t FLOW_VIEW_SHARE = 0x4C844830, FLOW_VIEW_MOST = 0x5775351A;       // thickness by viewing angle; in the places of B1B16AAF, whose weight 73511514 is 0 everywhere
+// lamp lenses and windows of vehicles (lens.hlsl): their colours; the shader's numbers four by four
+constexpr uint32_t LENS_SHADERS[] = {0x389206D1, 0xFA9CC069}, LENS_COLOURS = 0x2F4646CF;
+constexpr Sized LENS_CONSTANTS[] = {{0x2054B735, 4}, {0x1C250A16, 4}, {0x0F2E7960, 1}, {0xFF0AF15F, 1}, {0x5775351A, 1}, {0x4C844830, 1}, {0x368CC2A5, 1}, {0x6BE51F18, 1}, {0x4FBC8325, 1}, {0x427F7EC6, 1},
+    {0xF6712B81, 1}, {0x381999F3, 1}, {0xBCDFE0E9, 1}, {0xBE83217E, 1}};
+constexpr uint32_t VEHICLE_SIGNS = 0x921B19E5, SIGN_BOARD = 0xEDAA0F86;      // boards for a boat's name and number, a police car's, a taxi's: nothing but the writing shows; which board it is
+constexpr uint32_t NUMBER_PLATE = 0x0B11A70E, TYRE = 0x99AD6FC9, WHEEL_SHADERS[] = {TYRE, 0xC5CDBDD2};
+constexpr uint32_t DIRT_MASK = 0x7BACE7BD, DIRT_RAIN = 0x84D22F74;      // on vehicles: light, medium, heavy dirt; what rain drew into it down the sides, over the top, in spots
+constexpr uint32_t MASK_ONLY[] = {0xBD71BDBF, 0xFC34F08B};      // "windshield_wipermask", "vehicle_water_stencil": shapes whose only programs write a mask (where the wipers swept, where no water may be)
+constexpr uint32_t LENS_OWN = 0x6ABDEE19;      // its opacity is the vehicle's, not the material's
 constexpr uint32_t FLOW_NORMAL = 0x150EE289;
 constexpr uint32_t FLOW_NORMAL1 = 0xAD2AB117;
 constexpr uint32_t FLOW_TEXTURE1 = 0xED5F5957;
@@ -91,7 +110,7 @@ constexpr RoomConstant ROOM_CONSTANTS[] = {{0x818A8599, 1, -1}, {0xA51FCCCB, 1, 
 constexpr uint32_t PAINT_NORMAL = 0x84C69350;
 constexpr uint32_t GLOW_strength = 0x5EEBED48, GLOW_day = 0x823D5749, GLOW_colour = 0x7AB0FD74, GLOW_power = 0x5FCB8723, GLOW_view = 0x7FBC292C, GLOW_uv = 0x4126AC02,
     GLOW_turn = 0xAEE83FA0;
-constexpr uint32_t GLOW_MAP = 0x8E0D63EE;
+constexpr uint32_t GLOW_MAP = 0x8E0D63EE, VEHICLE_ADVERTS = 0x17F62112;      // the screen on a taxi's roof: the game puts one advert after the other into it
 // a screen of light bulbs: the glow map is the bulbs, a second picture over the whole of it (texcoord1) says what they show
 constexpr uint32_t GLOW_SCREEN_SHADERS[] = {0x416806DB, 0x0CAA248E, 0x9A410D39, 0x89DD12F7, 0x59C1D684, 0x98B45D86};      // standard_emissive_animated, .._inst, _3lyr, _3lyr_inst, _bones, _bones_alpha
 constexpr uint32_t GLOW_SCREEN = 0xE5B043D3, GLOW_OVER = 0x5737DCCA, GLOW_OVER_SPEED = 0xADE5F713, GLOW_OVER_MODE = 0xB62A61FC;      // .._3lyr: another one over it (texcoord2), that slides
@@ -150,7 +169,11 @@ constexpr uint32_t TINT_BUMP_CLAMP = 0x531D35E9;
 constexpr uint32_t RAISE = 0x4620A35D, RAISE_FINE = 0x73529A7C, RAISE_BY = 0xA7F79E8F, RAISE_FROM = 0x552311CB, RAISE_OWN = 0xF24B51F2;      // "usetessellation", "tessellationmultiplier"; how far each layer's heights raise the ground
 // depth in flat surfaces ("parallax"): how deep, and where in it the surface lies; of one texture, of each of two layers. The four layers of
 // DEEP_GROUND take RAISE_BY and RAISE_FROM
+// plants in the wind (shaders/wind.hlsl): what only parts that bend have; how leaves flutter: the wind from, to; how often; how far along the tangent, across, along the normal; time by strength
+constexpr uint32_t WIND_BENDS = 0xBFF2F478, WIND_LEAF[] = {0xE42ABC99, 0xFD5FFAF7, 0xD341467C, 0x4CE99E6A, 0xC24E93D4}, WIND_LEAF_TIME = 0x4C366411;
 constexpr uint32_t HARD_ALPHA = 0xE9437406;      // "hardalphablend": how hard the edge of a cut-out gets close up, 0 .. 1
+// what shines back to where the light comes from: how much by a texture (red), or a number (a decal; each of two layers); 1: a prismatic sheet, 0: glass beads
+constexpr uint32_t BACK_MAP = 0xDECBA2CD, BACK_PRISMS = 0x02649CA6, BACK_DECAL = 0xB5376A44, BACK_LAYER0 = 0x186594E6, BACK_LAYER1 = 0xBDB7F5A9, ROAD_SIGN = 0x7F04A63A;
 constexpr uint32_t GLANCE = 0x8F296EC1, DECAL_ROUGH = 0x2BE58DF5;      // roughness at a glancing look (x 1 + it); how far a decal's gloss hides the ground's
 // what dirt does to the gloss: "dirtroughness" is added, the other taken from the metal; and which heights it lies on (two names)
 constexpr uint32_t DIRT_ROUGH = 0x67B37BF1, DIRT_METAL = 0xE10FE286, DIRT_HEIGHT[] = {0x91C7F229, 0xB4B0B563};

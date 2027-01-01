@@ -1,3 +1,4 @@
+#include "cloth.h"
 #include "command_line.h"
 
 #include "app_common.h"
@@ -6,6 +7,7 @@
 #include <fstream>
 #include <map>
 
+#include "garage_data.h"
 #include "native_mesh.h"
 #include "pres.h"
 #include "service.h"
@@ -43,6 +45,14 @@ std::optional<int> ReadCommandLine(Options& opt) {
         else if (a == L"--clothes-wear" && i + 1 < opt.argc) opt.clothesWear = argv[++i];                    // models, with commas; "#3" after one: its fourth colour
         else if (a == L"--clothes-cam" && i + 1 < opt.argc) opt.clothesCam = argv[++i];                      // yaw, pitch, distance, x, y, z
         else if (a == L"--clothes-save" && i + 1 < opt.argc) opt.clothesSave = argv[++i];
+        else if (a == L"--vehicle") { g_rpf9 = g_vehicles = true; if (i + 1 < opt.argc && argv[i + 1][0] != L'-') opt.vehicle = argv[++i]; }      // its name; "name,3": its fourth look
+        else if (a == L"--vehicle-parts" && i + 1 < opt.argc) opt.vehicleParts = argv[++i];                  // models bolted on, with commas
+        else if (a == L"--vehicle-studio" && i + 1 < opt.argc) opt.vehicleStudio = (float)_wtof(argv[++i]);           // light around it, 0.02 to 1
+        else if (a == L"--vehicle-turning") opt.vehicleTurning = true;                                        // rotors and propellers at speed
+        else if (a == L"--vehicle-dirt" && i + 1 < opt.argc) opt.vehicleDirt = argv[++i];                    // dirt, rain, mud, 0 to 1
+        else if (a == L"--vehicle-lamps" && i + 1 < opt.argc) opt.vehicleLamps = argv[++i];                  // kinds of lamps that burn, with commas, or "all"
+        else if (a == L"--vehicle-cam" && i + 1 < opt.argc) opt.vehicleCam = argv[++i];                      // yaw, pitch, distance, x, y, z
+        else if (a == L"--vehicle-save" && i + 1 < opt.argc) opt.vehicleSave = argv[++i];
         else if (a == L"--model-lod" && i + 1 < opt.argc) opt.modelLod = _wtoi(argv[++i]);
         else if (a == L"--model-cam" && i + 1 < opt.argc) opt.modelCam = argv[++i];
         else if (a == L"--model-standins") opt.modelStandins = true;
@@ -82,6 +92,13 @@ std::optional<int> ReadCommandLine(Options& opt) {
         else if ((a == L"--native-check" || a == L"--service-check") && i + 3 < opt.argc) {      // <game> <list> <folder> [threads]
             const std::filesystem::path openvi = getenv("OPENVI_DIR") ? _wgetenv(L"OPENVI_DIR") : L"../OpenVI", home = _wgetenv(L"USERPROFILE");
             return (a == L"--native-check" ? NativeCheck : ServiceCheck)({argv[i + 1], NativeMeshes::TocDir(), (openvi / L"data" / L"rpf9_names.tsv").wstring(), (home / L".cache" / L"openvi" / L"world").wstring()}, argv[i + 2], argv[i + 3], i + 4 < opt.argc ? _wtoi(argv[i + 4]) : 8);
+        }
+        else if (a == L"--cloth-check" && i + 2 < opt.argc) {      // <game> <file> [wind]: every piece of cloth blown about
+            rpf9::Archives files; files.Open(argv[i + 1], NativeMeshes::TocDir()); return cloth::Check(files, argv[i + 2], i + 3 < opt.argc ? (float)_wtof(argv[i + 3]) : 5.0f);
+        }
+        else if (a == L"--vehicle-check" && i + 2 < opt.argc) {      // <game> <file>: every vehicle put together, what is missing
+            const std::filesystem::path openvi = getenv("OPENVI_DIR") ? _wgetenv(L"OPENVI_DIR") : L"../OpenVI", home = _wgetenv(L"USERPROFILE");
+            return garage::Check({argv[i + 1], NativeMeshes::TocDir(), (openvi / L"data" / L"rpf9_names.tsv").wstring(), (home / L".cache" / L"openvi" / L"world").wstring()}, argv[i + 2]);
         }
         else if (a == L"--check-chunks" && i + 2 < opt.argc) {
             // Test: tries to open every packed chunk of the file, writes the result to a text file

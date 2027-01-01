@@ -41,9 +41,11 @@ static std::vector<uint8_t> FirstFrames(const WorldPart& p) {
 }
 
 // A model's vertices, indices and their buffers: apart from OnMesh, as the threads that read the models do this too
-PackedMesh::~PackedMesh() { REL(ID3D11Buffer, gvb); REL(ID3D11Buffer, gib); REL(ID3D11Buffer, groom); }
+PackedMesh::~PackedMesh() { REL(ID3D11ShaderResourceView, gbones); REL(ID3D11Buffer, gvb); REL(ID3D11Buffer, gib); REL(ID3D11Buffer, groom); }
 std::unique_ptr<PackedMesh> PackMesh(ID3D11Device* dev, std::vector<WorldPart>& parts, const float* until, bool rays) {
     auto made = std::make_unique<PackedMesh>(); PackedMesh& q = *made;
+    std::vector<float> bones; for (auto& p : parts) if (!p.bones.empty()) bones.swap(p.bones);
+    std::vector<uint32_t> tied; for (auto& p : parts) if (p.cloth) q.cloth = p.cloth; if (q.cloth) bones.clear();
     // levels without a part, and what follows them, are left out: the one before goes on
     q.levels = 1; if (until) { bool there[4] = {}; for (auto& p : parts) if (p.level >= 0 && p.level < 4 && !p.idx.empty()) there[p.level] = true; while (q.levels < 4 && there[0] && there[q.levels] && until[q.levels - 1] > 0) q.levels++; }
     if (until) { int least = 99; for (auto& p : parts) least = std::min(least, p.level); if (least > 0) for (auto& p : parts) p.level = p.level == least ? 0 : 99; }
@@ -80,13 +82,14 @@ std::unique_ptr<PackedMesh> PackMesh(ID3D11Device* dev, std::vector<WorldPart>& 
             if (tinted) memcpy(&tc, &p.tint[v * 4], 4);
             memcpy(o + 12, &tc, 4);
             o[13] = has2 ? p.uv2[v * 2] : 0; o[14] = has2 ? p.uv2[v * 2 + 1] : 0;
-            uint8_t last[4] = {v < p.tintOff.size() ? p.tintOff[v] : (uint8_t)0}; if (!frames.empty()) memcpy(last + 1, &frames[v * 3], 3);
+            uint8_t last[4] = {v < p.tintOff.size() ? p.tintOff[v] : (uint8_t)0}; if (!frames.empty()) memcpy(last + 1, &frames[v * 3], 3); else if (!bones.empty() && p.sway.size() >= n * 4) memcpy(last + 1, &p.sway[v * 4], 3);
             memcpy(o + 15, last, 4);
         }
         for (size_t v = 0; v < n; v++) {
             float x = p.pos[v * 3], y = p.pos[v * 3 + 1], z = p.pos[v * 3 + 2];
             if (std::isfinite(x) && std::isfinite(y) && std::isfinite(z)) q.radius = std::max(q.radius, sqrtf(x * x + y * y + z * z));
         }
+        if (q.cloth) { tied.resize((base + n) * 3); if (p.tied.size() >= n * 3) memcpy(&tied[base * 3], p.tied.data(), n * 12); }
         q.first.push_back((uint32_t)q.ib.size());
         for (uint32_t i : p.idx) q.ib.push_back(i + base);
         if (!until || !p.level) { rtV = q.vb.size() / kVF; rtI = q.ib.size(); }
@@ -96,7 +99,15 @@ std::unique_ptr<PackedMesh> PackMesh(ID3D11Device* dev, std::vector<WorldPart>& 
     D3D11_SUBRESOURCE_DATA sd = {q.vb.data()}; dev->CreateBuffer(&bd, &sd, (ID3D11Buffer**)&q.gvb);
     bd.BindFlags = D3D11_BIND_INDEX_BUFFER; bd.ByteWidth = (UINT)(q.ib.size() * 4); sd.pSysMem = q.ib.data(); dev->CreateBuffer(&bd, &sd, (ID3D11Buffer**)&q.gib);
     if (!rooms.empty()) { bd.BindFlags = D3D11_BIND_VERTEX_BUFFER; bd.ByteWidth = (UINT)rooms.size(); sd.pSysMem = rooms.data(); dev->CreateBuffer(&bd, &sd, (ID3D11Buffer**)&q.groom); }
-    q.bytes = q.vb.size() * 4 + q.ib.size() * 4 + rooms.size();
+    if (!bones.empty()) {
+        bd.BindFlags = D3D11_BIND_SHADER_RESOURCE; bd.ByteWidth = (UINT)(bones.size() * 4); bd.MiscFlags = D3D11_RESOURCE_MISC_BUFFER_STRUCTURED; bd.StructureByteStride = Wind::kBone * 4; sd.pSysMem = bones.data(); ID3D11Buffer* b = nullptr;
+        if (SUCCEEDED(dev->CreateBuffer(&bd, &sd, &b))) { dev->CreateShaderResourceView(b, nullptr, (ID3D11ShaderResourceView**)&q.gbones); b->Release(); }
+    }
+    if (!tied.empty()) {
+        bd.BindFlags = D3D11_BIND_SHADER_RESOURCE; bd.ByteWidth = (UINT)(tied.size() * 4); bd.MiscFlags = D3D11_RESOURCE_MISC_BUFFER_STRUCTURED; bd.StructureByteStride = 12; sd.pSysMem = tied.data(); ID3D11Buffer* b = nullptr;
+        if (SUCCEEDED(dev->CreateBuffer(&bd, &sd, &b))) { dev->CreateShaderResourceView(b, nullptr, (ID3D11ShaderResourceView**)&q.gbones); b->Release(); }
+    }
+    q.bytes = (bones.size() + tied.size()) * 4 + q.vb.size() * 4 + q.ib.size() * 4 + rooms.size();
     if (rays) { q.ib.resize(rtI); q.ib.shrink_to_fit(); q.rtPos.resize(rtV * 3); q.rtUv.resize(rtV * 2); for (size_t v = 0; v < rtV; v++) memcpy(&q.rtPos[v * 3], &q.vb[v * kVF], 12); } else std::vector<uint32_t>().swap(q.ib);
     std::vector<float>().swap(q.vb);
     return made;
@@ -127,8 +138,10 @@ m.levels = made->levels; if (until) memcpy(m.until, until, 16);
         s.imposter = p.imposter; m.imposter |= p.imposter; s.noShadow = p.noShadow;
         if (s.imposter) { memcpy(s.mats, p.mats, sizeof s.mats); memcpy(s.normals, p.normals, sizeof s.normals); for (uint64_t v : {s.diffuse, s.normals[0], s.mats[0]}) atlas::KeepMips(v); }
         s.cable = p.cable; s.water = p.water; s.flow = p.flow; s.plain = p.plain && blend && p.hasUV;
-        if (s.water && !s.flow && p.hasUV) s.maskTex = p.maskTex;           // plants on it
-        if (s.plain && !p.vehicle.empty() && p.vehicle.size() % 40 == 0 && p.tint.size() >= n * 4) {
+        if (s.water && !s.flow && p.hasUV) { s.maskTex = p.maskTex; memcpy(s.river, p.river, sizeof s.river); }
+        if (s.flow == 5) { s.overlay = p.overlay; s.maskTex = p.maskTex; s.metalMap = p.metalMap; for (size_t v = 0; v < n; v++) for (int k = 0; k < 3; k++) s.mid[k] += p.pos[v * 3 + k] / n; }
+        if (s.flow == 4) memcpy(s.scum, p.scum, sizeof s.scum);           // plants on it; where it flows
+        if ((s.plain && p.tint.size() >= n * 4 || s.flow == 5) && !p.vehicle.empty() && p.vehicle.size() % 40 == 0) {
             void*& buf = vehicleCbs_[p.vehicle];
             if (!buf) {
                 D3D11_BUFFER_DESC td = {}; td.ByteWidth = (UINT)(p.vehicle.size() * 4); td.Usage = D3D11_USAGE_IMMUTABLE; td.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
@@ -137,7 +150,7 @@ m.levels = made->levels; if (until) memcpy(m.until, until, 16);
             }
             s.vehicleCb = buf; memcpy(s.vehicleMaps, p.vehicleMaps, sizeof s.vehicleMaps);
         }
-        memcpy(s.one, p.one, sizeof s.one); if (s.bucket == 0 && !s.fade && s.one[13] == 0) s.one[13] = -1;
+        memcpy(s.one, p.one, sizeof s.one); s.mirrored = p.mirrored; if (s.bucket == 0 && !s.fade && s.one[13] == 0) s.one[13] = -1;
         if (s.bucket == 3 && !s.fade && s.one[13] == 0) s.one[13] = 0.5f;      // whatever is cut out is dithered; (0.5: still keeps the rain off)
         if (p.glowMap && p.hasUV) {
             if (p.glow[8] < 3 && atlas::Has(p.glowMap) && !atlas::Srgb(p.glowMap)) p.glow[8] += 4;
@@ -166,7 +179,8 @@ m.levels = made->levels; if (until) memcpy(m.until, until, 16);
         if (mode == 0 && p.hasUV) { s.sdf = p.sdf; s.thinMap = p.thinMap; s.heights = p.heights; memcpy(s.farMaps, p.farMaps, sizeof s.farMaps); }
         s.twoLayer = mode == 2 && p.twoLayer && blend;
         if (s.twoLayer && ((!s.fade && !s.adecal) || p.one[24] > 0) && p.metalMap1) { s.metalMap = p.metalMap; s.metalMap1 = p.metalMap1; }
-        if (mode == 1 || s.twoLayer || s.flow) {
+        memcpy(s.sticker, p.sticker, sizeof s.sticker); memcpy(s.dirt, p.dirt, sizeof s.dirt); s.liveried = p.liveried; s.faint = p.faint; memcpy(s.livery, p.livery, sizeof s.livery);
+        if (mode == 1 || s.twoLayer || s.flow || s.sticker[0] || s.liveried) {
             s.noise = p.noise;
             s.tintTex = p.tintTex;
             s.tintBump = mode == 1 ? p.tintBump : 0; if (s.tintBump) atlas::AsNormal(s.tintBump);
@@ -185,13 +199,19 @@ m.levels = made->levels; if (until) memcpy(m.until, until, 16);
             if (!buf) { D3D11_BUFFER_DESC td = {}; td.ByteWidth = sizeof p.roomK; td.Usage = D3D11_USAGE_IMMUTABLE; td.BindFlags = D3D11_BIND_CONSTANT_BUFFER; D3D11_SUBRESOURCE_DATA ts = {p.roomK}; dev_->CreateBuffer(&td, &ts, (ID3D11Buffer**)&buf); }
             s.roomCb = buf; memcpy(s.roomMaps, p.roomMaps, sizeof s.roomMaps);
         }
+        s.tied = made->cloth && made->gbones && p.tied.size() >= n * 3;
+        if (made->gbones && !made->cloth && p.swayK.size() == 12 && p.sway.size() >= n * 4) {
+            void*& buf = vehicleCbs_[p.swayK];
+            if (!buf) { D3D11_BUFFER_DESC td = {}; td.ByteWidth = 48; td.Usage = D3D11_USAGE_IMMUTABLE; td.BindFlags = D3D11_BIND_CONSTANT_BUFFER; D3D11_SUBRESOURCE_DATA ts = {p.swayK.data()}; dev_->CreateBuffer(&td, &ts, (ID3D11Buffer**)&buf); }
+            s.swayCb = buf;
+        }
         s.level = until ? p.level : 0;
         m.subs.push_back(s);
     }
     m.radius = std::max(m.radius, made->radius);
     if (m.subs.empty()) { m.state = WorldModel::Failed; m.empty = true; return; }
     if (!made->gvb || !made->gib) { m.subs.clear(); m.state = WorldModel::Failed; return; }
-    m.vb = std::exchange(made->gvb, nullptr); m.ib = std::exchange(made->gib, nullptr); m.roomVb = std::exchange(made->groom, nullptr);
+    m.vb = std::exchange(made->gvb, nullptr); m.ib = std::exchange(made->gib, nullptr); m.roomVb = std::exchange(made->groom, nullptr); m.bones = std::exchange(made->gbones, nullptr); m.cloth = m.bones ? made->cloth : nullptr;
     m.bytes = made->bytes; gpuBytes += m.bytes;
     g_made.models++; g_made.modelBytes += m.bytes;
     m.state = WorldModel::Loaded; m.lod = lod; m.lastUse = frame_;
@@ -209,10 +229,10 @@ void WorldView::Evict() {
     // ray tracing structures count against the model budget too (with 768 MB more for them)
     size_t budget = kModelBudget + std::min(rt::Bytes(), (size_t)768 << 20);
     auto drop = [&](WorldModel& m) {
-        REL(ID3D11Buffer, m.vb); REL(ID3D11Buffer, m.ib); REL(ID3D11Buffer, m.roomVb);
+        REL(ID3D11Buffer, m.vb); REL(ID3D11Buffer, m.ib); REL(ID3D11Buffer, m.roomVb); REL(ID3D11ShaderResourceView, m.bones);
         if (m.rt && m.castUse + 120 < frame_) { rt::RemoveModel(m.rt); m.rt = 0; }
         m.rtPending = false; m.rtPos.clear(); m.rtPos.shrink_to_fit(); std::vector<float>().swap(m.rtUv); m.rtIdx.clear(); m.rtIdx.shrink_to_fit();
-        gpuBytes -= m.bytes; m.bytes = 0; g_made.freed++; m.subs.clear(); m.state = WorldModel::None;
+        m.cloth = nullptr; gpuBytes -= m.bytes; m.bytes = 0; g_made.freed++; m.subs.clear(); m.state = WorldModel::None;
     };
     // batch LODs only stand in at a distance: once the camera is close enough for the real props they go at once
     if ((frame_ & 31) == 0)

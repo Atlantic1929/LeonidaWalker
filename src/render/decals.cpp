@@ -11,10 +11,29 @@ bool WorldView::PictureSoFar(Shot& shot, Parts& parts) {
     return true;
 }
 
+// stickers on vehicles: the vehicle's own surface again with the colours of the sticker, blended over it
+void WorldView::DrawStickers(Shot& shot, Parts& parts) {
+    ID3D11ShaderResourceView* ramps = parts.stickers.empty() ? nullptr : atlas::Ramps(); if (!ramps) return;
+    ID3D11DeviceContext* ctx = ctx_; const float bf[4] = {}; const bool known = shot.glossOn; if (known) { shot.glossOn = false; BindTargets(shot); }
+    ctx->OMSetBlendState((ID3D11BlendState*)blendAlpha_, bf, 0xffffffff); ctx->OMSetDepthStencilState((ID3D11DepthStencilState*)dsLine_, 0); ctx->RSSetState((ID3D11RasterizerState*)rsDecal_);
+    for (auto& d : parts.stickers) {
+        WorldModel& m = models_[d.model]; AskAgain(m); auto& s = m.subs[d.sub]; ID3D11Buffer* bufs[2] = {(ID3D11Buffer*)m.vb, (ID3D11Buffer*)instVb_}; UINT strides[2] = {kStride, sizeof(Inst)}, offs[2] = {0, 0};
+        ctx->IASetVertexBuffers(0, 2, bufs, strides, offs); ctx->IASetIndexBuffer((ID3D11Buffer*)m.ib, DXGI_FORMAT_R32_UINT, 0); shot.one = s.one;
+        DrawVehicle(shot, parts, {d.k, d.e, d.model, d.sub, false, m, s}, BindNormals(s), ramps);
+    }
+    ctx->OMSetBlendState(nullptr, bf, 0xffffffff); ctx->OMSetDepthStencilState((ID3D11DepthStencilState*)dsState_, 0); ctx->RSSetState((ID3D11RasterizerState*)rsSolid_);
+    ID3D11ShaderResourceView* none[2] = {}; ctx->PSSetShaderResources(5, 2, none); shot.one = kPlain.one; if (known) { shot.glossOn = true; BindTargets(shot); }
+}
+
 // decals and other soft edges: blended over what is there, no depth writes, pulled forward
 void WorldView::DrawDecals(Shot& shot, Parts& parts) {
     ID3D11DeviceContext* ctx = ctx_; const bool known = shot.glossOn;
     if (known) { shot.glossOn = false; BindTargets(shot); ctx->PSSetShaderResources(54, 1, (ID3D11ShaderResourceView**)&glossSrv_); }      // written so far, read from here
+    for (auto& d : parts.signs) {
+        WorldModel& m = models_[d.model]; auto& s = m.subs[d.sub]; ID3D11Buffer* bufs[2] = {(ID3D11Buffer*)m.vb, (ID3D11Buffer*)instVb_}; UINT strides[2] = {kStride, sizeof(Inst)}, offs[2] = {0, 0};
+        ctx->IASetVertexBuffers(0, 2, bufs, strides, offs); ctx->IASetIndexBuffer((ID3D11Buffer*)m.ib, DXGI_FORMAT_R32_UINT, 0);
+        BindDetail(shot, parts, s); DrawSign(shot, parts, {d.k, d.e, d.model, d.sub, false, m, s}, s.diffuse ? atlas::Get(s.diffuse) : nullptr);
+    }
     if (!parts.soft.empty()) {
         float bf[4] = {0, 0, 0, 0};
         const bool under = PictureSoFar(shot, parts);
@@ -43,7 +62,8 @@ void WorldView::DrawDecals(Shot& shot, Parts& parts) {
             auto lay = [&](bool blended) {
                 if (!blended && glass) ctx->OMSetBlendState((ID3D11BlendState*)blendGlass_, bf, 0xffffffff);
                 if (blended) ctx->OMSetBlendState((ID3D11BlendState*)blendRelief_, bf, 0xffffffff);
-                ctx->DrawIndexedInstanced(s.count, (UINT)(d.e - d.k), s.first, 0, (UINT)d.k);
+                const bool sways = Sway(shot, m, s, d.k);
+                ctx->DrawIndexedInstanced(s.count, (UINT)(d.e - d.k), s.first, 0, (UINT)d.k); if (sways) Still();
                 if (blended || glass) ctx->OMSetBlendState((ID3D11BlendState*)blendAlpha_, bf, 0xffffffff);
                 draws++;
             };

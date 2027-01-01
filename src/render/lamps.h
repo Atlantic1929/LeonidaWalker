@@ -16,6 +16,8 @@ static_assert(sizeof(Lamp) == 96);
 
 class Lamps {
 public:
+    static const uint32_t kDisc = 1u << 29;                       // in hours: a spot that shines from a disc: its radius is the float in picture's lower half, length how far along the axis it lies
+    static const uint32_t kBeam = 1u << 28;                       // ... one that throws a picture: its layer in atlas::Beams is picture's upper half
     static const int kX = 32, kY = 18, kZ = 24, kMost = 2048;      // the grid, and the most lamps at once
     struct View { float cam[3], fwd[3], right[3], up[3], tanX, tanY; int W, H, hour; bool outside, inside; int scripts; float scale, tint[3]; };
     void Set(const uint8_t* data, size_t size, size_t lamps, size_t cuts);

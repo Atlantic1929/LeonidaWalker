@@ -258,7 +258,8 @@ the whole map (`all`) and starts over the city. **Tiles...** opens a map of all 
 - The program draws with Direct3D 12 on the fast GPU of a laptop (the export `NvOptimusEnablement` and
   `EnumAdapterByGpuPreference`). `src/render/d3d12_layer.cpp` stands between: it offers the calls of Direct3D 11 the program is written with and
   does the work of a driver itself (memory rooms, uploads, barriers, pipeline states, descriptors). Ray traced shadows use the same device and queue. `TTPF_DX12_DEBUG=1` writes
-  a log to `%TEMP%/leonidawalker_dx12.txt`. If Direct3D 12 does not start, or with `--dx11`, the system's Direct3D 11 draws, without ray traced shadows.
+  a log to `%TEMP%/leonidawalker_dx12.txt`; `TTPF_DX12_DRED=1` adds to it, when the card gives up, what it was at and which memory it asked for. Constant buffers
+  are bound by address, without a limit: 64 KB behind each memory block are kept for shaders that declare more than is bound. If Direct3D 12 does not start, or with `--dx11`, the system's Direct3D 11 draws, without ray traced shadows.
 - "RT shadows" (DXR 1.1): each loaded model gets a bottom-level structure built from its positions (cut-out, decal and
   placeholder parts left out, decided from their decoded textures); the entities chosen by the LOD rule within 1.5 km
   (off screen too, small far ones left out) form the top level, rebuilt only when that set changes. A compute shader
@@ -455,6 +456,37 @@ How the game's frames join samples was not found: here a sample counts less the 
   also darken by what is off the screen; that part (its irradiance cache) does not exist here. Rooms seen from outside use the outdoor curve.
 
 `TTPF_AO=0`: no occlusion (also "Occlusion" in the tool bar). `TTPF_BLOOM=0`: no bloom. `TTPF_GRADE=0` leaves the gradient and the night sight out.
+
+### Hanging cloth
+
+Materials named `*secmo*` ("secondary motion"): curtains, tarps, flags, bunting, ropes, clothes on a rail. The game moves them on the processor; no shader does it.
+What it works on is in files, read by `src/world/cloth.cpp`:
+
+- **Which model:** `packs/packs/base/secondary_motion/environments_secondary_motion_asset_map`, 6,569 models. Entries of 32 bytes (model's name hash, 0, next, list);
+  a list begins with *sheets + 8 x bodies*, then the 64 bit names of files in `environments_secondary_motion`. More lists may follow; corners name the sheets of the first.
+- **A sheet** (description at 0x20, a coarser level at 0x2C0):
+
+  | At | What |
+  |---|---|
+  | 0x28, count 0x30 | points: x, y, z, 1 / kg |
+  | 0x38, count 0x40 | links, 16 bytes: two points, length, how soft, how much longer it may get (half a float, a share), the least share of its length (16 bits) |
+  | 0x140 | kg of the whole sheet; its area times 0.4 .. 10 |
+  | 0x160 | 22 bytes a point: how far it may go from where it rests, the fixed point it hangs on and how far it may be from that (4095: a metre, 65535: any) |
+  | 0x258, count 0x250 | masks by name, a byte a point; `default` is how free the point is, 0: fixed |
+  | 0x268, count 0x260 | faces, four points each |
+
+- **A rope** the sheet hangs on (at 0x580, laid out the same): its masks at 0x738, and at 0x728 (count 0x720) which point of the sheet sits between which two of the rope, with weights.
+- **Bodies** the cloth lies against: boxes of 0x90 bytes (centre, turn, half size).
+- **Corners of the model** (`BLENDINDICES`, 4 x 32 bits): three points, each *number from 1 << 20, weight << 12*, then `0xB2` << 24 with the sheet's number << 20; 0x80000: on the rope, whose
+  points are counted on from the sheet's, rounded up to eight.
+
+**Drawing:** the vertex shader (`cloth.hlsl`) puts a corner between its three points and turns what stands off the sheet, and the normal, with them. Up to 64 pieces within 70 m move, over the last 15 m less and less.
+
+**Stand-ins:** the solver itself is part of the game's program. Ours is position based with each link's softness and limits, 240 steps a second. Not from the game: how the air pushes (a flat plate's
+drag), how soon a swing dies down, how gusts cross a place (the plants' noise picture), the unit of a link's softness (taken as metres a newton), a mask between 0 and 255 (taken as a share of 1 / kg).
+In rooms cloth stands as it was made. Ray traced shadows are those of cloth at rest. A handful of pieces whose numbers pull them apart stay still.
+
+`--cloth-check <game> <file> [wind]` blows every model's cloth about for eight seconds and writes down how far it went; `TTPF_CLOTH_LOG=<file>` lists where cloth hangs outdoors and what it costs.
 
 ### Grass
 
@@ -704,6 +736,54 @@ stand-ins, and for signs the texts the map puts on the model or your own text. T
 - `--model <name|path> [--model-lod N] [--model-cam yaw,pitch,dist[,x,y,z]] [--sign "A|B"] [--model-standins]`,
   with `--capture` as usual. Testing aid: `TTPF_TO_MODEL=1` with `--rpf9-open ... --rpf9-tab 3d` presses the button.
 
+### Vehicles
+
+`src/vehicles/garage_data.cpp` reads and assembles, `src/ui/vehicle_tab.cpp` draws and saves. Command line: `--vehicle <name>[,<look>]`,
+`--vehicle-parts <part>,...`, `--vehicle-cam yaw,pitch,distance,x,y,z`, `--vehicle-lamps <kind>,...|all`,
+`--vehicle-dirt dirt,rain,mud`, `--vehicle-turning`, `--vehicle-save <file.glb>`, `--vehicle-check <game folder> <file>` (assembles all 327).
+
+- **Records** (`packs/packs/base/data/vehicles/vehicle_metadata`): vehicle `e59aa857`, look `51019114` (a list of parts), part `0caef606` (slot, components,
+  effects), component `77f2b89e` (model, bone, bones it hides), what a vehicle can wear `78814510`: own parts `381baf1b`, groups `ab8e6e7d` (`63368d27`: rims,
+  tyres, engines ...) and sets of groups `aeb6536d` (`02ebc22c`). A part can bring others along (`f5e9d7df`, taken where the slot is free) and hide bones (`165ed3cd`).
+- **Wheels.** Size: that of the far model's wheel on the same bone, changed by `9a172293` (axle `a12d16c3`, set or added `0341ff8f`, rim's share of the radius
+  `3d37e0df`, radius `50a76e0e`, width `96beeca0`, spacing `161b797e`). Rim and tyre are skinned: the rim's bones scale with the rim, the tread's with the wheel, the
+  sidewall follows by its weights. How they sit: `cffa35bd` (bone, axis and angle `aec34eac`, mirror `54603423`).
+  Inferred: the right side gets half a turn on top of that record (only then are truck rims alike on both sides); across, a wheel is as wide as the far model's.
+- **Paint**: 256 rows a vehicle (`f14244fd`), a vertex carries its row. Regions `6225734f` name rows, links `501ff112` give them a finish; the deeper region wins, then the later link.
+- **Looks of a name no vehicle has** (32 names, 156 looks: trains, trailers, variants): given to the vehicle whose own parts they are made of.
+- **Hidden bones.** A part that only takes something away (a door, the grille, the wheels of a car taken apart) names one bone; what hangs on that bone goes too.
+  Inferred: parts that bring something in its place name every bone that goes.
+- **Rotors and propellers** are in the model twice, `.._slow` and `.._fast`; still ones show the first. The blurred ones (`standard_vehicle_2lyr_alpha`) are
+  body paint, as see-through as the alpha of `346394ea` (read from the shader's alpha pass).
+- **Wear**: `08b2439a` gives a group of materials one of six states, which picks one of the six kinds of wear of their surface; a link with bit 16 carries it.
+  The slider "Within it" is the share the game draws by lot. Not read: `47909786` of it (bit 32).
+- **Dirt** (`world/dirt.hlsl`): `52cb3c20` gives dirt, rain, wetness and mud a range. Amounts per corner in the second vertex colour; masks `7bace7bd` (light, medium,
+  heavy) and `84d22f74` (streaks of rain); grain from the vehicles' own array of 64 layers, laid by the second texture coordinates x `98b8dbe2`. The rest of the numbers:
+  DEFAULT_VEH_DIRT_DEFINITION in `graphics_definitions.meta`. Inferred: how a level becomes strengths. Left out: hand prints, splashes, what the wipers left.
+- **Tyres**: blue of the third vertex colour below 100 is tread, above it wall; each has its own pictures, which a look can swap (`41f487cd`).
+- **Lenses and glass** (`lens.hlsl`): the game's see-through rule, colour and roughness by the material, glass tinted by `ec982b65`. Lamps: `da592d57`.
+  Stand-ins: an even studio light of 2,500 lux around the vehicle, the same with the lamps on or off, Not drawn: coronas (see below).
+  A sticker's turn goes the other way round than first taken: seen only at 90 degrees (writing on boots and bonnets stood on its head). **Adverts on taxis** (`standard_vehicle_adverts`): the model holds a grey
+  stand-in in its colour and glow slots; the look names one picture ("Taxi Static Ads") or three ("Taxi Animated Ads"), effect `2dcc9acc`: pictures `bf99f5ba`, `090181d7` and `ecffda51` seconds (3 and 5, taken
+  as least and most; drawn with 4). How bright the screen is at night the game's own code sets: here it only reflects.
+  **Coronas, as far as read** (`VS_corona`, `PS_corona`, `misc.coronas.*` in `visualsettings.dat`): a sprite facing the camera, texture^2 x colour; 24 depth tests spread over a disc give how much of it is free, to the
+  4th power; fades at the edge of the screen; haze. A light holds size `38e6c28a` (half of them 0.01), strength `88a2b1fb` (0: none), pull towards the camera `9639a173` (0.1). Open: whether
+  `constantSizeScaleGlobal` 0.0085 is multiplied by that size or replaces it; the processor works that out, no shader does.
+- **What a lamp lights** (`CS_lightAtlas_Sprite`): its cone, times the picture it throws (`3593c602`, 56 of them in `lighting.ttpf`; u = 1/2 + cot(outer) / 2 x side / ahead, v the same downwards,
+  the tangent `8e6f0ba9` is up; that the cone's edge is the picture's is inferred), times the square of what each of its planes `5d5b85c4` lets through. A low beam is a narrow band just under the horizon: none
+  of it falls on the car's own paint. HDR pictures are turned back from the decoder's 8-bit tone curve. Not drawn: shadows of these lamps; how a plane of negative softness (`6e9c2bb6`) is meant is not known.
+  A spot's light comes from a disc across its axis (the light loop of `standard_vehicle_glass`): radius `4855cde5` (half float, mostly 0 to 5 cm), `0f2b5a97` metres before its place, while cone, picture and
+  planes are those of the place itself (which field is which is inferred: only spots have the second one). A mirroring surface shows the point of the disc nearest to the mirrored look, with that point's own
+  1 / d^2. Left out: the picture on the disc (`ce7e06a1`, 208 of 2,235 lamps), the narrowing near the lamp, discs of point lamps and tubes. `9c23d4e9` / `3f4c1bb0` are not the size of the source.
+  `--vehicle-studio 0.02..1` ("Studio light") is the light around the vehicle. The map's lamps square their planes too now; their pictures are still missing.
+- **Stickers and liveries** (`stickers.cpp`): `86cdf3df` a picture on a place of `sticker_layout_presets`, `44cc9d8c` a paint job of two masks with three colours each.
+- **Number plates**: `27118382` kind of plate; `7e0936de` its text, or characters by lot after the pattern `085e175b` (one fixed draw).
+- **Writing on the body** (`6c7b873d`: a boat's name and number, the numbers of police cars and taxis): text, or digits by lot between two strings; font, size, distance from
+  the top edge, colour (or `476dd145`), and on which board of the sign mesh (`edaa0f86` of `standard_vehicle_2lyr_signs`). Drawn by the code of the map's signs. The field taken
+  for the letter spacing (`71ae6bf6`) is too small to tell its unit.
+- **Left out because the files do not say it**: the size of brake discs and calipers of cars, and the lights that go with them (looked for in the vehicle records, `vehiclehandling` and the models; on
+  the map's parked cars it differs by vehicle and axle). Motorbikes have theirs in the model.
+
 ### Clothes
 
 `src/characters/clothes_data.cpp` reads, `src/characters/clothes.cpp` dresses, draws and saves. Command line: `--clothes [lucia|jason|<kit file>]`,
@@ -859,7 +939,7 @@ Building, prop, kerb and road-decal materials, read from the compiled shaders (`
 
 - Water (`water_micro_geom`, 7f3a6aa9): scattering `2c64469d`, extinction `701c8911` (1/1000 per metre); where they are 0, the world
   atlas `textures/textures/waterfogatlas` (512 m tiles). Transmittance exp(-extinction x depth), Fresnel 0.02 + 0.98 (1-c)^5.
-  The waves are an approximation (two noise layers; the game simulates them).
+  The waves: MATERIAL_GAPS.md, "The sea's waves"; what flows: "Rivers and canals" there; what floats on it: "What floats on the water"; what breaks on the shore: "Waves on the shore". Pools with a `ripplescale` of their own and the model viewer keep two noise layers.
 - Water in basins (`water_bucket`, 27a48605: rock pools, fountain bowls): no textures; the game sends it through the same water resolve,
   so it is drawn as water with its own scattering, extinction, `ripplebumpiness` (b9470b30) and `ripplescale` (d3cd3e65). In the rock
   waterfall downtown (`ds_07b_vfx_water_01`) the sheet lies only 2 to 7 cm above much of the rock, so it is nearly clear there. Stand-in:

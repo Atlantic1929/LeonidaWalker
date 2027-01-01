@@ -72,6 +72,21 @@ it is not connected to CodeWalker and uses none of its code.
 </tr>
 </table>
 
+### Vehicles
+
+<img src="docs/img/vehicles.jpg" alt="The Vehicles mode: the list at the left, a fifties coupe with painted flames in the middle, looks, paint, dirt, lamps and parts at the right" width="100%">
+
+<table>
+<tr>
+<td width="50%"><img src="docs/img/truck.jpg" alt="Old pickup with white stripes and a blower through the bonnet"><br><sub>Parts bolted on, lettering on the doors</sub></td>
+<td width="50%"><img src="docs/img/racer.jpg" alt="Racing car in purple and green with sponsors' stickers"><br><sub>Liveries and stickers</sub></td>
+</tr>
+<tr>
+<td><img src="docs/img/chopper.jpg" alt="Golden chopper with a long fork and a tall backrest"><br><sub>Motorbikes, down to the engine</sub></td>
+<td><img src="docs/img/airboat.jpg" alt="Airboat in camouflage paint"><br><sub>Boats, aircraft, trucks, trailers and trains too</sub></td>
+</tr>
+</table>
+
 <sub>Films and pictures of LeonidaWalker itself, not of the game. What they show is the property of its owners.</sub>
 
 ## What it does
@@ -79,12 +94,14 @@ it is not connected to CodeWalker and uses none of its code.
 - **World:** the whole map (about 2.5 million objects and 25 million instances), loaded nearest first, with levels of detail that fade into each other,
   grass, far-away plant pictures, water, power lines, sign texts and building interiors.
 - **Light:** time of day, weather, volumetric clouds with their shadows and the light of the city on them, cirrus, rain with wet ground and puddles, haze and exposure from the game's own data, street and room lamps, the city's lights from miles away and mirrored in the water, windows that are lit and go dark by the game's own timetable, ray traced sun shadows (DXR 1.1).
+- **Wind and water:** trees bend branch by branch, flags, tarpaulins and ropes swing, waves rise with the wind and break on the shore, rivers flow and carry foam and algae.
 - **States of places:** the map starts as a new game does. The tab **Places** puts some 500 places into any state the game's scripts have for them: a tower standing or fallen, a shop open
   or with its shutters down, a building site at another stage.
-- **Materials:** drawn by the rules of the game's materials: terrain and road blends, relief, ground raised by its height maps, depth in paving and brick (parallax), layered paint, decals, metal and gloss, light through grass and cloth, vehicle paint and wear, foliage.
+- **Materials:** drawn by the rules of the game's materials: terrain and road blends, relief, ground raised by its height maps, depth in paving and brick (parallax), layered paint, decals, metal and gloss, light through grass, leaves and cloth, signs and road paint that shine back, vehicle paint and wear.
 - **Model:** one model on its own, by name or by right-clicking it in the world. OBJ export.
 - **Clothes:** the game's characters and everything there is to wear, in pictures beside them. Put it on, choose the colour from pictures, shave or dye the hair, and save a
   piece or the whole outfit as a GLB model with its textures and the game's skeleton.
+- **Vehicles:** all 327 with every look the game has for them: paint, liveries, stickers, number plates, the name on a boat, lamps that light up, tinted glass, dirt, mud and wear, and the parts that can be bolted on. Saved as GLB.
 - **Archives:** a tree of the game's archives with search, hex and decoded views, textures and 3D.
 - **Textures:** `.ttpf` texture packs: preview, channels, mips, PNG export.
 
@@ -123,7 +140,7 @@ This makes `LeonidaWalker.exe`, which needs no further DLLs. Without `cargo` it 
 ## Run
 
 - `LeonidaWalker.exe` opens texture packs: **Open file**, **Open folder**, or drop them on the window.
-- **RPF9 archives**, **World**, **Model** and **Clothes** are in the top-right corner. At the first start a window asks for the folders and
+- **RPF9 archives**, **World**, **Model**, **Clothes** and **Vehicles** are in the top-right corner. At the first start a window asks for the folders and
   says what is missing; later it is under **RPF9 > Settings**.
 - `LeonidaWorld.cmd` opens the world directly.
 

@@ -58,6 +58,8 @@ static void Touch(const WorldModel& m) {
         if (s.diffuse && !s.blend) atlas::Get(s.diffuse);
         if (s.blend) for (uint64_t v : s.layers) if (v) atlas::Get(v);
         if (s.maskTex) atlas::Get(s.maskTex);
+        for (uint64_t v : s.river) if (v) atlas::Get(v);
+        for (uint64_t v : s.scum) if (v) atlas::Get(v);
         if (s.glowMap) atlas::Get(s.glowMap); for (uint64_t v : {s.glowScreen, s.glowOver}) if (v) atlas::Get(v);
         if (s.imposter) atlas::Get(s.mats[0]);
         for (uint64_t v : {s.metalMap, s.metalMap1}) if (bool bad, none; v) atlas::Metal(v, &bad, &none);

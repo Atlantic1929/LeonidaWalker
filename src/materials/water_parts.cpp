@@ -13,14 +13,27 @@ void PartMaker::WaterBucket() {
     k.push_back(value(RIPPLE_BUMPINESS, 1)); k.push_back(value(RIPPLE_SCALE, 0.04)); Add(k, Vals(8)); part.set("material", Nums(k));
 }
 
+// What floats on the water: three layers with a scale and turn of their own, in a picture (the mask) that says how much there is and tints them
+void PartMaker::Scum(const Vals& t0, const Vals& t1) {
+    auto of = [&](uint32_t n, size_t k, double d) { Vals v = s.get(n, Vals(k, d)); v.resize(k, d); return v; };
+    Vals f = of(SCUM_OPAQUE, 4, 0); for (int i = 0; i < 4; i++) f.push_back((i < (int)t0.size() ? t0[i] : 1) * (i < (int)t1.size() ? t1[i] : 1));
+    for (uint32_t n : SCUM_PLACE) { const Vals p = of(n, 3, 0); f.insert(f.end(), {p[0], p[1], std::cos(p[2]), std::sin(p[2])}); }
+    f.push_back(value(SCUM_NEAR, 500)); f.push_back(value(SCUM_FAR, 1500)); f.resize(63); f.push_back(4);
+    std::vector<uint64_t> six; for (auto& list : {SCUM_COLOURS, SCUM_NORMALS}) for (int i = 0; i < 3; i++) six.push_back(id(list[i]));
+    part.set("diffuse", Hex(id(WATER_COLOUR))); part.set("scum", Hexes(six)); part.set("flow", Nums(f)); part.set("water", Yes(true)); tex.clear(); noOne = true;
+}
+
 // false: an oil film, only reflections
 bool PartMaker::Water() {
     const Vals t0 = s.get(WATER_TINTS[0], Vals(4, 1.0)), t1 = s.get(WATER_TINTS[1], Vals(4, 1.0));
-    if (t0 != Vals(4, 1.0) || t1 != Vals(4, 1.0)) {                          // scum: its texture, blended by its alpha
+    bool all = true; for (auto& list : {SCUM_COLOURS, SCUM_NORMALS}) for (int i = 0; i < 3; i++) all &= has(list[i]);
+    const bool plants = extra.marsh || path.find("_waterveg") != std::string::npos, masked = all && !plants && hasUV && has(WATER_COLOUR) && id(WATER_COLOUR) != NO_SCUM;
+    if (t0 != Vals(4, 1.0) || t1 != Vals(4, 1.0) || masked) {                          // scum: its texture, blended by its alpha
         if (*std::max_element(t1.begin(), t1.end()) <= 0 || !has(WATER_COLOUR) || !hasUV) return false;       // an oil film: only reflections
-        tex = {{DIFFUSE, id(WATER_COLOUR)}}; decal = true; part.set("fade", Yes(true));
+        if (all) Scum(t0, t1); else { tex = {{DIFFUSE, id(WATER_COLOUR)}}; decal = true; part.set("fade", Yes(true)); }
     } else {
-        if ((extra.marsh || path.find("_waterveg") != std::string::npos) && hasUV && has(WATER_COLOUR) && has(PLANT_COLOUR)) { part.set("diffuse", Hex(id(PLANT_COLOUR))); part.set("masktex", Hex(id(WATER_COLOUR))); }
+        if (plants && hasUV && has(WATER_COLOUR) && has(PLANT_COLOUR)) { part.set("diffuse", Hex(id(PLANT_COLOUR))); part.set("masktex", Hex(id(WATER_COLOUR))); }
+        if (hasUV && has(RIVER_FLOW) && has(RIVER_SURFACE) && std::find(std::begin(NO_FLOW), std::end(NO_FLOW), id(RIVER_FLOW)) == std::end(NO_FLOW)) { part.set("riverflow", Hex(id(RIVER_FLOW))); part.set("riversurface", Hex(id(RIVER_SURFACE))); }
         tex.clear(); noOne = true; part.set("water", Yes(true));
         Vals k; for (double v : s.get(WATER_SCATTER, Vals(3))) k.push_back(v / 1000); for (double v : s.get(WATER_EXTINCT, Vals(3))) k.push_back(v / 1000);
         Add(k, Vals(10)); part.set("material", Nums(k));
@@ -37,6 +50,22 @@ void PartMaker::Flow() {
     if (shader == FLOW_WATER) { auto one = [&](uint32_t name) { const Vals v = s.get(name); return v.empty() ? 0.0 : v[0]; }; f[56] = one(FLOW_VIEW_SHARE); f[57] = one(FLOW_VIEW_MOST); }
     f[59] = sway[0][0]; f[60] = sway[0][1]; f[61] = sway[1][0]; f[62] = sway[2][0]; f[55] = sway[2][1];
     part.set("flow", Nums(f)); part.set("water", Yes(true)); flowTex = std::move(tex); tex.clear(); noOne = true; decal = false;
+}
+
+// A lens or a window. colour0: a how much of it there is; colour1: r, g which glass (a place in the picture of colours)
+void PartMaker::Lens() {
+    Vals f; for (auto& c : LENS_CONSTANTS) { Vals v = s.get(c.name); v.resize(c.size); Add(f, v); }
+    if (s.one(LENS_OWN, 0) != 0) f[13] = 1;                  // (a whole vehicle: clear)
+    f.resize(63); f.push_back(5); for (double& x : f) if (!std::isfinite(x)) x = 0;
+    part.set("flow", Nums(f)); part.set("water", Yes(true)); part.set("diffuse", Hex(id(DIFFUSE))); part.set("overlay", Hex(id(LENS_COLOURS)));
+    if (has(MATERIAL_MASK)) part.set("masktex", Hex(id(MATERIAL_MASK))); if (has(METAL_MAP)) part.set("metalmap", Hex(id(METAL_MAP)));
+    if (has(NORMAL_MAP)) flowTex[FLOW_NORMAL] = id(NORMAL_MAP);
+    Wide(colour0, 4); const bool glass = shader == LENS_SHADERS[1]; 
+    if (const Stream* dirty = Wide(g.get(COLOUR2), 4); dirty && has(DIRT_MASK)) {      // colour2: r how much dirt stays there, g which way it looks; 255: a window
+        part.set("dirt", Hexes({id(DIRT_MASK), id(DIRT_RAIN)})); tint.assign(n * 4, glass ? 255 : 0); for (size_t i = 0; i < n; i++) for (int c = 0; c < 2; c++) tint[i * 4 + c] = Byte(dirty->at(i, c));
+    } const Stream* area = glass ? Wide(g.get(COLOUR2), 4) : colour0;      // which area of the vehicle it is, for its tint
+    weights.assign(n * 4, 15); for (size_t i = 0; i < n; i++) { weights[i * 4] = Byte(colour0->at(i, 3)); if (area) weights[i * 4 + 3] = std::min<uint8_t>(Byte(area->at(i, glass ? 3 : 2)), 15); for (int c = 0; c < 2; c++) weights[i * 4 + 1 + c] = Byte(colour1->at(i, c)); }
+    tex.clear(); noOne = true; decal = false;
 }
 
 void PartMaker::FlowColours() {

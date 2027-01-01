@@ -39,6 +39,12 @@ void Geometry::Vertices(size_t vb) {
     Positions();
 }
 
+// a slot's bytes as they are in the file, one value after the other every step bytes; null: none
+const uint8_t* Geometry::raw(int slot, int& step) const {
+    if (replaced || count != size() || !r.u8(format + 0xD0 + slot)) return nullptr;
+    step = Width(r.u8(format + 0x104 + slot)); return step ? r.data.data() + vertices + r.u32(format + 4 * slot) : nullptr;
+}
+
 // eight joints and weights a vertex, from two pairs of streams
 void Geometry::Skin(size_t bones, std::vector<uint16_t>& j, std::vector<uint8_t>& w) const {
     if (replaced || count != size() || !bones) return; j.assign(count * 8, 0); w.assign(count * 8, 0); bool any = false;
@@ -143,8 +149,13 @@ void Geometry::Meshlets(size_t b) {
     if (!(head >> 31)) throw std::runtime_error("no meshlet flag");
     const size_t t0 = 12 + 16 * (size_t)lets, v0 = t0 + 4 * (size_t)tris; if (v0 + 2 * (size_t)verts > n) throw std::runtime_error("meshlets run past the buffer");
     idx.resize(tris * 3); std::vector<uint32_t> first(tris);
+    std::vector<std::pair<uint32_t, uint32_t>> start(lets);                  // first triangle and slot; 16 bits each, so they start again at 0 in a large mesh
     for (uint32_t m = 0; m < lets; m++) {
-        const uint32_t from = r.u16(at + 12 + 16 * m + 6), to = m + 1 < lets ? r.u16(at + 12 + 16 * (m + 1) + 6) : tris, v = r.u16(at + 12 + 16 * m + 4);
+        auto& [f, s] = start[m]; f = r.u16(at + 12 + 16 * m + 6); s = r.u16(at + 12 + 16 * m + 4);
+        if (m) { f += start[m - 1].first & ~0xFFFFu; if (f < start[m - 1].first) f += 0x10000; s += start[m - 1].second & ~0xFFFFu; if (s < start[m - 1].second) s += 0x10000; }
+    }
+    for (uint32_t m = 0; m < lets; m++) {
+        const uint32_t from = start[m].first, to = m + 1 < lets ? start[m + 1].first : tris, v = start[m].second;
         for (uint32_t t = from; t < to && t < tris; t++) first[t] = v;
     }
     for (uint32_t t = 0; t < tris; t++) {

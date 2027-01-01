@@ -45,4 +45,7 @@ bool ReadPlaces(const Paths& p, std::vector<Spot>& out);
 // Which groups are there with the places in these states (place -> state; the others in their default one)
 std::vector<uint8_t> InStates(size_t groups, const std::vector<Spot>& places, const std::map<int, int>& chosen);
 bool ReadRooms(const Paths& p, Rooms& out);
+// The lights that the archetypes of one file name as variants, in their own space: archetype -> variant -> as bytes: a Lamp (render/lamps.h; planes: how many),
+// eight planes that stop its light (normal, distance, how soft), the picture its light makes (u64)
+std::map<uint64_t, std::map<uint32_t, std::vector<uint8_t>>> LightKinds(const std::vector<uint8_t>& file, size_t system);
 }

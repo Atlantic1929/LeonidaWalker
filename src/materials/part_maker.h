@@ -3,13 +3,14 @@
 #pragma once
 #include <set>
 
+#include "cloth.h"
 #include "geometry.h"
 #include "part_json.h"
 #include "shader_params.h"
 #include "special.h"
 
 struct PartMaker {
-    struct Extra { bool marsh = false; int set = 0; };      // marsh: a far tile of marsh water; set: the number of a vehicle's colour set
+    struct Extra { bool marsh = false; int set = 0; bool vehicle = false; };      // marsh: a far tile of marsh water; set: the number of a vehicle's colour set
     // what it is made of
     Geometry& g; const Shader& s; const std::string& path; const Extra& extra; const size_t drawable; std::map<uint64_t, Palette>& palettes; special::Special& specials;
     // what comes out
@@ -26,9 +27,9 @@ private:
     const Stream *uvs = nullptr, *uv1 = nullptr, *uv2 = nullptr, *colour0 = nullptr, *colour1 = nullptr; bool hasUV = false; Stream moved, held;
     std::vector<uint8_t> weights, tint, tintOff;            // four, four and one byte a vertex; what they mean goes by the kind
     bool noOne = false;                                     // its one-texture constants do not count (water)
-    bool decal = false, flow = false, bare = false; double opacity = 1, relief = 0, gloss = 0;      // bare: relief alone
+    bool decal = false, flow = false, lens = false, bare = false; double opacity = 1, relief = 0, gloss = 0;      // bare: relief alone
     double overlayWeight = 0; Vals overlayScale, overlayOffset, two, more, glow;         // two, more, glow: constant blocks
-    struct Behind { int8_t t[4]; uint8_t c[4]; float uv[2]; }; std::vector<Behind> behind;
+    struct Behind { int8_t t[4]; uint8_t c[4]; float uv[2]; }; std::vector<Behind> behind; std::vector<uint8_t> sway, hangs;
 
     bool has(uint32_t t) const { return tex.count(t) != 0; }
     uint64_t id(uint32_t t) const { auto it = tex.find(t); return it == tex.end() ? 0 : it->second; }
@@ -37,9 +38,9 @@ private:
     float minAlpha(const Stream& c) const { float m = 1e9f; for (size_t i = 0; i < n; i++) m = std::min(m, c.at(i, 3)); return m; }
     const Palette* palette(uint64_t want) { auto it = palettes.find(want); if (it == palettes.end()) it = palettes.emplace(want, DrawablePalette(r, drawable, want)).first; return it->second.empty() ? nullptr : &it->second; }
 
-    void Start(); bool Kind(); void FarGround(); void PaletteTint(); void Look(); void Detail(); void Opacity(); void NormalMaps(); void SecondUV(); void Tangents(); void Depth(); void Dirt(); void Covers(); void Gloss(); void Write();      // part_maker.cpp
+    void Start(); bool Kind(); void FarGround(); void PaletteTint(); void Look(); void Detail(); void Opacity(); void NormalMaps(); void SecondUV(); void Tangents(); void Depth(); void Dirt(); void Covers(); void Gloss(); void ShineBack(); void Hang(); void Sway(); void Write();      // part_maker.cpp
     void OneTexture(); void Terrain(); void TwoLayers(); void Paint();                    // layers.cpp
-    void WaterBucket(); bool Water(); void Flow(); void FlowColours();                    // water_parts.cpp
+    void WaterBucket(); bool Water(); void Scum(const Vals& t0, const Vals& t1); void Flow(); void FlowColours(); void Lens();                    // water_parts.cpp
     bool Cable(); void Lettering(); void Vehicle(); void Cloth(); void Room();            // special_parts.cpp
     void Glow();                                                                          // glow.cpp
 };

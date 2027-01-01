@@ -48,7 +48,7 @@ PO ps(VO i) {
     float3 d0 = 0, d1 = 0, d2 = 0, d3 = 0;         // close-up detail of each colour layer
     float tdn = saturate(1 - 0.2 * (length(i.w - cam.xyz) - 10));     // terrain: only near the camera
     float2 tl2 = i.uv, tl3 = i.uv; bool more = false;    // ... of a third and fourth layer
-    float dirty = 0, dull = 0;      // how much dirt lies there, how much rougher it makes the surface
+    float dirty = 0, dull = 0, finer = 0;      // how much dirt lies there, how much rougher it makes the surface; the same of the close-up detail
     float2 tl0 = i.uv, tl1 = i.uv; float tlw = -1;      // two-layer material: UVs of its layers, weight of layer 1
     if (TWOLAYER) {  // sky.w: 2 + 1/16, + 1/8 and + 1/4 with a material map of layer 1 / 0
         int f16 = (int)(frac(sky.w) * 16 + 0.5);
@@ -99,16 +99,17 @@ PO ps(VO i) {
         float3 c0 = Lin(p0.rgb) * max(1 + tlPalette.x * h0 * ((more && mlFirst.x == 0 ? t1 : t0) - 1), 0);
         float3 c1 = Lin(p1.rgb) * max(1 + tlPalette.y * h1 * ((more && mlFirst.y != 0 ? t0 : t1) - 1), 0);
         if (mat.z > 0) { c0 *= DetailLight(0, d0); c1 *= DetailLight(1, d1); }
+        if (mat.z > 0) finer = lerp(DetailDull(0, d0), DetailDull(1, d1), saturate(tlw));
         float3 c = lerp(c0, c1, saturate(tlw));
         if (more) {
             float h2 = 1 - tlHeld * (1 - matmap2.Sample(smp, tl2).a);
             float3 c2 = Lin(p2.rgb) * max(1 + mlHow2.z * h2 * ((mlHow2.w != 0 ? t0 : t1) - 1), 0);
-            if (mat.z > 0) c2 *= DetailLight(2, d2);
+            if (mat.z > 0) { c2 *= DetailLight(2, d2); finer = lerp(finer, DetailDull(2, d2), saturate(tlw - 1)); }
             c = lerp(c, c2, saturate(tlw - 1));
             if (mlCount > 3.5) {
                 float h3 = 1 - tlHeld * (1 - matmap3.Sample(smp, tl3).a);
                 float3 c3 = Lin(p3.rgb) * max(1 + mlHow3.z * h3 * ((mlHow3.w != 0 ? t0 : t1) - 1), 0);
-                if (mat.z > 0) c3 *= DetailLight(3, d3);
+                if (mat.z > 0) { c3 *= DetailLight(3, d3); finer = lerp(finer, DetailDull(3, d3), saturate(tlw - 2)); }
                 c = lerp(c, c3, saturate(tlw - 2));
             }
         }
@@ -168,6 +169,7 @@ PO ps(VO i) {
                 d2 = Detail(2, u2, 1, i.sc, gx23.xy, gy23.xy) * tw.z; d3 = Detail(3, u3, 1, i.sc, gx23.zw, gy23.zw) * tw.w;
                 l0 *= lerp(1, DetailLight(0, d0), e); l1 *= lerp(1, DetailLight(1, d1), e);
                 l2 *= lerp(1, DetailLight(2, d2), e); l3 *= lerp(1, DetailLight(3, d3), e);
+                finer = dot(float4(DetailDull(0, d0), DetailDull(1, d1), DetailDull(2, d2), DetailDull(3, d3)), tw) * e;
                 // the relief's strength is capped at 1 after the distance fade
                 float4 q = float4(dtShape[0].x, dtShape[1].x, dtShape[2].x, dtShape[3].x), r = saturate(q * tdn) / max(q, 1e-4);
                 d0.xy *= r.x; d1.xy *= r.y; d2.xy *= r.z; d3.xy *= r.w;
@@ -177,6 +179,14 @@ PO ps(VO i) {
         if (params.y > 2.5) { alpha = i.wt.a; clip(alpha - 0.01); }  // patch over the ground: a = its opacity
     } else if (vehicle) {
         shine = Vehicle(i);
+        [branch] if (params.y < -2.05 && params.y > -2.15) { alpha = saturate(tex.Sample(smp, i.uv).a); clip(alpha - 0.004); }      // blades at speed
+        [branch] if (params.y < -2.5) {            // a sticker on it (its constants stand in cbuffer T: three colours, how)
+            clip(min(min(i.uv1.x, i.uv1.y), min(1 - i.uv1.x, 1 - i.uv1.y)));
+            const float4 st = StickerColour(nrm1.Sample(smp, i.uv1), params.y < -3.5, uvSet.x, vtAmount, vtGain, vtKeep); alpha = uvSet.x > 2.5 ? 1 : st.a; clip(alpha - 0.004); shine.colour = st.rgb;
+            [branch] if (uvSet.x > 2.5) { shine.colour = Lettering(i.uv, params.y < -3.5 ? nrm1.Sample(smp, i.uv).rgb : Lin(nrm1.Sample(smp, i.uv).rgb)); alpha = 1; }
+            else            if (uvSet.y > 0.5) { const float2 mr = nrm2.Sample(smp, i.uv1).rg; shine.metal = mr.r; shine.rough = mr.g; }
+        }
+        [branch] if (i.vt.b > 0.2 && vk[2562].w > 0.5) shine = Dirty(i, shine);
         base = pow(max(shine.colour * (1 - shine.metal), 0), 1 / 2.2);
     } else if (params.x > 0.5) {
         float4 t = tex.Sample(smp, i.uv), m1 = 0; if (cutBy) t = cutT;
@@ -216,7 +226,7 @@ PO ps(VO i) {
         if (params.y > 2.5 && params.y < 3.5 && tdOn == 0) { alpha *= i.wt.r; clip(alpha - 0.01 * op); }   // overlay faded by vertex alpha
         if (mat.z > 0) {
             d0 = Detail(0, i.uv, mat.z > 1.5 ? tex1.Sample(smp, i.uv) : 0, i.sc, ddx(i.uv), ddy(i.uv));
-            t.rgb *= pow(DetailLight(0, d0), 1 / 2.2);
+            t.rgb *= pow(DetailLight(0, d0), 1 / 2.2); finer = DetailDull(0, d0);
         }
         float3 pal = Lin(i.wt.gba);                // the drawable's palette colour (white if none), in linear colour
         if (tdOn > 0) {
@@ -261,11 +271,11 @@ PO ps(VO i) {
         }
         if (leaf) { leafThin = 1 - g.r; g.r = 0; }
         g.r = saturate(g.r - dirtHow.y * dirty); dull = dirtHow.x * dirty;
-        shine.colour = Lin(base); shine.metal = g.r; shine.rough = g.g; shine.shade = 1; shine.coatRough = 0.5;
+        shine.colour = Lin(base); shine.metal = g.r; shine.rough = saturate(g.g + finer); shine.shade = 1; shine.coatRough = 0.5;
         base = pow(max(shine.colour * (1 - g.r), 0), 1 / 2.2);
         mirrors = params.y > 1.5 && params.y < 4.5 ? shineHow.x / max(opacity, 1e-3) : 1;      // (the blend multiplies by the colour's opacity)
     }
-    if (TERRAIN && mr.x >= 0) { shine.rough = saturate(dot(mr, tw)); glancing = dot(glance, tw); shine.shade = 1; shine.coatRough = 0.5; mirrors = 1; }
+    if (TERRAIN && mr.x >= 0) { shine.rough = saturate(dot(mr, tw) + finer); glancing = dot(glance, tw); shine.shade = 1; shine.coatRough = 0.5; mirrors = 1; }
     room = inside > 0.5;
     float3 n = normalize(i.n);
     [branch] if (params.x > 0.5 && sun.w > 0.5 && relief < -1.5) {      // far ground: its pictures hold directions in the world (two channels: the third reads 0, and is 1)
@@ -303,7 +313,7 @@ PO ps(VO i) {
             }
         } else {
             const bool painted = LAYW > 1.5 && LAYW < 2.5;      // (paint: same layout as its colours)
-            m = Fine(Lying(nrm0.Sample(smp, painted ? i.uv1 : i.uv).rgb, painted ? 2 : 1, turn), LyingDetail(d0, painted ? 2 : 1, turn), nrmScale);
+            m = Fine(Lying(nrm0.Sample(smp, painted ? i.uv1 : i.uv).rgb, painted ? 2 : 1, turn), LyingDetail(d0, painted ? 2 : 1, turn), nrmScale); if (vehicle) { m.xy += 2 * pressed; m.xy = lerp(m.xy, grain, dirtAll) + mudGrain; }
         }
         if (params.y > 1.5 && params.y < 4.5) {    // decal: laid over the ground's normal (taken as its own surface's)
             float k = saturate(alpha / max(op, 1e-3)) * relief;
@@ -329,7 +339,7 @@ PO ps(VO i) {
     if (params.w < -0.5) { o.c = o.d = o.a = o.n = 0.5; return o; }
     const float3 S = SunDir(), v = normalize(cam.xyz - i.w);
     bool fromBehind = false; float d, hemi = Hemi(n); float3 amb, dir;      // light of the sky and of the sun
-    if (Studio()) { d = abs(dot(n, S)); amb = pow(hemi, 2.2); dir = pow(hemi + 0.8 * d, 2.2) - amb; }
+    if (Studio()) { d = abs(dot(n, S)); amb = pow(hemi, 2.2); dir = pow(hemi + 0.8 * d, 2.2) - amb; amb *= Dim(); dir *= Dim(); }
     else {
         if (!leaf && dot(i.n, v) < 0) n = -n;      // seen from behind
         d = saturate(dot(n, S));
@@ -345,6 +355,7 @@ PO ps(VO i) {
         amb = Amb(n); dir = SunL() * d;
     }
     float3 lin = Lin(base);
+    const float mirrored = onePad > 0.5 ? onePad - 1 : 0.04;
     const bool own = mirrors > 0, blended = params.y > 1.5 && params.y < 4.5;
     if (own && !leaf && dot(n, v) < 0) n = -n;
     if (own && !vehicle) shine.rough *= 1 + glancing * pow(1 - saturate(dot(n, v)), 5);      // mostly smoother at a glance
@@ -352,23 +363,30 @@ PO ps(VO i) {
     Film film = (Film)0; const float2 wx = ddx(i.w.xy), wy = ddy(i.w.xy); const float3 nx = ddx(n), ny = ddy(n);
     [branch] if (aWet.x > 0 && inside < 0.5 && !Studio()) {
         const bool plant = leaf || i.tn.a > 0;
-        film = Soak(i.w, normalize(i.n), n, own ? lerp(0.04, shine.colour, shine.metal) : 0.04, own ? shine.rough : 0.7, plant ? 0.5 : 1, wx, wy, lin);
+        film = Soak(i.w, normalize(i.n), n, own ? lerp(mirrored, shine.colour, shine.metal) : 0.04, own ? shine.rough : 0.7, plant ? 0.5 : 1, wx, wy, lin);
         // relief finer than a pixel: the film mirrors as much rougher (the game evens it out over its frames)
         const float fine2 = min(0.5 * (dot(nx, nx) + dot(ny, ny)), 0.25) * (1 - film.pool); film.rough = pow(film.rough * film.rough * film.rough * film.rough + fine2, 0.25);
         if (plant) { film.much *= 0.35; film.rough = 0.3; film.pool = 0; film.n = n; }
     }
     // A decal is mixed into what lies under it before anything is mirrored, as in the game: reflectance and roughness by its gloss' own strength. The blend that
     // follows only knows the colour's: the decal gives what the mix mirrors, less what the blend leaves of what the ground mirrored
-    float3 f0 = own ? lerp(0.04, shine.colour, shine.metal) : 0.04; float rough = own ? shine.rough : 1, share = 1, gain = 1; float4 low = 0;
+    float3 f0 = own ? lerp(mirrored, shine.colour, shine.metal) : 0.04; float rough = own ? shine.rough : 1, share = 1, gain = 1; float4 low = 0;
     const bool laid = own && blended;
     if (laid) {
-        low = beneath.Load(int2(i.p.xy), 0); low.rgb *= low.rgb; share = clamp(alpha, 1e-4, 1); const float k = saturate(share * mirrors); gain = 1 / share;
+        low = beneath.Load(int2(i.p.xy), 0); if (low.r > 0 && low.b == 0) low.gb = low.r; low.rgb *= low.rgb; share = clamp(alpha, 1e-4, 1); const float k = saturate(share * mirrors); gain = 1 / share;
         if (low.a > 0) { f0 = lerp(low.rgb, f0, k); rough = lerp(low.a, rough, k); } else gain *= k;
+    }
+    [branch] if (backHow.z > 0 && params.x > 0.5) {
+        backA = backHow.z; backMuch = lerp(backHow.x, backHow.y, saturate(tlw)); if (backHow.w == 1) backMuch *= thinTex.Sample(smp, i.uv).r;
+        if (backHow.w > 1.5) { const float far = 100, k = lerp(0.9999, 0.5, saturate(dot(n, v))); backMuch *= saturate((far - length(i.w - cam.xyz)) / (far * (1 - k))); }      // globalRRFadeDistance, globalRRFadeSoftness
+    } else if ((blended || params.y > 4.5) && params.x > 0.5 && params.w > -0.5) {      // a decal or a text leaves the surface its way of sending light back and gives it another colour: white letters shine white
+        const float4 on = beneath.Load(int2(i.p.xy), 0);
+        if (on.r > 0 && on.b == 0) { backMuch = saturate(on.g > 0.5 ? on.g * 2 - 1 : on.g * 2); backA = on.g > 0.5 ? 0.0225 : 0.5625; }
     }
     float3 wide = 0;                               // the part of it that comes from all around
     Lit lamp = LampLight(i.w, i.p.xy, n, v, f0, rough, mirrors);
     [branch] if (laid && low.a > 0) lamp.mirror -= (1 - share) * LampLight(i.w, i.p.xy, n, v, low.rgb, low.a, 1).mirror;
-    if (!Studio()) { if (room) { amb += lamp.bounce * pow(Hemi(n), 2.2) * 12.5; roomLight = amb * 10; } wide = amb; amb += lamp.diffuse; }
+    if (!Studio()) { if (room) { amb += lamp.bounce * pow(Hemi(n), 2.2) * 12.5; roomLight = amb * 10; } wide = amb; amb += lamp.diffuse; } else if (aSun.w > 0.5) amb += lamp.diffuse;
     if (mirrors > 0) {                             // light in linear colour: the base like everything else, then what it mirrors
         float3 h = normalize(v + S), r = reflect(-v, n);
         float nv = max(leaf ? abs(dot(n, v)) : dot(n, v), 1e-3), nl = saturate(dot(n, S)), nh = saturate(dot(n, h)), vh = saturate(dot(v, h));
@@ -388,6 +406,10 @@ PO ps(VO i) {
         amb = lin * amb * lerp(1, shine.shade, 0.6) * (1 - ce) + all + lamp.mirror * gain;
         dir = lin * dir * (1 - ce) + SunL() * lit; wide *= lin * lerp(1, shine.shade, 0.6) * (1 - ce);
     } else { amb *= lin; dir *= lin; wide *= lin; }
+    [branch] if (backMuch > 0) {
+        const float nl = Studio() ? 0 : saturate(dot(n, S));
+        amb += lin * backMuch * lamp.back; if (nl > 0) dir += lin * backMuch * SunL() * front * Back(nl, max(dot(n, v), 1e-3), saturate(dot(S, v)), saturate(dot(v, normalize(v + S))), f0, 0.0047);
+    }
     [branch] if (film.much > 0.01) {               // the water on it, a second surface
         float3 fn = film.n, r = reflect(-v, fn), h = normalize(v + S); float nv = max(dot(fn, v), 1e-3), nl = saturate(dot(fn, S)), vh = saturate(dot(v, h));
         float e = Fresnel(0.02, film.rough, nv).x * film.much, f = (0.02 + 0.98 * pow(1 - vh, 5)) * film.much, dist = length(i.w - cam.xyz);
@@ -402,7 +424,10 @@ PO ps(VO i) {
 #endif
     alpha = saturate(alpha);      // read outside a triangle's edge it passes 1, and in 16 bits the blend then gives less than nothing or a blaze for the bloom
     o.c = float4(Bright(Haze(amb + dir, i.w)), alpha);
-    if (mirrors > 0 && !blended) o.s = float4(sqrt(saturate(f0)), clamp(rough, 0.006, 1));
+    if (mirrors > 0 && !blended) {
+        o.s = float4(sqrt(saturate(f0)), clamp(rough, 0.006, 1));
+        if (backMuch > 0.01 && shine.metal < 0.5) o.s.gb = float2(backA < 0.1 ? 0.502 + 0.498 * backMuch : 0.49 * backMuch, 0);      // sends light back: blue 0, green how much, from 0.5 on by prisms
+    }
     if (gCol.w > 0 && params.y < 1.5) {            // for the decals on it: how much of this is its own light
         const float3 lw = float3(0.2125, 0.7154, 0.0721); o.c.a = 1 + saturate(1 - dot(Bright(Haze(amb + dir - glow, i.w)), lw) / max(dot(o.c.rgb, lw), 1e-6));
     }

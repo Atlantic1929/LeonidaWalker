@@ -16,7 +16,11 @@
 #include <vector>
 
 #include "clouds.h"
+#include "cloth.h"
 #include "rain.h"
+#include "ocean.h"
+#include "shore.h"
+#include "wind.h"
 #include "sky.h"
 #include "lamps.h"
 #include "ao.h"
@@ -67,16 +71,19 @@ struct WorldSubmesh {
 
     uint32_t first, count; uint64_t diffuse; uint64_t layers[4]; int blend;   // blend: 0 none, 1 terrain layers, 2 paint
     uint64_t normals[4];                                                      // normal maps (one, or one per terrain layer)
-    float one[28] = {1, 1, 1, 1, 0, 1, 1, 0, 0, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, -0.3f};   // material constants, laid out as one0..one3 of the shader
+    float one[32] = {1, 1, 1, 1, 0, 1, 1, 0, 0, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, -0.3f};   // material constants, laid out as one0..one3 of the shader
+    float mirrored = 0.04f;               // what it mirrors that is no metal
     uint64_t metalMap = 0, metalMap1 = 0;                                                    // r metalness, g roughness; metalMap1: of a second layer
     uint64_t overlay = 0;                                                     // plain diffuse: grime / advert layer (uv1)
     bool overlayMode = false;                                                 // that layer is an "overlay" blend, not a mix
     uint64_t maskTex = 0;                                                     // its alpha holds the palette colour back
+    uint64_t river[2] = {};                                                   // a tile of a river: where its water flows and its slopes; how rough it is, its foam
+    uint64_t scum[6] = {};                                                    // what floats on water (flow 4; diffuse: its mask): colours and normal maps of its layers
     float tintMasked = -1, tintSharpen = 0;                                   // ... this far (-1: material does not say)
     uint64_t noise = 0;                                                       // terrain: lookup texture (weights of layers 0..2)
     uint64_t heights = 0;                                                     // one texture with depth: its heights (blue)
     uint64_t farMaps[3] = {};                                                 // far ground: its gloss, that of a second layer, how much light comes through that
-    uint64_t thinMap = 0;                                                     // far ground: how much light comes through (green)
+    uint64_t thinMap = 0;                                                     // far ground: how much light comes through (green); signs: how much goes back (red)
     uint64_t tintTex = 0, tintBump = 0;                                       // terrain: tint texture, the relief that goes with it
     uint64_t mats[4] = {};                                                    // terrain: material map per layer
     int level = 0;                        // which level of detail it belongs to
@@ -95,11 +102,15 @@ struct WorldSubmesh {
     bool imposter = false;                // a far plant: one card, pictures from 64 sides (one: centre, radius, up axis; mats[0]: chroma)
     bool noShadow = false;                // casts none: a plant in the place of its card
     bool cable = false;                   // a power line: a strip the vertex shader gives its width (one: CABLE_CONSTANTS)
+    float mid[3] = {};                    // flow 5 (a lens or a window): its middle
     bool water = false;                   // a water surface: one = scattering, extinction per metre (0: the world's map)
     uint64_t matMaps[2] = {};             // paint of three or four layers: material maps of layers 2 and 3 (mats: colour, mask, colour, mask)
     void* vehicleCb = nullptr;            // vehicle props: their materials (owned by WorldView::vehicleCbs_)
+    uint64_t livery[6] = {}; bool liveried = false, faint = false; uint64_t dirt[2] = {}, sticker[2] = {};     // a sticker on it: see WorldPart
     uint64_t vehicleMaps[4] = {};         // ... ramp position, metalness / roughness / shade, two wear masks
-    int flow = 0;                         // flowing water: 2 stream, 3 waterfall (terrainCb holds its constants)
+    int flow = 0;                         // flowing water: 2 stream, 3 waterfall, 4 what floats on water (terrainCb holds its constants)
+    bool tied = false;                    // (some of) it hangs on sheets of cloth
+    void* swayCb = nullptr;               // a part of a plant that moves in the wind (owned by WorldView::vehicleCbs_): how its leaves flutter
     void* roomCb = nullptr; uint64_t roomMaps[3] = {};      // glass with a room behind it (owned by WorldView::vehicleCbs_): colours and light of its walls (cubes), furniture
 };
 struct WorldModel {
@@ -111,6 +122,8 @@ struct WorldModel {
     bool foliage = false;        // used by grass batches: alpha-tested, never in the blended pass
     enum { None, Requested, Loaded, Failed } state = None; bool empty = false;      // empty: read, but holds nothing to draw (state Failed too)
     void* vb = nullptr; void* ib = nullptr; void* roomVb = nullptr;      // roomVb: 16 bytes a vertex, where a part has rooms
+    void* bones = nullptr;       // a plant that bends in the wind: how (Wind::Bones); cloth: what each corner hangs on
+    std::shared_ptr<const cloth::Model> cloth;
     std::vector<WorldSubmesh> subs;
     size_t bytes = 0; uint64_t lastUse = 0;
     uint64_t keep = 0;           // last frame a group of details needed it to be there, drawn or not: not unloaded meanwhile
@@ -134,15 +147,19 @@ struct WorldPart {
     int level = 0;
     std::vector<float> pos, nrm, uv, uv1, uv2; std::vector<uint32_t> idx; bool hasUV = false; uint64_t diffuse = 0, overlay = 0, noise = 0;   // uv1: layer tiling (terrain)
     uint64_t layers[4] = {};             // terrain blend: four colour layers ...
+    std::vector<uint32_t> tied; std::shared_ptr<const cloth::Model> cloth;            // hangs on sheets that move: cloth::Tie, three numbers a vertex
+    std::vector<float> swayK, bones; std::vector<uint8_t> sway;      // wind: how leaves flutter; how the plant bends (first part only); four bytes a vertex: branch, leaf, how freely, 0
     std::vector<uint8_t> weights;        // ... and per vertex RGBA8 weights of layers 1..3
     bool paint = false;                  // layers = clean paint, weathered paint, mask (no weights)
     bool twoLayer = false;               // paint by the game's own two-layer rule: its constants are in terrain[],
                                          // weights = layer 1 + palette colour 0, tint = palette colour 1 + dirt
     bool overlayMode = false;
-    float one[28] = {1, 1, 1, 1, 0, 1, 1, 0, 0, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, -0.3f};   // material constants (see WorldSubmesh)
+    float one[32] = {1, 1, 1, 1, 0, 1, 1, 0, 0, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, -0.3f};   // material constants (see WorldSubmesh)
+    float mirrored = 0.04f;               // what it mirrors that is no metal
 
     uint64_t metalMap = 0, metalMap1 = 0;               // r metalness, g roughness; metalMap1: of a second layer
     uint64_t maskTex = 0; float tintMasked = -1, tintSharpen = 0;   // palette colour held back by a mask's alpha
+    uint64_t river[2] = {}, scum[6] = {};              // see WorldSubmesh
     bool detail = false; float detailK[32] = {}; uint32_t detailTable[16] = {};                   // close-up detail, laid out as cbuffer D of the shader
     bool fade = false;                   // overlay (leaf litter): always blended, by its weights' r (colour0.a)
     bool valpha = false;                 // weights' r = opacity (colour0.a), used when the part is blended
@@ -152,11 +169,16 @@ struct WorldPart {
     uint64_t glowMap = 0, glowScreen = 0, glowOver = 0; float glow[16] = {};      // (the last four: how the picture over the screen slides, how it is laid on, 1: there is one, + 2: the vertices have a colour)
          // shines: colour, cd/m2; power, view exponent; uv set (2: the first, and a screen), turn, cd/m2 by day (-1: the same)
     std::vector<float> vehicle;          // vehicle props: 10 x 4 numbers a material (cbuffer V of the shader); weights' gba
+    std::vector<float> sheets; std::vector<uint8_t> panel;          // a part of a vehicle: its second to fourth texture coordinates, its panels' numbers (for stickers)
+    uint64_t sticker[2] = {};            // a sticker on it (by uv1): picture, gloss; its colours are in terrain[]
+    uint64_t livery[6] = {}; bool liveried = false, plate = false, faint = false, advert = false;      // faint: blended by the alpha of its paint; plate: a number plate; two liveries (by uv1, uv2): lower and upper mask, picture
+    int tyre = 0;                        // 1: a tread, 2: the wall of a tyre
+    uint64_t dirt[2] = {};               // ... its pictures of dirt and of what rain drew into it
     uint64_t vehicleMaps[4] = {};        // = where it wears, tint's a = the material's number
     bool cable = false;                  // a power line
     bool imposter = false;
     bool noShadow = false;
-    bool water = false; int flow = 0;    // flow: 2 or 3, its constants in terrain[]
+    bool water = false; int flow = 0;    // flow: 2 or 3, 5 a lens or a window; its constants in terrain[]
     uint64_t sdf = 0;                    // sign lettering: glyph distance field that cuts the part out (uv)
     uint64_t normals[4] = {};            // normal maps ...
     std::vector<int8_t> tangents;        // ... and per vertex SNORM8 tangent (xyz, w = handedness)
@@ -181,7 +203,8 @@ struct WorldHit {
 };
 
 struct PackedMesh {
-    std::vector<float> vb, rtPos, rtUv; std::vector<uint32_t> ib, first; void *gvb = nullptr, *gib = nullptr, *groom = nullptr;        // ib: afterwards only what rtPos (of the first level of detail) needs; first: of each part
+    std::vector<float> vb, rtPos, rtUv; std::vector<uint32_t> ib, first; void *gvb = nullptr, *gib = nullptr, *groom = nullptr, *gbones = nullptr;        // ib: afterwards only what rtPos (of the first level of detail) needs; first: of each part
+    std::shared_ptr<const cloth::Model> cloth;
     float radius = 0; int levels = 1; size_t bytes = 0;
     PackedMesh() = default; PackedMesh(const PackedMesh&) = delete; ~PackedMesh();
 };
@@ -244,8 +267,11 @@ public:
     Occlusion ao; bool aoOn = true; Bloom bloom; Lamps lamps; bool lampsOn = true;     // street lamps, room lamps, lit signs
     Clouds clouds; bool cloudsOn = true;
     effects::Particles particles; bool particlesOn = true;      // falling and splashing water
+    Wind wind; bool windOn = true; Ocean ocean; Shore shore;
     Rain rain; bool rainOn = true; bool raining() const { return wet_; }
     float exposureNow = 0;      // what the picture is exposed with
+    float studio = 1;           // a lone model: how much light is around it
+    std::vector<uint64_t> beams;        // the pictures its lamps throw
     static bool On(const char* n) { const char* v = getenv(n); return v && *v == '1'; }
     bool interiors = true;      // draw what is inside buildings
     float wear = 0.5f;          // vehicle props: how old they look (the game rolls it for each vehicle)
@@ -302,13 +328,13 @@ private:
     void JoinSamples(Shot& shot); void Tone(Shot& shot); void EndPicture(Shot& shot);
     void Constants(Shot& shot, float textured, float wirePass, float waterPass = 0, float alphaMode = 1, float layered = 0, float normalMode = 0, float masked = -1, float sharpen = 0);
     // solid.cpp, decals.cpp, bind.cpp: Parts, one Part (render/parts.h)
-    void DrawSolid(Shot& shot, Parts& parts); void DrawDecals(Shot& shot, Parts& parts);
+    void DrawSolid(Shot& shot, Parts& parts); void DrawDecals(Shot& shot, Parts& parts); void DrawStickers(Shot& shot, Parts& parts);
     void DrawImposter(Shot& shot, Parts& parts, const Part& p); bool DrawLayered(Shot& shot, Parts& parts, const Part& p, float nmode); void DrawSign(Shot& shot, Parts& parts, const Part& p, ID3D11ShaderResourceView* t);
     void DrawVehicle(Shot& shot, Parts& parts, const Part& p, float nmode, ID3D11ShaderResourceView* ramps); void DrawVertexColours(Shot& shot, Parts& parts, const Part& p, float nmode); void DrawTextured(Shot& shot, Parts& parts, const Part& p, float nmode);
     float BindMask(Shot& shot, const WorldSubmesh& s); void BindDetail(Shot& shot, Parts& parts, const WorldSubmesh& s); bool BindLayers(const WorldSubmesh& s); float BindBlend(const WorldSubmesh& s);
     void BindMetal(Shot& shot, Parts& parts, const WorldSubmesh& s); void BindFar(Shot& shot, Parts& parts, const WorldSubmesh& s); float BindNormals(const WorldSubmesh& s); void BindHeights(Shot& shot, Parts& parts, const WorldSubmesh& s); void UsePs(Parts& parts, void* p); bool BindRoom(Parts& parts, const WorldModel& m, const WorldSubmesh& s); void UnbindRoom();
     // water.cpp, far_lamps.cpp, lines.cpp, shadows.cpp
-    void PrepareWater(Shot& shot); void DrawSea(Shot& shot); void DrawWaterParts(Shot& shot); void DrawCity(Shot& shot); void DrawCables(Shot& shot); void DrawLines(Shot& shot); void TraceShadows(Shot& shot);
+    void PrepareWater(Shot& shot); void DrawSea(Shot& shot); void DrawWaterParts(Shot& shot); void DrawLenses(Shot& shot); void BindDirt(const WorldSubmesh& s); void DrawCity(Shot& shot); void DrawCables(Shot& shot); void DrawLines(Shot& shot); void TraceShadows(Shot& shot);
 
     void EnsureTarget(int w, int h);
     void Release();
@@ -378,7 +404,7 @@ private:
     std::vector<std::unique_ptr<FadeBlock>> fades_; std::vector<int> fadeList_;
     Fade& FadeOf(int i) { auto& b = fades_[i / kFadeBlock]; if (!b) b = std::make_unique<FadeBlock>(); return b->f[i % kFadeBlock]; }
     // constant buffers, one per combination of pass parameters, written once a frame (instead of a Map per draw)
-    struct CbSlot { float key[37]; void* buf; uint64_t frame; };
+    struct CbSlot { float key[41]; void* buf; uint64_t frame; };
     std::vector<CbSlot> cbs_; std::unordered_multimap<uint64_t, int> cbAt_;      // by a hash of the key
     struct TerrainKey { float v[96]; bool operator<(const TerrainKey& o) const { return memcmp(v, o.v, sizeof v) < 0; } };
     std::map<TerrainKey, void*> detailCbs_; void* noDetailCb_ = nullptr;   // the same for close-up detail
@@ -389,11 +415,15 @@ private:
     void MakeDetailNoise();
     void *roomPs_[3] = {}, *roomVs_ = nullptr, *roomLayout_ = nullptr;      // kindPs_ 0 .. 2 with a room behind the glass
     void* foliagePs_ = nullptr;                // trees, grass: the game's dither pattern, per sample
-    void* flowPs_ = nullptr;
+    void *lensPs_ = nullptr, *blendLens_ = nullptr, *flowPs_ = nullptr, *scumPs_ = nullptr, *shoreVs_ = nullptr; bool shoreOn_ = false;
     void *partPs_ = nullptr, *partVs_ = nullptr, *partCb_ = nullptr, *partBuf_ = nullptr, *partSrv_ = nullptr, *dsOff_ = nullptr; size_t partCap_ = 0;
     void DrawParticles(int& draws);
     void* flowVs_ = nullptr;
     void *cablePs_ = nullptr, *cableVs_ = nullptr;
+    // cloths.cpp: the pieces of cloth near the camera, by entity
+    struct Hanging { cloth::State state; void *buf = nullptr, *srv = nullptr; uint64_t used = 0; float still = 0; }; std::unordered_map<int, Hanging> hanging_; void* clothVs_ = nullptr;
+    void MoveCloths(Shot& shot); void DropCloths(); bool Hangs(int model, int entity) const { return models_[model].cloth && hanging_.count(entity); }
+    void* windVs_ = nullptr; bool Sway(const Shot& shot, const WorldModel& m, const WorldSubmesh& s, size_t k); void Still();      // wind.hlsl
     void *imposterPs_ = nullptr, *imposterVs_ = nullptr;
     void* meterPs_ = nullptr;
     bool cloudy_ = false; Clouds::View cloudView_ = {};

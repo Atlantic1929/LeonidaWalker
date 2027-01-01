@@ -1,6 +1,8 @@
 // The geometry alone, for the archive browser and the clothes
 #pragma once
+#include <array>
 #include <map>
+#include <tuple>
 #include <string>
 #include <vector>
 
@@ -19,5 +21,6 @@ struct Worn { std::vector<float> pos, nrm, uv, uv1; std::vector<uint32_t> idx; u
 // a bone: its place in its parent, or, without one, in the bone `attach` of another skeleton
 struct Bone { uint32_t hash = 0, attach = 0; int parent = -1; std::string name; float local[16]; };
 std::vector<Bone> Bones(const rpf9::Resource& r, size_t drawable);                                     // of all its skeletons
+std::vector<std::tuple<size_t, std::array<float, 3>, std::array<float, 3>>> BoneBoxes(const rpf9::Resource& r, size_t drawable, const std::vector<std::array<float, 16>>& world);      // what each bone moves of the finest level, as the bone sees it: lowest and highest corner
 std::vector<Worn> Wearable(const rpf9::Resource& r, std::vector<Bone>* bones = nullptr);
 }

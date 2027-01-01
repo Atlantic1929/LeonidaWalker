@@ -12,7 +12,7 @@ struct Stream {
     int k = 0; size_t n = 0; std::vector<float> v;
     float at(size_t i, int c) const { return v[i * k + c]; }
 };
-enum Slot { POSITION = 0, NORMAL = 4, TANGENT = 9, TANGENT1 = 10, COLOUR0 = 24, COLOUR1 = 25, COLOUR2 = 26, UV0 = 28, UV1 = 29, UV2 = 30, UV3 = 31,
+enum Slot { POSITION = 0, NORMAL = 4, TANGENT = 9, TANGENT1 = 10, BONES = 20, COLOUR0 = 24, COLOUR1 = 25, COLOUR2 = 26, UV0 = 28, UV1 = 29, UV2 = 30, UV3 = 31,
     FIRST = 100 };         // no slot: the tangent of the first texture coordinates, packed into the normal's 32 bits, or in slot 8 (x, y, z; 0 mirrored, 3 not)
 
 struct Geometry {
@@ -26,6 +26,7 @@ struct Geometry {
     size_t size() const { return pos.size() / 3; }
     size_t triangles() const { return idx.size() / 3; }
     void Skin(size_t bones, std::vector<uint16_t>& j, std::vector<uint8_t>& w) const;      // eight joints and weights a vertex
+    const uint8_t* raw(int slot, int& step) const;
     const Stream* get(int slot);           // the stream of a slot if it has one value a vertex, else null
 private:
     std::pair<size_t, size_t> Buffer(size_t b) const;

@@ -9,6 +9,7 @@
 #include <vector>
 
 #include "json.h"
+#include "pres.h"
 #include "rpf9.h"
 #include "world_index.h"
 
@@ -23,6 +24,17 @@ struct Font;
 // The paint of every vehicle prop, kept in native_vehicles.json until the game changes
 std::shared_ptr<const Kits> Vehicles(rpf9::Archives& files, const world_index::Paths& paths);
 const Kit* Find(const Kits& kits, const std::string& path);
+
+// The records colours and surfaces are made of, for whole vehicles (vehicles/garage_data.cpp)
+class Paints {
+public:
+    Paints(); ~Paints();
+    bool Keep(const pres::Obj& record);                                                  // false: not one of them
+    std::vector<float> Row(uint64_t colour, uint64_t coat, uint64_t surface, uint64_t shine, uint32_t kind) const;      // the 40 numbers of a material; throws
+    bool Rgb(uint64_t colour, uint8_t* rgb) const;                                       // false: not a plain colour
+private:
+    struct Impl; std::unique_ptr<Impl> i_;
+};
 
 class Special {
 public:

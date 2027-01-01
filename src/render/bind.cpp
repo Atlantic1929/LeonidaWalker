@@ -79,7 +79,7 @@ void WorldView::BindMetal(Shot& shot, Parts& parts, const WorldSubmesh& s) {
     if (!g || (s.metalMap1 && !g1)) return;
     ctx->PSSetShaderResources(27, 1, &g);
     if (g1) ctx->PSSetShaderResources(33, 1, &g1);
-    memcpy(parts.shiny, s.one, sizeof parts.shiny); parts.shiny[15] = 1; shot.one = parts.shiny;
+    memcpy(parts.shiny, s.one, sizeof parts.shiny); parts.shiny[15] = 1 + s.mirrored; shot.one = parts.shiny;
 }
 
 // far ground's gloss and what its second layer has; not all there yet: neither (the second layer's colour is the overlay). Call before Constants
@@ -89,7 +89,7 @@ void WorldView::BindFar(Shot& shot, Parts& parts, const WorldSubmesh& s) {
     static const bool kDull = [] { const char* v = getenv("TTPF_FAR_GLOSS"); return v && *v == '0'; }(); if (kDull) return;      // testing aid
     ctx->PSSetShaderResources(27, 1, &m[0]);
     if (m[1] && m[2]) { ctx->PSSetShaderResources(33, 1, &m[1]); ctx->PSSetShaderResources(22, 1, &m[2]); }
-    memcpy(parts.shiny, s.one, sizeof parts.shiny); parts.shiny[15] = 1; parts.shiny[27] = m[1] && m[2] ? 2.0f : 1.0f; shot.one = parts.shiny;
+    memcpy(parts.shiny, s.one, sizeof parts.shiny); parts.shiny[15] = 1 + s.mirrored; parts.shiny[27] = m[1] && m[2] ? 2.0f : 1.0f; shot.one = parts.shiny;
 }
 
 // the heights that give one texture its depth: not there yet, flat; call before Constants
@@ -146,5 +146,21 @@ bool WorldView::Raise(Shot& shot, const WorldModel& m, const WorldSubmesh& s) {
 void WorldView::Lower() {
     ctx_->HSSetShader(nullptr, nullptr, 0); ctx_->DSSetShader(nullptr, nullptr, 0); ctx_->VSSetShader((ID3D11VertexShader*)vs_, nullptr, 0); ctx_->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
 }
+
+// a part of a plant that moves in the wind (wind.hlsl); k: the first of its instances. False: drawn as it is
+bool WorldView::Sway(const Shot& shot, const WorldModel& m, const WorldSubmesh& s, size_t k) {
+    if (s.tied && m.cloth && clothVs_) {
+        const auto it = hanging_.find(shot.inst[k].second); if (it == hanging_.end() || !it->second.srv || it->second.state.model != m.cloth) return false;
+        ctx_->VSSetShaderResources(57, 1, (ID3D11ShaderResourceView**)&m.bones); ctx_->VSSetShaderResources(60, 1, (ID3D11ShaderResourceView**)&it->second.srv); ctx_->VSSetShader((ID3D11VertexShader*)clothVs_, nullptr, 0); return true;
+    }
+    if (!s.swayCb || !m.bones || !windVs_ || m.cloth) return false;
+    // branches move on their own as far as the plant is drawn before its picture takes over (what the game puts there is only known while it runs)
+    static const float kUntil = [] { const char* v = getenv("TTPF_WIND_UNTIL"); return v ? (float)atof(v) : 0.0f; }();      // testing aid
+    const int i = shot.inst[k].second; const float until = kUntil > 0 ? kUntil : i < 0 ? 100.0f : std::min(Look(i).lodDist * lodScale, 1000.0f);
+    static const bool off = [] { const char* v = getenv("TTPF_WIND"); return v && *v == '-'; }();      // testing aid
+    if (!wind.Bind(dev_, ctx_, FlowTime(), until, windOn && !off && !orbit)) return false;
+    ctx_->VSSetShaderResources(57, 1, (ID3D11ShaderResourceView**)&m.bones); ctx_->VSSetConstantBuffers(8, 1, (ID3D11Buffer**)&s.swayCb); ctx_->VSSetShader((ID3D11VertexShader*)windVs_, nullptr, 0); return true;
+}
+void WorldView::Still() { ctx_->VSSetShader((ID3D11VertexShader*)vs_, nullptr, 0); }
 
 void WorldView::UnbindRoom() { ctx_->IASetInputLayout((ID3D11InputLayout*)layout_); ctx_->VSSetShader((ID3D11VertexShader*)vs_, nullptr, 0); }

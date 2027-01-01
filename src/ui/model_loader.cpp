@@ -45,6 +45,8 @@ std::vector<WorldPart> ParseParts(Reply& r) {
         if (!m1.empty()) p.metalMap1 = strtoull(m1.c_str(), nullptr, 16);
         std::string mh = pi["masktex"].str();
         if (!mh.empty()) p.maskTex = strtoull(mh.c_str(), nullptr, 16);
+        if (auto& sc = pi["scum"].arr; sc.size() == 6) for (int l = 0; l < 6; l++) p.scum[l] = strtoull(sc[l].str().c_str(), nullptr, 16);
+        for (auto [name, to] : {std::pair<const char*, uint64_t*>{"riverflow", &p.river[0]}, {"riversurface", &p.river[1]}}) if (const std::string h = pi[name].str(); !h.empty()) *to = strtoull(h.c_str(), nullptr, 16);
         std::string gh = pi["sdf"].str();
         if (!gh.empty()) p.sdf = strtoull(gh.c_str(), nullptr, 16);
         std::string nh = pi["noise"].str();
@@ -67,7 +69,8 @@ std::vector<WorldPart> ParseParts(Reply& r) {
         if (pi["maskblue"].boolean()) p.one[27] = 3;
         if (auto& dp = pi["deep"].arr; dp.size() == 4) for (size_t l = 0; l < 4; l++) p.one[16 + l] = (float)dp[l].num();
         if (auto& di = pi["dirt"].arr; di.size() == 4) for (size_t l = 0; l < 4; l++) p.one[20 + l] = (float)di[l].num();
-        if (auto& sh = pi["shine"].arr; sh.size() == 2) for (size_t l = 0; l < 2; l++) p.one[24 + l] = (float)sh[l].num();
+        if (auto& sh = pi["shine"].arr; sh.size() == 3) { for (size_t l = 0; l < 2; l++) p.one[24 + l] = (float)sh[l].num(); p.mirrored = (float)sh[2].num(); }
+        if (auto& ba = pi["back"].arr; ba.size() == 4) for (size_t l = 0; l < 4; l++) p.one[28 + l] = (float)ba[l].num();
         p.one[26] = (float)pi["hard"].num();
         if (const float st = (float)pi["stays"].num(); st > 0) p.one[23] = st;      // (the same place as the 0 of "dirt")
         static const bool allLight = [] { const char* v = getenv("TTPF_DECAL_LIGHT"); return v && *v == '2'; }(); if (allLight && pi["fade"].num() > 0) p.one[23] = 1;      // testing aid
@@ -87,7 +90,7 @@ std::vector<WorldPart> ParseParts(Reply& r) {
         p.water = pi["water"].boolean();
         p.cable = pi["cable"].boolean();
         p.imposter = pi["imposter"].boolean();
-        p.plain = pi["plain"].boolean();
+        p.plain = pi["plain"].boolean(); p.plate = pi["plate"].boolean(); p.faint = pi["faint"].boolean(); p.advert = pi["advert"].boolean(); { auto& q = pi["dirt"].arr; for (size_t l = 0; l < q.size() && l < 2; l++) p.dirt[l] = strtoull(q[l].str().c_str(), nullptr, 16); }
         for (auto& x : pi["vehicle"].arr) p.vehicle.push_back((float)x.num());
         auto& vm = pi["vehiclemaps"].arr;
         for (size_t l = 0; l < vm.size() && l < 4; l++) p.vehicleMaps[l] = strtoull(vm[l].str().c_str(), nullptr, 16);
@@ -122,14 +125,33 @@ std::vector<WorldPart> ParseParts(Reply& r) {
             auto& rt = pi["roomtex"].arr; for (size_t l = 0; l < rt.size() && l < 3; l++) p.roomMaps[l] = strtoull(rt[l].str().c_str(), nullptr, 16);
             p.room.assign(b + off, b + off + nv * 16); off += nv * 16;
         }
+        if (auto& sw = pi["sway"].arr; sw.size() == 12) {
+            if (off + nv * 4 > n) throw std::runtime_error("short wind data");
+            for (int l = 0; l < 12; l++) p.swayK.push_back((float)sw[l].num());
+            p.sway.assign(b + off, b + off + nv * 4); off += nv * 4;
+        }
+        if (pi["hangs"].boolean()) {
+            if (off + nv * 16 > n) throw std::runtime_error("short cloth data");
+            if (r.cloth) { std::vector<uint32_t> raw(nv * 4); memcpy(raw.data(), b + off, nv * 16); p.tied.resize(nv * 3); if (cloth::Tie(*r.cloth, p.pos.data(), nv, raw.data(), p.tied.data())) p.cloth = r.cloth; else p.tied.clear(); }
+            off += nv * 16;
+        }
+        if (pi["panels"].boolean()) {
+            take(p.sheets, nv * 6); const size_t padded = (nv + 3) & ~(size_t)3; if (off + padded > n) throw std::runtime_error("short panel data"); p.panel.assign(b + off, b + off + nv); off += padded; for (size_t v = 0; v < nv; v++) p.uv1.insert(p.uv1.end(), {p.sheets[v * 6], p.sheets[v * 6 + 1]}), p.uv2.insert(p.uv2.end(), {p.sheets[v * 6 + 2], p.sheets[v * 6 + 3]});      // dirt lies by the second, what rain drew by the third
+        }
         if (off + nt * 12 > n) throw std::runtime_error("short index data");
         p.idx.resize(nt * 3); memcpy(p.idx.data(), b + off, nt * 12); off += nt * 12;
         // native_mesh.cpp says how many bytes it wrote: a mismatch means it sends fields this build does
         // not know (scripts newer than the exe), and reading on would turn the mesh into garbage
         if (pi["bytes"].i64() && (size_t)pi["bytes"].i64() != off - start)
             throw std::runtime_error("mesh layout mismatch: rebuild the viewer");
+        if (auto& w = pi["wall"].arr; w.size() == 3 && p.tint.size() >= nv * 4) {      // tread and wall: a part each
+            WorldPart side = p; side.tyre = 2; p.tyre = 1; side.idx.clear(); std::vector<uint32_t> tread; for (size_t k = 0; k + 2 < p.idx.size(); k += 3) { auto& to = p.tint[p.idx[k] * 4] ? side.idx : tread; to.insert(to.end(), &p.idx[k], &p.idx[k] + 3); } p.idx = std::move(tread);
+            uint64_t h[3]; for (int k = 0; k < 3; k++) h[k] = strtoull(w[k].str().c_str(), nullptr, 16); side.vehicleMaps[0] = h[0]; side.vehicleMaps[1] = h[1]; side.normals[0] = h[2];
+            for (WorldPart* q : {&p, &side}) for (size_t v = 0; v < nv; v++) q->tint[v * 4] = 0; if (!side.idx.empty()) parts.push_back(std::move(side)); if (p.idx.empty()) continue;
+        }
         parts.push_back(std::move(p));
     }
+    if (const size_t k = (size_t)r.head["bones"].i64(); k && !parts.empty()) take(parts[0].bones, k);
     return parts;
 }
 

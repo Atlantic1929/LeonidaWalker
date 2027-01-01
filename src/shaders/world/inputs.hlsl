@@ -3,10 +3,11 @@ cbuffer C : register(b0) { row_major float4x4 viewProj; float4 cam; float4 sun; 
     float3 colour2; float nrmScale;                 // one-texture material: second colour (linear), normal strength
     float tdLow; float tdHigh; float tdPower; float tdOn;           // terrain decal: height blend (2: x texture alpha)
     float tdAmount; float tdGain; float tdKeep; float tdByAlpha;    // ... and its palette paint
-    float opacity; float cutout; float relief; float onePad;       // relief: how far a decal's normal map replaces the ground's; below 0: light that comes through (cloth), -2: thinTex has it
+    float opacity; float cutout; float relief; float onePad;       // 1 + what it mirrors that is no metal, 0 without a gloss map; relief: how far a decal's normal map replaces the ground's; below 0: light that comes through (cloth), -2: thinTex has it
     float4 deep;             // depth (deep.hlsl): how much and where the surface lies in it, of one texture or layer 0; of layer 1. 0: flat
     float4 dirtHow;          // dirt: roughness it adds, metal it takes; z: only on low heights (below 0) or high ones (two layers); w: how much of a light under this decal stays
     float4 shineHow;         // x: how far a decal's gloss hides the ground's; y: roughness at a glancing look, x (1 + it); z: how hard the edge of a cut-out gets close up; w: 1 far ground, 2 with a second layer (gloss: g gloss, b at a glance), 3 the palette's mask is blue
+    float4 backHow;          // light that goes back where it came from: how much, of layer 0 and 1; roughness squared (0: none); 1 by the texture, 2 fades away far off
 };
 // The commonest kinds of part have a version of the shader of their own (WorldView::Kind), with what is fixed for them written in:
 // the same sums, without the other kinds' branches. SOLID: nothing is cut out or fading, so hidden pixels need not be shaded
@@ -56,7 +57,7 @@ cbuffer T : register(b1) {                          // terrain material, one com
     float4 raiseBy; float4 raiseFrom; float4 raiseOwn; float4 raise;    // raised.hlsl: metres, their middle, by the weights as seen; x used, y with lookup texture, z how fine
 };
 cbuffer D : register(b2) { float4 dtShape[4]; float4 dtHow[4]; uint4 dtTable[4]; };   // close-up detail per colour layer: relief, tiles u, v,
-                                                                  // brightness / mask, layer (-1: from the map), two samples, turn
+                                                                  // brightness / mask, layer (-1: from the map), two samples, turn / w: roughness it adds
 Texture2D tex : register(t0);
 Texture2D tex1 : register(t1);
 Texture2D tex2 : register(t2);
@@ -76,8 +77,11 @@ Texture2D fineNoise : register(t15);
 Texture2D matmap2 : register(t22);                  // material maps of a third and fourth layer
 Texture2D matmap3 : register(t23);
 Texture2DArray ramps : register(t26);               // the vehicles' colour ramps: a row each, eight layers
-cbuffer V : register(b3) { float4 vk[2560]; };      // vehicle props: 10 rows a material (openvi_vehicles.py lays them out)
-Texture2D gloss : register(t27);                     // r metalness, g roughness (there where onePad is 1)
+cbuffer V : register(b3) { float4 vk[3342]; };      // vehicles: 10 rows a material (openvi_vehicles.py lays them out) for 256, then 4 a colour for the 2 x 32 x 3 of liveries
+Texture2D dirtMask : register(t62);                  // vehicles: light, medium, heavy dirt; what rain drew into it
+Texture2D dirtRain : register(t63);
+Texture2D<float4> wrap[6] : register(t56);          // liveries: lower mask, upper mask, picture of each
+Texture2D gloss : register(t27);                     // r metalness, g roughness (there where onePad is set)
 Texture2D gloss1 : register(t33);                    // ... of a two-layer material's layer 1
 Texture2D noiseA : register(t24);                    // the game's noise images: three independent channels ...
 Texture2D noiseB : register(t25);                    // ... and "perlinnoise"
@@ -103,3 +107,4 @@ Texture2D past : register(t38);
 Buffer<float4> lampT : register(t29);                // lamps.cpp: 4 texels a lamp, then the planes that stop their light
 Buffer<uint> lampAt : register(t30);                 // per cell of the view: first << 8 | how many of ...
 Buffer<uint> lampList : register(t31);
+Texture2DArray<float4> beams : register(t39);        // the pictures vehicles' lamps throw (atlas::Beams)

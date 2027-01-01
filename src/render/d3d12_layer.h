@@ -12,6 +12,7 @@ bool Create(HWND window, IDXGIAdapter* card, ID3D11Device** dev, ID3D11DeviceCon
 void Shutdown();                 // after everything made with it was released
 bool On();
 ID3D12Device* Device(); ID3D12CommandQueue* Queue();
+void Lies(const char* what, ID3D12Resource* r);      // testing aid: a buffer made by others, for the note when the card gives up
 ID3D12Resource* Of(ID3D11Texture2D* t);
 void HandOver(ID3D11Texture2D* const* t, int n);      // what was drawn so far goes to the card, and these are free (state COMMON) for work of others on Queue()
 struct Count { int draws, pipelines, barriers, tables, submits; float waited; };      // of the last frame; pipelines: made in it; waited: for the card, ms

@@ -7,6 +7,7 @@
 #include "world/layers.hlsl"
 #include "world/deep.hlsl"
 #include "world/vehicle.hlsl"
+#include "world/dirt.hlsl"
 #include "world/reflect.hlsl"
 #include "world/lamps.hlsl"
 #include "world/wet_ground.hlsl"

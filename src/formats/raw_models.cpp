@@ -45,6 +45,17 @@ std::vector<raw::Bone> raw::Bones(const Resource& r, size_t d) {
     }
     return out;
 }
+std::vector<std::tuple<size_t, std::array<float, 3>, std::array<float, 3>>> raw::BoneBoxes(const Resource& r, size_t d, const std::vector<std::array<float, 16>>& world) {
+    std::map<size_t, std::pair<std::array<float, 3>, std::array<float, 3>>> box; const auto levels = DrawableLevels(r, d);
+    if (!levels.empty()) for (auto& ref : levels.begin()->second) {
+        Geometry g(r, ref.geometry); const Stream* s = g.get(BONES); if (!s) continue;
+        for (size_t i = 0; i < g.size(); i++) {
+            const size_t b = (size_t)s->v[i * s->k]; if (b >= world.size()) continue; auto [it, fresh] = box.try_emplace(b); auto& [lo, hi] = it->second; const auto& w = world[b];
+            for (int k = 0; k < 3; k++) { float v = 0; for (int a = 0; a < 3; a++) v += (g.pos[i * 3 + a] - w[12 + a]) * w[k * 4 + a]; lo[k] = fresh ? v : std::min(lo[k], v); hi[k] = fresh ? v : std::max(hi[k], v); }
+        }
+    }
+    std::vector<std::tuple<size_t, std::array<float, 3>, std::array<float, 3>>> o; for (auto& [b, x] : box) o.push_back({b, x.first, x.second}); return o;
+}
 std::vector<raw::Worn> raw::Wearable(const Resource& r, std::vector<Bone>* bones) {
     std::vector<raw::Worn> out;
     for (size_t d : r.array(0x30)) if (d != None) {

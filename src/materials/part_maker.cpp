@@ -15,8 +15,10 @@ bool PartMaker::Make() {
     if (shader == WATER && !Water()) return false;
     flow = shader == FLOW_WATER || shader == FLOW_FALL;
     if (flow) Flow();
+    lens = In(shader, LENS_SHADERS) && has(LENS_COLOURS) && hasUV && colour0 && colour1;
+    if (lens) Lens();
     Lettering();
-    if (In(shader, VEHICLE_SHADERS)) Vehicle();
+    if (In(shader, VEHICLE_SHADERS) || (extra.vehicle && In(shader, VEHICLE_BODIES))) Vehicle();
     // its colours
     const bool terrain = std::all_of(std::begin(TERRAIN_LAYERS), std::end(TERRAIN_LAYERS), [&](uint32_t t) { return has(t); }) && colour1;
     if (has(DIFFUSE)) OneTexture();
@@ -49,7 +51,10 @@ bool PartMaker::Make() {
     Dirt();
     Covers();
     Gloss();
+    ShineBack();
     if (const double hard = value(HARD_ALPHA, 0); hard > 0) part.set("hard", Num(Clamp(hard, 0, 1)));
+    Sway();
+    Hang();
     Write();
     return true;
 }
@@ -131,7 +136,7 @@ void PartMaker::Opacity() {
     if ((part.has("diffuse") || bare) && !part.has("layers") && colour0) {
         // colour0.a: a decal's opacity, the overlay's weight; elsewhere dirt
         Wide(colour0, 4);
-        if (part.has("overlay")) { if (weights.empty()) weights.assign(n * 4, 255); const float w = (float)overlayWeight; for (size_t i = 0; i < n; i++) weights[i * 4] = Byte(colour0->at(i, 3) * w); }
+        if (part.has("overlay") && !lens) { if (weights.empty()) weights.assign(n * 4, 255); const float w = (float)overlayWeight; for (size_t i = 0; i < n; i++) weights[i * 4] = Byte(colour0->at(i, 3) * w); }
         else if (!has(OVERLAY) && (decal || minAlpha(*colour0) < 0.98f)) {
             if (weights.empty()) weights.assign(n * 4, 255);
             for (size_t i = 0; i < n; i++) weights[i * 4] = Byte(colour0->at(i, 3));
@@ -142,7 +147,7 @@ void PartMaker::Opacity() {
 
 void PartMaker::NormalMaps() {
     std::vector<uint64_t> maps; auto all = [&](auto& list) { return std::all_of(std::begin(list), std::end(list), [&](uint32_t t) { return has(t); }); };
-    if (flow) { for (uint32_t t : {FLOW_NORMAL, FLOW_NORMAL1}) if (auto it = flowTex.find(t); it != flowTex.end()) maps.push_back(it->second); }
+    if (flow || lens) { for (uint32_t t : {FLOW_NORMAL, FLOW_NORMAL1}) if (auto it = flowTex.find(t); it != flowTex.end()) maps.push_back(it->second); }
     else if (part.has("sdf")) {}
     else if (part.has("layers") && !part.on("paint") && all(TERRAIN_NORMALS)) for (uint32_t t : TERRAIN_NORMALS) maps.push_back(id(t));
     else if (part.has("twolayer") && has(PAINT_NORMAL)) {
@@ -222,11 +227,38 @@ void PartMaker::Covers() {
     if (stays > 0) part.set("stays", Num(stays));
 }
 
+// traffic signs, barriers, road paint: how much of a light goes back to where it came from (by layer), how widely (roughness squared), 1: by the texture, 2: fades away far off
+void PartMaker::ShineBack() {
+    const double beads = 0.75 * 0.75, prisms = 0.15 * 0.15;      // retroreflectionLayerRoughness_* of the game's visualsettings.dat
+    if (part.has("twolayer")) {
+        const double a = value(BACK_LAYER0, 0), b = value(BACK_LAYER1, 0); const bool sign = shader == ROAD_SIGN;
+        if (std::max(a, b) > 0) part.set("back", Nums({a, b, sign ? prisms : beads, sign ? 0.0 : 2.0}));
+    } else if (part.has("diffuse")) {
+        if (has(BACK_MAP) && !part.has("thinmap")) { part.set("thinmap", Hex(id(BACK_MAP))); part.set("back", Nums({1, 1, value(BACK_PRISMS, 0) != 0 ? prisms : beads, 1})); }
+        else if (const double much = value(BACK_DECAL, 0); much > 0) part.set("back", Nums({much, much, beads, 2}));
+    }
+}
+
 // a decal's gloss hides that of the ground by its own measure; and what a glancing look does to it
 void PartMaker::Gloss() {
     if (!part.has("metalmap")) return;
     const bool blended = decal || part.on("fade") || part.on("adecal"); const double glance = value(GLANCE, -0.3);
-    part.set("shine", Nums({blended ? part.has("twolayer") ? Clamp(value(DECAL_ROUGH, 1), 0, 1) : gloss : 0, glance}));
+    part.set("shine", Nums({blended ? part.has("twolayer") ? Clamp(value(DECAL_ROUGH, 1), 0, 1) : gloss : 0, glance, Clamp(0.04 + 0.04 * value(REFLECTANCE, 0), 0, 1)}));
+}
+
+// a plant in the wind: colour0 says which branch a vertex is on, which leaf, how freely that flutters
+void PartMaker::Sway() {
+    if (!isOne(WIND_BENDS) || !colour0 || colour0->k < 3) return;
+    const bool leaf = isOne(WIND_LEAF[2]); const Vals rest[] = {{0, 20}, {15, 35}, {0, 5}, {0, 15}, {0, 0}}; Vals k;
+    for (int i = 0; i < 5; i++) Add(k, s.like(WIND_LEAF[i], rest[i])); Add(k, {leaf ? 1.0 : 0.0, value(WIND_LEAF_TIME, 1)});
+    part.set("sway", Nums(k)); sway.resize(n * 4); for (size_t i = 0; i < n; i++) for (int c = 0; c < 3; c++) sway[i * 4 + c] = Byte(colour0->at(i, c));
+}
+
+// cloth that moves: which points of its sheet a corner hangs on, as the file has it (world/cloth.h)
+void PartMaker::Hang() {
+    int step = 0; const uint8_t* p = extra.vehicle ? nullptr : g.raw(BONES, step); if (!p || step != 16) return;
+    bool any = false; for (size_t i = 0; i < n && !any; i++) any = p[i * 16 + 15] == cloth::kMark;
+    if (any) { hangs.assign(p, p + n * 16); part.set("hangs", Yes(true)); }
 }
 
 void PartMaker::Write() {
@@ -236,6 +268,11 @@ void PartMaker::Write() {
     if (hasUV) PutUV(blob, *uvs); if (uv1) PutUV(blob, *uv1); if (uv2) PutUV(blob, *uv2);
     Put(blob, weights.data(), weights.size()); Put(blob, tangent.data(), tangent.size()); Put(blob, first.data(), first.size()); Put(blob, tint.data(), tint.size());
     if (!tintOff.empty()) { tintOff.resize((n + 3) & ~(size_t)3); Put(blob, tintOff.data(), tintOff.size()); }
-    Put(blob, behind.data(), behind.size());
+    Put(blob, behind.data(), behind.size()); Put(blob, sway.data(), sway.size()); Put(blob, hangs.data(), hangs.size());
+    if (const Stream* of = !extra.vehicle || !hasUV ? nullptr : lens ? colour0 : colour1) {          // for stickers: the other texture coordinates, the panel each corner belongs to
+        part.set("panels", Yes(true)); std::vector<float> sheets(n * 6); const uint32_t sets[] = {UV1, UV2, UV3};
+        for (int t = 0; t < 3; t++) if (const Stream* q = g.get(sets[t])) for (size_t i = 0; i < n; i++) for (int c = 0; c < 2; c++) sheets[i * 6 + t * 2 + c] = (float)q->at(i, c);
+        std::vector<uint8_t> panel((n + 3) & ~(size_t)3, 255); Wide(of, 4); for (size_t i = 0; i < n; i++) panel[i] = Byte(of->at(i, lens ? 0 : 3)); Put(blob, sheets.data(), sheets.size()); Put(blob, panel.data(), panel.size());
+    }
     Put(blob, g.idx.data(), g.idx.size());
 }

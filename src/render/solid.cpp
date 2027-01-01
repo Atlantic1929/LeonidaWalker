@@ -37,6 +37,7 @@ void WorldView::DrawSign(Shot& shot, Parts& parts, const Part& p, ID3D11ShaderRe
     ID3D11DeviceContext* ctx = ctx_; auto& [k, e, mi, si, still, m, s] = p;
     ID3D11ShaderResourceView* g = atlas::GetWhole(s.sdf);
     if (!g) return;                   // not here yet: no blank rectangles meanwhile
+    shot.one = s.one;
     ID3D11ShaderResourceView* ov = s.overlay ? atlas::GetWhole(s.overlay) : nullptr;
     ctx->PSSetShaderResources(0, 1, &t); ctx->PSSetShaderResources(8, 1, &g);
     if (ov) ctx->PSSetShaderResources(3, 1, &ov);
@@ -50,7 +51,15 @@ void WorldView::DrawSign(Shot& shot, Parts& parts, const Part& p, ID3D11ShaderRe
     draws++;
 }
 
+// the dirt on a vehicle: its pictures, the grain of it (in the place of the world's detail, which has to be put back)
+void WorldView::BindDirt(const WorldSubmesh& s) {
+    ID3D11ShaderResourceView* d[2] = {s.dirt[0] ? atlas::Get(s.dirt[0]) : nullptr, s.dirt[1] ? atlas::Get(s.dirt[1]) : nullptr};
+    ID3D11ShaderResourceView* grain = s.dirt[0] ? atlas::Grain() : nullptr; if (!grain) d[0] = d[1] = nullptr;
+    ctx_->PSSetShaderResources(62, 2, d); if (grain) ctx_->PSSetShaderResources(14, 1, &grain);
+}
+
 // a vehicle prop: its materials and maps
+
 void WorldView::DrawVehicle(Shot& shot, Parts& parts, const Part& p, float nmode, ID3D11ShaderResourceView* ramps) {
     ID3D11DeviceContext* ctx = ctx_; auto& [k, e, mi, si, still, m, s] = p;
     if (!neutral_) {
@@ -63,9 +72,12 @@ void WorldView::DrawVehicle(Shot& shot, Parts& parts, const Part& p, float nmode
     ID3D11ShaderResourceView* M[4];
     for (int l = 0; l < 4; l++) if (!(M[l] = s.vehicleMaps[l] ? atlas::Get(s.vehicleMaps[l]) : nullptr)) M[l] = (ID3D11ShaderResourceView*)neutral_;
     ctx->PSSetShaderResources(0, 4, M); ctx->PSSetShaderResources(26, 1, &ramps);
-    ctx->PSSetConstantBuffers(3, 1, (ID3D11Buffer**)&s.vehicleCb);
-    Constants(shot, 1, 0, 0, -2, 0, nmode); parts.lastTex = -1; UsePs(parts, ps_);
+    ctx->PSSetConstantBuffers(3, 1, (ID3D11Buffer**)&s.vehicleCb); BindDirt(s);
+    if (s.sticker[0]) { ID3D11ShaderResourceView* on[2] = {atlas::Get(s.sticker[0]), s.sticker[1] ? atlas::Get(s.sticker[1]) : nullptr}; if (!on[0]) return; ctx->PSSetShaderResources(5, 2, on); if (s.livery[0]) { ID3D11ShaderResourceView* relief = atlas::Get(s.livery[0]); ctx->PSSetShaderResources(56, 1, &relief); } ctx->PSSetConstantBuffers(1, 1, (ID3D11Buffer**)&s.terrainCb); }
+    if (s.liveried) { ID3D11ShaderResourceView* on[6]; for (int l = 0; l < 6; l++) on[l] = s.livery[l] ? atlas::Get(s.livery[l]) : nullptr; ctx->PSSetShaderResources(56, 6, on); ctx->PSSetConstantBuffers(1, 1, (ID3D11Buffer**)&s.terrainCb); }
+    Constants(shot, 1, 0, 0, s.faint ? -2.1f : s.liveried ? -2.25f : s.sticker[0] ? atlas::Srgb(s.sticker[0]) ? -4.0f : -3.0f : -2.0f, 0, nmode); parts.lastTex = -1; UsePs(parts, ps_);
     ctx->DrawIndexedInstanced(s.count, (UINT)(e - k), s.first, 0, (UINT)k);
+    if (s.dirt[0]) ctx->PSSetShaderResources(14, 1, &parts.fineArray);
     draws++;
 }
 
@@ -84,8 +96,8 @@ void WorldView::DrawTextured(Shot& shot, Parts& parts, const Part& p, float nmod
     int alpha = 0; bool bad = false;
     ID3D11ShaderResourceView* t = textured && !wire && s.diffuse ? atlas::Get(s.diffuse, &bad, &alpha) : nullptr;
     grey += textured && !wire && s.diffuse && !t && !bad;
-    if (textured && !wire && s.sdf && (t || !s.diffuse)) { DrawSign(shot, parts, p, t); return; }
-    if (alpha == 1 || alpha == 2) { if (s.bucket == 0) alpha = 0; else if (s.bucket == 3) alpha = 1; }       // the game's word counts, not the texture's look
+    if (textured && !wire && s.sdf && (t || !s.diffuse)) { if (shot.glossOn) parts.signs.push_back({k, e, mi, (int)si}); else DrawSign(shot, parts, p, t); return; }
+    if (alpha == 1 || alpha == 2) { if (s.bucket == 0) alpha = 0; else if (s.bucket == 3) alpha = 1; else if (s.bucket == 2) alpha = 2; }       // the game's word counts, not the texture's look
     if (t && alpha == 3) return;          // black placeholder: drawing it gives black squares
     if (s.fade && !s.diffuse && textured && !wire) {     // a decal without colours: its relief
         if (decals && normalMaps && s.normals[0] && atlas::Get(s.normals[0])) parts.soft.push_back({k, e, mi, (int)si});
@@ -95,6 +107,7 @@ void WorldView::DrawTextured(Shot& shot, Parts& parts, const Part& p, float nmod
     const bool behind = t && alpha != 3 && roomPs_[0] && roomPs_[1] && BindRoom(parts, m, s);
     if (!behind && t && (alpha == 2 || s.fade) && decals && !m.foliage && s.one[13] < 1.5f) { parts.soft.push_back({k, e, mi, (int)si}); return; }
     ID3D11ShaderResourceView* ramps = s.vehicleCb && textured && !wire ? atlas::Ramps() : nullptr;
+    if (ramps && (s.sticker[0] || s.faint)) { if (decals) parts.stickers.push_back({k, e, mi, (int)si}); return; }
     if (ramps) { DrawVehicle(shot, parts, p, nmode, ramps); return; }
     if (s.plain && !s.vehicleCb && textured && !wire) { DrawVertexColours(shot, parts, p, nmode); return; }
     if (t) BindMetal(shot, parts, s);
@@ -146,7 +159,7 @@ void WorldView::DrawSolid(Shot& shot, Parts& parts) {
     std::vector<Group> groups;
     static const bool byModel = getenv("TTPF_MODEL_ORDER") != nullptr;      // testing aid
     for (size_t k = 0, e; k < shot.inst.size(); k = e) {
-        for (e = k; e < shot.inst.size() && shot.inst[e].first == shot.inst[k].first && shot.lods[e].level == shot.lods[k].level;) e++;
+        for (e = k; e < shot.inst.size() && shot.inst[e].first == shot.inst[k].first && shot.lods[e].level == shot.lods[k].level;) { e++; if (Hangs(shot.inst[k].first, shot.inst[k].second) || (e < shot.inst.size() && Hangs(shot.inst[e].first, shot.inst[e].second))) break; }      // (moving cloth: one by one)
         const WorldModel& m = models_[shot.inst[k].first];
         const float at = m.nearFrame != frame_ ? 1e6f : m.nearAt < -5e4f ? m.nearAt + 1e5f : m.nearAt;
         groups.push_back({byModel ? 0 : (int)(log2f(std::max(at, 0.0f) + 4) * 4), k, e});
@@ -171,7 +184,7 @@ void WorldView::DrawSolid(Shot& shot, Parts& parts) {
             if (s.imposter && textured && !wire && imposterVs_ && imposterPs_) { DrawImposter(shot, parts, p); continue; }
             shot.one = s.one;
             BindDetail(shot, parts, s);
-            const float nmode = BindNormals(s);
+            const float nmode = BindNormals(s); struct Back { WorldView* w; ~Back() { if (w) w->Still(); } } back{Sway(shot, m, s, k) ? this : nullptr};
             if (textured && !wire && s.blend) {            // layered: terrain (1) or paint (2)
                 if ((s.fade || s.adecal) && decals) { parts.soft.push_back({k, e, mi, (int)si}); continue; }   // strip, decal
                 if (DrawLayered(shot, parts, p, nmode)) continue;

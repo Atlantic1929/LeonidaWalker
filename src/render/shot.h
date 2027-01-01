@@ -31,7 +31,7 @@ struct CB {
     float params[4];    // x textured, y alpha (1 cut-out, 2 blend, 3 blend x vertex alpha), z wire pass, w water
     float sky[4];
     float mat[4];       // x how far the mask's alpha holds the palette colour back (-1: no palette rule), y its sharpening
-    float one[28];      // the material's constants: from colour2 to shineHow of the shader
+    float one[32];      // the material's constants: from colour2 to backHow of the shader
 };
 struct LineVert { float p[3]; uint32_t c; };
 struct Inst { float r[12]; float fade; uint32_t tint; };   // fade: 0 drawn, (0,1] fading in, [-1,0) fading out;

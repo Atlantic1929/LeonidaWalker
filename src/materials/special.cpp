@@ -89,6 +89,16 @@ static std::vector<float> Material(const Numbers& n, uint64_t colour, uint64_t c
     std::vector<float> r; for (double v : o) r.push_back((float)(nearbyint(v * 1e4) / 1e4)); return r;
 }
 
+struct Paints::Impl { Numbers n; };
+Paints::Paints() : i_(std::make_unique<Impl>()) { for (uint32_t k : kKinds) i_->n[k]; }
+Paints::~Paints() = default;
+bool Paints::Keep(const Obj& r) { const auto it = i_->n.find(r.type()); if (it == i_->n.end()) return false; it->second.try_emplace(r.u(kName), ReadRec(r)); return true; }
+std::vector<float> Paints::Row(uint64_t colour, uint64_t coat, uint64_t surface, uint64_t shine, uint32_t kind) const { return Material(i_->n, colour, coat, surface, shine, kind); }
+bool Paints::Rgb(uint64_t colour, uint8_t* rgb) const {
+    const Rec *c = Get(i_->n, COLOUR, colour), *p = Get(i_->n, PLAIN, colour); if (!c && !p) return false; const uint32_t v = (uint32_t)(c ? c->i(0x5BDC13E3) : p->i(0x8D7D1121));
+    for (int k = 0; k < 3; k++) rgb[k] = (uint8_t)(v >> 8 * k); return (v & 0xFFFFFF) != 0;
+}
+
 static Kits Build(rpf9::Archives& files, const world_index::Paths& paths) {
     Numbers numbers; for (uint32_t k : kKinds) numbers[k];
     struct Data { std::vector<uint8_t> d; std::unique_ptr<File> f; };
@@ -203,8 +213,8 @@ static std::vector<std::u32string> Split(const std::u32string& s, char32_t at) {
 struct Quad { double uv[4], st[4]; };
 // a text's glyphs: their rectangle on the sign (0..1 across, 0..height down) and in the font's picture (as openvi_signs.layout)
 static std::vector<Quad> Layout(const json::Value& t, const Font& font, double height) {
-    const std::u32string s = Codes(t[0].str()); const double size = t[2].num(), box = t[6].num(), lineScale = t[7].num(); double dx = t[4].num(), dy = t[5].num(), spacing = t[3].num() / std::max(size, 1e-3), px = size / 1024; const bool left = t[9].boolean(); bool wrap = t[10].boolean();
-    if (!wrap) dx = dy = 0;                                          // the one-line mode ignores the offsets
+    const std::u32string s = Codes(t[0].str()); const double size = t[2].num(), box = t[6].num(), lineScale = t[7].num(); double dx = t[4].num(), dy = t[5].num(), spacing = t[3].num() / std::max(size, 1e-3), px = size / 1024; const bool left = t[9].boolean(), high = t.size() > 11; bool wrap = t[10].boolean();
+    if (!wrap && !high) dx = dy = 0;                                          // the one-line mode ignores the offsets
     { bool letters = true; for (auto& w : Split(s, ' ')) letters &= w.size() < 2; if (letters) wrap = false; }      // W O O D: one name
     std::vector<std::u32string> lines; std::u32string plain; for (char32_t c : s) if (c != '\r') plain += c;
     for (auto& para : Split(plain, '\n')) {
@@ -218,7 +228,7 @@ static std::vector<Quad> Layout(const json::Value& t, const Font& font, double h
     }
     std::vector<Font::Row> rows; double widest = 0; for (auto& l : lines) { rows.push_back(font.place(l, spacing)); widest = std::max(widest, rows.back().second); }
     if (!wrap && widest * px > box && box > 0) px *= box / (widest * px);
-    const double step = font.line * (lineScale ? lineScale : 1), pad = 8 * px, top = height * (0.5 - dy) - (font.line + step * ((double)rows.size() - 1)) * px / 2 + pad; std::vector<Quad> out;      // pad: letters sit 8 font pixels right and down, measured on a picture of the game (Catalan Blvd)
+    const double step = font.line * (lineScale ? lineScale : 1), pad = high ? 0 : 8 * px, top = high ? dy : height * (0.5 - dy) - (font.line + step * ((double)rows.size() - 1)) * px / 2 + pad; std::vector<Quad> out;      // high (vehicles): dy from the top edge, every letter within 0.002 of the middle of its board; pad: letters sit 8 font pixels right and down, measured on a picture of the game (Catalan Blvd)
     for (size_t i = 0; i < rows.size(); i++) {
         const double x0 = (left ? (1 - box) / 2 : 0.5 - rows[i].second * px / 2) + dx + pad, y0 = top + (double)i * step * px;
         for (auto& [g, at] : rows[i].first) {
@@ -248,7 +258,23 @@ const Font* Special::GetFont(uint32_t key) {              // (m_ is held)
 
 bool Special::Write(const json::Value& text, const std::vector<float>& pos, const std::vector<float>& nrm, const float* uv, int stride, const std::vector<uint32_t>& idx, Lettering& out) {
     const Font* font; { std::lock_guard<std::mutex> l(m_); font = GetFont((uint32_t)text[1].i64()); } if (!font) return false;
-    const int n = (int)(pos.size() / 3); std::vector<int> root(n); for (int i = 0; i < n; i++) root[i] = i;
+    if (text.size() > 11) {                  // a vehicle's: laid on the board, whatever its shape, triangle by triangle
+        for (auto& q : Layout(text, *font, 1)) for (size_t t = 0; t + 2 < idx.size(); t += 3) {
+            struct P { double w[3], u, v; }; std::vector<P> p; for (int c = 0; c < 3; c++) { P x{}; x.w[c] = 1; x.u = uv[idx[t + c] * stride]; x.v = uv[idx[t + c] * stride + 1]; p.push_back(x); }
+            for (int side = 0; side < 4 && !p.empty(); side++) {
+                auto in = [&](const P& x) { return side == 0 ? x.u - q.uv[0] : side == 1 ? q.uv[2] - x.u : side == 2 ? x.v - q.uv[1] : q.uv[3] - x.v; }; std::vector<P> o;
+                for (size_t i = 0; i < p.size(); i++) { const P &a = p[i], &b = p[(i + 1) % p.size()]; const double x = in(a), y = in(b); if (x >= 0) o.push_back(a); if ((x < 0) != (y < 0)) { const double k = x / (x - y); P m; for (int c = 0; c < 3; c++) m.w[c] = a.w[c] + (b.w[c] - a.w[c]) * k; m.u = a.u + (b.u - a.u) * k; m.v = a.v + (b.v - a.v) * k; o.push_back(m); } }
+                p = std::move(o);
+            }
+            if (p.size() < 3) continue; const uint32_t first = (uint32_t)(out.pos.size() / 3);
+            for (auto& x : p) {
+                for (int a = 0; a < 3; a++) { double at = 0, up = 0; for (int c = 0; c < 3; c++) at += x.w[c] * pos[idx[t + c] * 3 + a], up += x.w[c] * nrm[idx[t + c] * 3 + a]; out.pos.push_back((float)at); out.nrm.push_back((float)up); }
+                out.uv.push_back((float)(q.st[0] + (q.st[2] - q.st[0]) * (x.u - q.uv[0]) / (q.uv[2] - q.uv[0]))); out.uv.push_back((float)(q.st[1] + (q.st[3] - q.st[1]) * (x.v - q.uv[1]) / (q.uv[3] - q.uv[1])));
+            }
+            for (uint32_t i = 2; i < p.size(); i++) out.idx.insert(out.idx.end(), {first, first + i - 1, first + i});
+        }
+    }
+    else { const int n = (int)(pos.size() / 3); std::vector<int> root(n); for (int i = 0; i < n; i++) root[i] = i;
     auto find = [&](int a) { while (root[a] != a) { root[a] = root[root[a]]; a = root[a]; } return a; };
     for (size_t t = 0; t < idx.size(); t += 3) { root[find((int)idx[t + 1])] = find((int)idx[t]); root[find((int)idx[t + 2])] = find((int)idx[t]); }
     std::vector<std::vector<int>> faces; std::unordered_map<int, size_t> at;             // connected pieces: a tee marker has the same board on its four sides
@@ -266,6 +292,7 @@ bool Special::Write(const json::Value& text, const std::vector<float>& pos, cons
             for (int c = 0; c < 4; c++) { for (int a = 0; a < 3; a++) { out.pos.push_back((float)(cp[a] + (q.uv[ku[c]] - cu) * du[a] + (q.uv[kv[c]] - cv) * dv[a])); out.nrm.push_back((float)(mean[a] / len)); } out.uv.push_back((float)q.st[ku[c]]); out.uv.push_back((float)q.st[kv[c]]); }
             for (uint32_t i : {0, 1, 2, 0, 2, 3}) out.idx.push_back(first + i);
         }
+    }
     }
     if (out.pos.empty()) return false;
     const uint32_t c = (uint32_t)text[8].i64(); out.atlas = font->atlas; for (int i = 0; i < 3; i++) { const double x = (c >> 8 * i & 255) / 255.0; out.rgb[i] = (uint8_t)(255 * (x <= 0.0031308 ? 12.92 * x : 1.055 * pow(x, 1 / 2.4) - 0.055) + 0.5); } return true;      // the colour is linear light

@@ -55,6 +55,7 @@ struct Light {
     float pos[3], falloff, dir[3], inner, tan[3], outer, col[3], length; uint32_t hours, type, flags; int32_t inside; uint64_t picture; float fade; uint32_t planes;
     Cut cut[8]; uint32_t bulb, rgb; float at[3], turn[4], size[3];
 };
+static_assert(sizeof(Cut) == 20);
 constexpr size_t kLightRecord = 96;           // what of it the viewer takes (openvi_lights.RECORD)
 static_assert(offsetof(Light, cut) == kLightRecord);
 using LightList = std::vector<Light>;
@@ -148,6 +149,20 @@ static std::string ReadTexts(const Obj& e) {                 // as openvi_signs.
 static int Level(uint32_t h) { switch (h) { case 0x8E22C856: return 1; case 0x983C176C: return 2; case 0x12CD0C94: return 3; case 0x81046901: return 4; case 0x6F5D45B3: return 5; } return 0; }
 
 struct Wants { const std::unordered_set<uint64_t>*interiors = nullptr, *rooms = nullptr, *lamps = nullptr; };       // ids of archetypes; null while they are being read
+
+std::map<uint64_t, std::map<uint32_t, std::vector<uint8_t>>> LightKinds(const std::vector<uint8_t>& file, size_t system) {
+    std::map<uint64_t, std::map<uint32_t, std::vector<uint8_t>>> o; const File f(file, system);
+    for (auto& a : f.root.objs(ARCHETYPES)) {
+        auto& to = o[a.u(ID)];
+        for (auto& e : a.objs(EXTENSIONS)) if (e.type() == VARIANTS) for (auto& v : e.objs(LIGHT_LIST)) { auto& list = to[(uint32_t)v.u(NAME)]; for (auto& x : v.objs(LIGHT_LIST)) {
+            Light l; if (!ReadLight(x, l)) continue; const uint64_t beam = l.picture;
+            if (l.type == 2) {      // Lamps::kDisc: a spot shines from a disc, its radius a half float, a little way along the axis
+                const uint32_t h = (uint32_t)x.u(0x4855CDE5) & 0x7FFF; const float radius = h >> 10 ? std::ldexp(1 + (h & 1023) / 1024.0f, int(h >> 10) - 15) : (h & 1023) / 16777216.0f;
+                l.length = x.n(0x0F2B5A97); l.picture = 0; memcpy(&l.picture, &radius, 4); l.hours |= 1u << 29; }
+            const uint8_t* b = (const uint8_t*)&l; list.insert(list.end(), b, b + kLightRecord + sizeof l.cut); list.insert(list.end(), (const uint8_t*)&beam, (const uint8_t*)(&beam + 1)); } }
+    }
+    return o;
+}
 
 static void ReadFile74(const std::string& path, const Obj& root, bool map, Out& o) {
     const bool lit = path.find("/interiors/") != std::string::npos;

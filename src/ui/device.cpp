@@ -93,6 +93,7 @@ void CaptureBackbuffer(const std::wstring& path) {
     D3D11_TEXTURE2D_DESC d; bb->GetDesc(&d);
     d.Usage = D3D11_USAGE_STAGING; d.BindFlags = 0; d.CPUAccessFlags = D3D11_CPU_ACCESS_READ; d.MiscFlags = 0;
     ID3D11Texture2D* st = nullptr; g_dev->CreateTexture2D(&d, nullptr, &st);
+    if (!st) { bb->Release(); return; }              // no memory, or the card gave up
     g_ctx->CopyResource(st, bb);
     D3D11_MAPPED_SUBRESOURCE m;
     if (SUCCEEDED(g_ctx->Map(st, 0, D3D11_MAP_READ, 0, &m))) {

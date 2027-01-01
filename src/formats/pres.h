@@ -35,7 +35,7 @@ struct Obj {
     List list(uint32_t name) const;
     Obj sub(uint32_t name) const;
     std::vector<Obj> objs(uint32_t name) const;                 // structures, or what pointers to them point at
-    std::vector<uint32_t> hashes(uint32_t name) const;
+    std::vector<uint32_t> hashes(uint32_t name) const; std::vector<uint64_t> wholes(uint32_t name) const;
     std::vector<Obj> entries(uint32_t name) const;              // of a map: structures of KEY and VALUE (a sorted map or a hash table)
 };
 constexpr uint32_t KEY = 0x6098A50E, VALUE = 0x063FA3F2;
@@ -172,6 +172,7 @@ inline std::vector<Obj> Obj::objs(uint32_t name) const {
     else if (t == 7 || t == 10) for (size_t i = 0; i < l.count; i++) if (Obj x = f->Pointer(l.at + i * 8)) o.push_back(x);
     return o;
 }
+inline std::vector<uint64_t> Obj::wholes(uint32_t name) const { const List l = list(name); std::vector<uint64_t> o; for (size_t i = 0; i < l.count; i++) o.push_back(f->Whole(l.spec.type, l.spec.ref, l.at + i * l.size)); return o; }
 inline std::vector<uint32_t> Obj::hashes(uint32_t name) const { const List l = list(name); std::vector<uint32_t> o; for (size_t i = 0; i < l.count; i++) o.push_back((uint32_t)f->Whole(l.spec.type, l.spec.ref, l.at + i * l.size)); return o; }
 inline std::vector<Obj> Obj::entries(uint32_t name) const {
     Member m; std::vector<Obj> o; if (!find(name, m)) return o;

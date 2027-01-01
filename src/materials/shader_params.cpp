@@ -35,19 +35,21 @@ Vals DetailConstants(const Shader& s, bool terrain, int layers) {          // em
         const Vals number = s.get(TERRAIN_DETAIL_LAYER);
         for (int i = 0; i < 4; i++) rows.push_back({s.get(TERRAIN_DETAIL[i]), 1, number.size() == 4 ? number[i] : -1, 0, 0, s.one(TERRAIN_DETAIL_COLOUR[i], 0)});
     } else for (int i = 0; i < layers; i++) { auto& l = DETAIL_LAYERS[i]; rows.push_back({s.get(l[0]), s.one(l[1], -1), s.one(l[2], -1), s.one(l[3], 0), s.one(l[4], 0), s.one(l[5], 0)}); }
-    Vals o(32); bool any = false;
+    Vals o(32), dull(4); bool any = false;
+    auto packed = [](double v) { return (uint32_t)(uint16_t)(int16_t)std::lround(std::min(std::max(std::isfinite(v) ? v : 0.0, -1.999), 1.999) * 16384); };
     for (size_t i = 0; i < rows.size(); i++) {
         auto& [shape, mask, number, two, turn, bright] = rows[i];
         if (shape.size() != 4 || (shape[2] == 24 && shape[3] == 24 && !terrain) || !std::isfinite(shape[0] + shape[1] + shape[2] + shape[3] + bright)) continue;    // 24 x 24 tiles: "none"
         if (terrain && (number < 0 || shape[1] <= 0)) continue;
         const double a[] = {shape[1], shape[2], shape[3], bright}, b[] = {mask, number, (double)(two != 0), turn * (3.141592653589793 / 180)};
         for (int k = 0; k < 4; k++) { o[4 * i + k] = a[k]; o[16 + 4 * i + k] = b[k]; }
-        any |= a[0] != 0 || a[3] != 0;
+        const uint32_t rough = packed(s.one(DETAIL_ROUGH[i][0], 0)) << 16 | packed(s.one(DETAIL_ROUGH[i][1], 0)); dull[i] = rough;      // (two 16 bit numbers in the free place of the table)
+        any |= a[0] != 0 || a[3] != 0 || rough != 0;
     }
     if (!any) return {};
-    for (uint32_t n : DETAIL_TABLES) {
-        auto* c = s.find(n);
-        if (c && c->size == 3) Add(o, {(double)s.r.u32(c->at), (double)s.r.u32(c->at + 4), (double)s.r.u32(c->at + 8), 0}); else Add(o, {(double)0xE4E4E4E4, (double)0x0055EAFF, 0, 0});
+    for (int i = 0; i < 4; i++) {
+        auto* c = s.find(DETAIL_TABLES[i]);
+        if (c && c->size == 3) Add(o, {(double)s.r.u32(c->at), (double)s.r.u32(c->at + 4), (double)s.r.u32(c->at + 8), dull[i]}); else Add(o, {(double)0xE4E4E4E4, (double)0x0055EAFF, 0, dull[i]});
     }
     return o;
 }

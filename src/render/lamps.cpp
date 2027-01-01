@@ -82,8 +82,12 @@ void Lamps::Bind(ID3D11Device* dev, ID3D11DeviceContext* ctx, const View& v, flo
     texels.assign(picks.size() * 16, 0); at.assign(kX * kY * kZ, 0); put.clear();
     for (size_t k = 0; k < picks.size(); k++) {
         const Pick& p = picks[k]; const Lamp& l = lamps_[p.i];
-        const uint32_t many = l.planes & 15, first = l.planes >> 4, own = (uint32_t)(texels.size() / 4);
-        for (uint32_t c = 0; c < many && (first + c) * 5 + 4 < cuts_.size(); c++) {
+        const bool more = l.hours & (kDisc | kBeam); const uint32_t cuts = l.planes & 15, many = more ? 15 : cuts, first = l.planes >> 4, own = (uint32_t)(texels.size() / 4);
+        if (more) {             // the disc it shines from, the picture it throws (the edge of the cone is the picture's), then the planes as for the others
+            const bool disc = l.hours & kDisc; float radius = 0; if (disc) memcpy(&radius, &l.picture, 4);
+            texels.insert(texels.end(), {l.tan[0], l.tan[1], l.tan[2], disc ? l.length : 0, radius, l.hours & kBeam ? float((l.picture >> 32) + 1) : 0, (float)cuts, 1 / tanf(std::clamp(l.outer, 1.0f, 89.0f) * 0.0174533f)});
+        }
+        for (uint32_t c = 0; c < cuts && (first + c) * 5 + 4 < cuts_.size(); c++) {
             const float* q = &cuts_[(first + c) * 5]; float s = 1 / std::max(q[4], 0.02f);
             texels.insert(texels.end(), {q[0] * s, q[1] * s, q[2] * s, q[3] * s});
         }

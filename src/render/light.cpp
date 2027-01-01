@@ -111,7 +111,12 @@ void WorldView::SetLight(Shot& shot) {
     ID3D11DeviceContext* ctx = ctx_;
     shot.sun[0] = 0.45f; shot.sun[1] = 0.3f; shot.sun[2] = 0.84f; Norm(shot.sun);
     Sky::Consts sc;
-    if (orbit) Sky::Studio(sc);
+    if (orbit) {
+        Sky::Studio(sc);
+        // A vehicle's lamps: the game's candela over the studio's light, which stays as it is. How many lux that is stands nowhere: kStudio (an overcast day), a stand-in
+        if (lampsOn && !lamps.empty() && textured && !wire) { const float kStudio = 2500; exposureNow = 0.62f * 3.14159265f / kStudio * 1e3f; BindLamps(shot, sc); ID3D11ShaderResourceView* b = atlas::Beams(beams); ctx->PSSetShaderResources(39, 1, &b); }
+        for (int c = 0; c < 3; c++) sc.sun[c] *= studio;
+    }
     else {
         UpdateSky();
         sc = timecycle.consts(); sc.ray[3] = fog ? 1.0f : 0.0f; sc.wet[2] = FlowTime();
